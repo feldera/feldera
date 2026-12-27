@@ -1,3 +1,4 @@
+use super::datetime::PgValue;
 use crate::{
     Controller,
     controller::MAX_CONNECTOR_ERROR_LEN,
@@ -8,9 +9,9 @@ use crate::{
         published_schema, read, relations,
     },
 };
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime, SubsecRound};
 use crossbeam::channel::Receiver;
 use feldera_adapterlib::test::{ZSet, wait};
+use feldera_datetime::{Date, DateTime, Time};
 use feldera_types::{
     adapter_stats::ConnectorHealthStatus,
     config::PipelineConfig,
@@ -136,7 +137,10 @@ fn indexed_view() -> TestCircuit {
 /// Returns a random row of [`relation`] in the default JSON flavor: the time columns hold the
 /// current time, and the other columns values that Postgres stores exactly.
 fn random_record(rng: &mut impl Rng) -> Value {
-    let now = chrono::Utc::now().naive_utc();
+    let now_micros = jiff::Timestamp::now().as_microsecond();
+    let now = DateTime::from_epoch_micros(now_micros).unwrap();
+    // A TIME column whose last digit is zero.
+    let time = DateTime::from_epoch_micros(now_micros - now_micros % 10).unwrap();
     let mut map = Map::new();
     map.insert(rng.r#gen::<u32>().to_string(), random_basic_record(rng));
     json!({
@@ -149,9 +153,9 @@ fn random_record(rng: &mut impl Rng) -> Value {
         "float_": (rng.r#gen::<f32>() * 1000.0).trunc() / 1000.0,
         "double_": (rng.r#gen::<f64>() * 1000.0).trunc() / 1000.0,
         "varchar_": rng.r#gen::<u32>().to_string(),
-        "time_": now.time().round_subsecs(5).format("%H:%M:%S%.f").to_string(),
+        "time_": time.time().format("%H:%M:%S%.f").to_string(),
         "date_": now.date().format("%Y-%m-%d").to_string(),
-        "timestamp_": now.trunc_subsecs(6).format("%Y-%m-%d %H:%M:%S%.f").to_string(),
+        "timestamp_": now.format("%Y-%m-%d %H:%M:%S%.f").to_string(),
         "variant_": rng.r#gen::<u32>().to_string(),
         "uuid_": uuid::Uuid::new_v4().to_string(),
         "varbinary_": [rng.gen_range(0..127u8)],
@@ -223,10 +227,11 @@ fn row_record(row: &Row) -> Value {
         "float_": row.get::<_, f32>("float_"),
         "double_": row.get::<_, f64>("double_"),
         "varchar_": row.get::<_, String>("varchar_"),
-        "time_": row.get::<_, NaiveTime>("time_").format("%H:%M:%S%.f").to_string(),
-        "date_": row.get::<_, NaiveDate>("date_").format("%Y-%m-%d").to_string(),
+        "time_": row.get::<_, PgValue<Time>>("time_").0.format("%H:%M:%S%.f").to_string(),
+        "date_": row.get::<_, PgValue<Date>>("date_").0.format("%Y-%m-%d").to_string(),
         "timestamp_": row
-            .get::<_, NaiveDateTime>("timestamp_")
+            .get::<_, PgValue<DateTime>>("timestamp_")
+            .0
             .format("%Y-%m-%d %H:%M:%S%.f")
             .to_string(),
         "variant_": row.get::<_, Value>("variant_"),
@@ -264,7 +269,7 @@ fn rows_only(records: &[(Value, String)]) -> Vec<Value> {
 
 /// Returns the wall-clock time in microseconds since the epoch, the unit of `__feldera_ts`.
 fn now_micros() -> i64 {
-    chrono::Utc::now().timestamp_micros()
+    jiff::Timestamp::now().as_microsecond()
 }
 
 /// Checks that each of `rows`, read from a table that a connector in cdc mode wrote, carries a
@@ -1052,9 +1057,8 @@ pub fn insert_omitted_default_column(engine: &dyn PipelineTestEngine) {
         .expect("failed to query table");
     assert_eq!(rows.len(), data.len());
     assert!(
-        rows.iter().all(|r| r
-            .get::<_, Option<chrono::NaiveDateTime>>("served_at")
-            .is_some()),
+        rows.iter()
+            .all(|r| r.get::<_, Option<PgValue<DateTime>>>("served_at").is_some()),
         "served_at should be populated by its DEFAULT"
     );
 }

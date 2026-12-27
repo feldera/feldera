@@ -37,7 +37,6 @@ use anyhow::{Context, Result as AnyResult, anyhow, bail};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::Utc;
 use deltalake::aws::storage::S3ObjectStoreFactory;
 use deltalake::logstore::object_store::aws::{AmazonS3ConfigKey, AwsCredential};
 use deltalake::logstore::object_store::azure::{
@@ -56,6 +55,7 @@ use deltalake::table::normalize_table_url;
 use feldera_adapterlib::utils::backoff::calculate_backoff_delay;
 use feldera_types::display_url::url_without_credentials;
 use feldera_types::transport::delta_table::{DeltaSharingAuth, DeltaSharingConfig};
+use jiff::Timestamp;
 use reqwest::{Client, RequestBuilder, Response, StatusCode, header};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -381,7 +381,7 @@ impl TemporaryCredentials {
     fn lifetime(&self) -> Duration {
         match self.expiration_time {
             Some(expiration) => {
-                let millis = expiration.saturating_sub(Utc::now().timestamp_millis());
+                let millis = expiration.saturating_sub(Timestamp::now().as_millisecond());
                 Duration::from_millis(millis.max(0) as u64)
             }
             None => DEFAULT_CREDENTIAL_LIFETIME,

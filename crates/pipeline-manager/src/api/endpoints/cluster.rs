@@ -9,7 +9,7 @@ use crate::{
 };
 use actix_web::http::header::{CacheControl, CacheDirective};
 use actix_web::{HttpResponse, get, web, web::Data as WebData};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::time::Duration;
@@ -21,7 +21,9 @@ use uuid::Uuid;
 #[derive(Serialize, ToSchema, PartialEq, Debug, Clone)]
 pub struct ClusterMonitorEventSelectedInfo {
     pub id: ClusterMonitorEventId,
-    pub recorded_at: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub recorded_at: Timestamp,
     /// Whether the monitor stopped writing, making the statuses below the last recorded
     /// ones. Reported for the latest event only: older events are old by design.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,7 +49,7 @@ pub struct ClusterMonitorEventSelectedInfo {
 }
 
 impl ClusterMonitorEventSelectedInfo {
-    fn new_all(event: ExtendedClusterMonitorEvent, freshness_at: Option<DateTime<Utc>>) -> Self {
+    fn new_all(event: ExtendedClusterMonitorEvent, freshness_at: Option<Timestamp>) -> Self {
         let stale = staleness(event.recorded_at, freshness_at);
         ClusterMonitorEventSelectedInfo {
             id: event.id,
@@ -71,7 +73,7 @@ impl ClusterMonitorEventSelectedInfo {
         }
     }
 
-    fn new_status(event: ClusterMonitorEvent, freshness_at: Option<DateTime<Utc>>) -> Self {
+    fn new_status(event: ClusterMonitorEvent, freshness_at: Option<Timestamp>) -> Self {
         let stale = staleness(event.recorded_at, freshness_at);
         ClusterMonitorEventSelectedInfo {
             id: event.id,
@@ -188,7 +190,7 @@ pub(crate) async fn get_cluster_event(
     let selector = &query.selector;
     let event = if event_id == "latest" {
         // Only the newest event can tell whether the monitor is still writing.
-        let now = Some(Utc::now());
+        let now = Some(Timestamp::now());
         match selector {
             ClusterMonitorEventFieldSelector::All => ClusterMonitorEventSelectedInfo::new_all(
                 state.db.get_latest_cluster_monitor_event_extended().await?,
@@ -257,23 +259,25 @@ pub struct ServiceStatus {
     /// Approximate time the service last transitioned between healthy and unhealthy:
     /// the timestamp of the oldest retained consecutive cluster monitor event with the
     /// same `healthy` conclusion. Bounded by event retention.
-    pub unchanged_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub unchanged_since: Timestamp,
     /// Timestamp of the most recent cluster monitor event.
-    pub checked_at: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub checked_at: Timestamp,
 }
 
 /// Whether the event is too old to reflect the cluster now, or `None` for an event whose
 /// age means nothing because it is not the newest one.
-fn staleness(recorded_at: DateTime<Utc>, freshness_at: Option<DateTime<Utc>>) -> Option<bool> {
+fn staleness(recorded_at: Timestamp, freshness_at: Option<Timestamp>) -> Option<bool> {
     freshness_at.map(|now| is_stale(recorded_at, now, MONITOR_STALE_AFTER))
 }
 
 /// Whether an event is too old to reflect the current cluster state. An event recorded in
 /// the future (clock skew between the database and this server) is never stale.
-fn is_stale(recorded_at: DateTime<Utc>, now: DateTime<Utc>, stale_after: Duration) -> bool {
-    now.signed_duration_since(recorded_at)
-        .to_std()
-        .is_ok_and(|age| age > stale_after)
+fn is_stale(recorded_at: Timestamp, now: Timestamp, stale_after: Duration) -> bool {
+    Duration::try_from(now.duration_since(recorded_at)).is_ok_and(|age| age > stale_after)
 }
 
 /// Timestamp of the oldest event in the run of consecutive events (newest first) that
@@ -298,7 +302,7 @@ fn service_unchanged_since(
     events_newest_first: &[ClusterMonitorEvent],
     latest_event_id: ClusterMonitorEventId,
     service_status: fn(&ClusterMonitorEvent) -> MonitorStatus,
-) -> Option<DateTime<Utc>> {
+) -> Option<Timestamp> {
     let mut run = events_newest_first
         .iter()
         .skip_while(|event| event.id != latest_event_id);
@@ -346,7 +350,7 @@ pub(crate) async fn get_cluster_health(
     Ok(health_response(health_status(
         latest_event,
         &events,
-        Utc::now(),
+        Timestamp::now(),
     )))
 }
 
@@ -354,7 +358,7 @@ pub(crate) async fn get_cluster_health(
 fn health_status(
     latest_event: ExtendedClusterMonitorEvent,
     events: &[ClusterMonitorEvent],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> HealthStatus {
     let unchanged_since = |service_status| {
         service_unchanged_since(events, latest_event.id, service_status)
@@ -409,8 +413,9 @@ fn health_response(health_status: HealthStatus) -> HttpResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::SignedDuration;
 
-    fn extended_event(recorded_at: DateTime<Utc>) -> ExtendedClusterMonitorEvent {
+    fn extended_event(recorded_at: Timestamp) -> ExtendedClusterMonitorEvent {
         ExtendedClusterMonitorEvent {
             id: ClusterMonitorEventId(Uuid::from_u128(1)),
             recorded_at,
@@ -429,7 +434,7 @@ mod tests {
     fn event(id: u128, seconds: i64, api_status: MonitorStatus) -> ClusterMonitorEvent {
         ClusterMonitorEvent {
             id: ClusterMonitorEventId(Uuid::from_u128(id)),
-            recorded_at: DateTime::from_timestamp(seconds, 0).unwrap(),
+            recorded_at: Timestamp::from_second(seconds).unwrap(),
             api_status,
             compiler_status: MonitorStatus::Healthy,
             runner_status: MonitorStatus::Healthy,
@@ -441,8 +446,8 @@ mod tests {
     #[test]
     fn staleness_needs_an_event_older_than_the_threshold() {
         let stale_after = Duration::from_secs(20 * 60);
-        let now = DateTime::from_timestamp(100_000, 0).unwrap();
-        let recorded_ago = |seconds: i64| now - chrono::TimeDelta::seconds(seconds);
+        let now = Timestamp::from_second(100_000).unwrap();
+        let recorded_ago = |seconds: i64| now - SignedDuration::from_secs(seconds);
 
         assert!(!is_stale(recorded_ago(0), now, stale_after));
         assert!(!is_stale(recorded_ago(20 * 60), now, stale_after));
@@ -456,10 +461,10 @@ mod tests {
     /// event itself rather than the cluster now.
     #[test]
     fn only_the_latest_event_reports_freshness() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let healthy_but_old = ClusterMonitorEvent {
             id: ClusterMonitorEventId(Uuid::from_u128(1)),
-            recorded_at: now - chrono::TimeDelta::seconds(MONITOR_STALE_AFTER.as_secs() as i64 + 1),
+            recorded_at: now - SignedDuration::from_secs(MONITOR_STALE_AFTER.as_secs() as i64 + 1),
             api_status: MonitorStatus::Healthy,
             compiler_status: MonitorStatus::Healthy,
             runner_status: MonitorStatus::Healthy,
@@ -485,7 +490,7 @@ mod tests {
             event(3, 80, MonitorStatus::InitialUnhealthy),
             event(4, 70, MonitorStatus::Healthy),
         ];
-        let at = |seconds| DateTime::from_timestamp(seconds, 0).unwrap();
+        let at = |seconds| Timestamp::from_second(seconds).unwrap();
         let api_status = |event: &ClusterMonitorEvent| event.api_status;
         let compiler_status = |event: &ClusterMonitorEvent| event.compiler_status;
 
@@ -523,9 +528,9 @@ mod tests {
     /// statuses were, so `cluster_healthz` answers 503.
     #[test]
     fn stale_health_status_answers_service_unavailable() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let stale_after = MONITOR_STALE_AFTER.as_secs() as i64;
-        let all_healthy_but_old = extended_event(now - chrono::TimeDelta::seconds(stale_after + 1));
+        let all_healthy_but_old = extended_event(now - SignedDuration::from_secs(stale_after + 1));
 
         let status = health_status(all_healthy_but_old.clone(), &[], now);
         assert!(status.stale);
@@ -538,7 +543,7 @@ mod tests {
 
         // The same event within the threshold is fresh, healthy and answers 200.
         let fresh = ExtendedClusterMonitorEvent {
-            recorded_at: now - chrono::TimeDelta::seconds(stale_after - 1),
+            recorded_at: now - SignedDuration::from_secs(stale_after - 1),
             ..all_healthy_but_old
         };
         let status = health_status(fresh, &[], now);

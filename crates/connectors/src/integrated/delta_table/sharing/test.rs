@@ -119,7 +119,7 @@ async fn mount_credentials(
 }
 
 fn millis_from_now(millis: i64) -> i64 {
-    Utc::now().timestamp_millis() + millis
+    jiff::Timestamp::now().as_millisecond() + millis
 }
 
 /// A token in the form of a JSON Web Token with the claims `claims`.

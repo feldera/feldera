@@ -1,6 +1,6 @@
 use crate::db::types::resources_status::{ResourcesDesiredStatus, ResourcesStatus};
-use chrono::{DateTime, Utc};
 use feldera_types::runtime_status::{RuntimeDesiredStatus, RuntimeStatus};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tracing::error;
 use utoipa::ToSchema;
@@ -170,10 +170,7 @@ impl CombinedDesiredStatus {
 
 /// Combines the resources (desired) status since timestamp (which always is set) with the runtime
 /// (desired) status since (which is not always set).
-pub fn combine_since(
-    resources_since: DateTime<Utc>,
-    runtime_since: Option<DateTime<Utc>>,
-) -> DateTime<Utc> {
+pub fn combine_since(resources_since: Timestamp, runtime_since: Option<Timestamp>) -> Timestamp {
     if let Some(runtime_status_since) = runtime_since {
         std::cmp::max(resources_since, runtime_status_since)
     } else {

@@ -1,11 +1,11 @@
 use anyhow::{Error as AnyError, Result as AnyResult};
-use chrono::{DateTime, Utc};
 use dyn_clone::DynClone;
 use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::config::FtModel;
 use feldera_types::coordination::{Completion, InputFloor, InputShard, OrderKey};
 use feldera_types::program_schema::Relation;
 use feldera_types::transaction::TransactionId;
+use jiff::Timestamp;
 use rmpv::{Value as RmpValue, ext::Error as RmpDecodeError};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -315,7 +315,7 @@ pub struct InputQueueEntry<A, B> {
 
     /// Time when data in this buffer was received from the transport endpoint.
     /// It is used to track the processing latency in different stages of the pipeline.
-    timestamp: DateTime<Utc>,
+    timestamp: Timestamp,
 
     /// Start a transaction with the given label before pushing the buffer to the circuit
     /// unless a transaction is already in progress.
@@ -346,7 +346,7 @@ pub struct InputQueueEntry<A, B> {
 
 impl<A, B> InputQueueEntry<A, B> {
     #[doc(hidden)]
-    pub fn new_with_aux(timestamp: DateTime<Utc>, aux: A) -> Self {
+    pub fn new_with_aux(timestamp: Timestamp, aux: A) -> Self {
         Self {
             buffer: None,
             timestamp,
@@ -784,7 +784,7 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
     pub fn push_with_aux(
         &self,
         (buffer, errors): (Option<B>, Vec<ParseError>),
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         aux: A,
     ) {
         let entry = InputQueueEntry::new_with_aux(timestamp, aux).with_buffer(buffer);
@@ -821,7 +821,7 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
     /// individual records. If the auxiliary data type `A` is `()`, then
     /// [InputQueue<()>::flush] avoids that and so is a better choice.
     #[allow(clippy::type_complexity)]
-    pub fn flush_with_aux(&self) -> (BufferSize, Option<Xxh3Default>, Vec<(DateTime<Utc>, A)>) {
+    pub fn flush_with_aux(&self) -> (BufferSize, Option<Xxh3Default>, Vec<(Timestamp, A)>) {
         self.flush_with_aux_until(&|_| false)
     }
 
@@ -840,7 +840,7 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
     pub fn flush_with_aux_until(
         &self,
         stop_at: &dyn Fn(&A) -> bool,
-    ) -> (BufferSize, Option<Xxh3Default>, Vec<(DateTime<Utc>, A)>) {
+    ) -> (BufferSize, Option<Xxh3Default>, Vec<(Timestamp, A)>) {
         let mut total = BufferSize::empty();
         let mut hasher = self.consumer.hasher();
         let n = self.consumer.max_batch_size();
@@ -1056,7 +1056,7 @@ impl InputQueue<(), Box<dyn InputBuffer>> {
     pub fn push(
         &self,
         (buffer, errors): (Option<Box<dyn InputBuffer>>, Vec<ParseError>),
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
     ) {
         self.push_with_aux((buffer, errors), timestamp, ())
     }
@@ -1243,12 +1243,12 @@ pub trait InputReader: Send + Sync {
 /// version or Kafka partition offsets.
 #[derive(Clone, Debug)]
 pub struct Watermark {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub metadata: Option<JsonValue>,
 }
 
 impl Watermark {
-    pub fn new(timestamp: DateTime<Utc>, metadata: Option<JsonValue>) -> Self {
+    pub fn new(timestamp: Timestamp, metadata: Option<JsonValue>) -> Self {
         Self {
             timestamp,
             metadata,
@@ -2398,7 +2398,6 @@ mod transaction_boundary_tests {
     use std::time::{Duration, Instant};
 
     use anyhow::Error as AnyError;
-    use chrono::Utc;
     use feldera_types::adapter_stats::ConnectorHealth;
     use feldera_types::config::FtModel;
     use feldera_types::coordination::Completion;
@@ -2407,6 +2406,7 @@ mod transaction_boundary_tests {
 
     use super::{InputConsumer, InputQueue, InputQueueEntry, Resume, Watermark};
     use crate::format::{BufferSize, InputBuffer, ParseError};
+    use jiff::Timestamp;
 
     /// What the pipeline does with the connector's requests.
     #[derive(Default)]
@@ -2578,7 +2578,7 @@ mod transaction_boundary_tests {
 
     /// A queue entry with records `ids`.
     fn records(pipeline: &Pipeline, ids: &[u32]) -> InputQueueEntry<(), Box<dyn InputBuffer>> {
-        InputQueueEntry::new_with_aux(Utc::now(), ()).with_buffer(Some(Box::new(Records {
+        InputQueueEntry::new_with_aux(Timestamp::now(), ()).with_buffer(Some(Box::new(Records {
             ids: ids.to_vec(),
             pipeline: pipeline.clone(),
         })
@@ -2608,13 +2608,13 @@ mod transaction_boundary_tests {
 
     /// A queue entry with `n` records that the circuit refuses.
     fn refused(n: usize) -> InputQueueEntry<(), Box<dyn InputBuffer>> {
-        InputQueueEntry::new_with_aux(Utc::now(), ())
+        InputQueueEntry::new_with_aux(Timestamp::now(), ())
             .with_buffer(Some(Box::new(Refused(n)) as Box<dyn InputBuffer>))
     }
 
     /// A queue entry with no records.
     fn marker() -> InputQueueEntry<(), Box<dyn InputBuffer>> {
-        InputQueueEntry::new_with_aux(Utc::now(), ())
+        InputQueueEntry::new_with_aux(Timestamp::now(), ())
     }
 
     /// The two ways that a connector flushes its queue.
@@ -2960,7 +2960,6 @@ mod transaction_boundary_model_tests {
     use std::sync::{Arc, Mutex};
 
     use anyhow::Error as AnyError;
-    use chrono::Utc;
     use feldera_types::adapter_stats::ConnectorHealth;
     use feldera_types::config::FtModel;
     use feldera_types::coordination::Completion;
@@ -2969,6 +2968,7 @@ mod transaction_boundary_model_tests {
 
     use super::{InputConsumer, InputQueue, InputQueueEntry, Resume, Watermark};
     use crate::format::{BufferSize, InputBuffer, ParseError};
+    use jiff::Timestamp;
 
     /// What one host reports, and what the coordinator has seen of it.
     #[derive(Default)]
@@ -3241,7 +3241,7 @@ mod transaction_boundary_model_tests {
                 }) as Box<dyn InputBuffer>
             });
             self.queue.push_entry(
-                InputQueueEntry::new_with_aux(Utc::now(), ())
+                InputQueueEntry::new_with_aux(Timestamp::now(), ())
                     .with_buffer(buffer)
                     .with_start_transaction(entry.start.then_some(None))
                     .with_commit_transaction(entry.commit),
@@ -3447,13 +3447,13 @@ mod synchronized_queue_tests {
     use std::sync::{Arc, Mutex};
 
     use anyhow::Error as AnyError;
-    use chrono::Utc;
     use feldera_types::adapter_stats::ConnectorHealth;
     use feldera_types::config::FtModel;
     use feldera_types::coordination::{Completion, InputFloor, OrderKey};
 
     use super::{InputConsumer, InputQueue, InputQueueEntry, Resume, Watermark};
     use crate::format::{BufferSize, InputBuffer, ParseError};
+    use jiff::Timestamp;
 
     /// What the connector reported: the records buffered and held, the IDs
     /// flushed, and the floors reported.
@@ -3564,11 +3564,13 @@ mod synchronized_queue_tests {
         queue.set_push_lower(Some(key(lower)));
         for id in ids {
             queue.push_entry(
-                InputQueueEntry::new_with_aux(Utc::now(), ()).with_buffer(Some(Box::new(Records {
-                    ids: vec![*id],
-                    consumer: consumer.clone(),
-                    on_flush: None,
-                })
+                InputQueueEntry::new_with_aux(Timestamp::now(), ()).with_buffer(Some(Box::new(
+                    Records {
+                        ids: vec![*id],
+                        consumer: consumer.clone(),
+                        on_flush: None,
+                    },
+                )
                     as Box<dyn InputBuffer>)),
                 Vec::new(),
             );
@@ -3578,7 +3580,10 @@ mod synchronized_queue_tests {
 
     /// Pushes an entry without records, as a connector's resume information.
     fn push_aux(queue: &InputQueue) {
-        queue.push_entry(InputQueueEntry::new_with_aux(Utc::now(), ()), Vec::new());
+        queue.push_entry(
+            InputQueueEntry::new_with_aux(Timestamp::now(), ()),
+            Vec::new(),
+        );
     }
 
     /// A synchronized queue holds back records until its floor admits the
@@ -3682,20 +3687,21 @@ mod synchronized_queue_tests {
         let seen = Arc::new(Mutex::new(None));
         queue.set_push_lower(Some(key(0)));
         queue.push_entry(
-            InputQueueEntry::new_with_aux(Utc::now(), ()).with_buffer(Some(Box::new(Records {
-                ids: vec![1],
-                consumer: consumer.clone(),
-                on_flush: Some(Box::new({
-                    let queue = queue.clone();
-                    let consumer = consumer.clone();
-                    let seen = seen.clone();
-                    move || {
-                        queue.report_input_floor();
-                        *seen.lock().unwrap() = consumer.state().reported.last().cloned();
-                    }
-                })),
-            })
-                as Box<dyn InputBuffer>)),
+            InputQueueEntry::new_with_aux(Timestamp::now(), ()).with_buffer(Some(
+                Box::new(Records {
+                    ids: vec![1],
+                    consumer: consumer.clone(),
+                    on_flush: Some(Box::new({
+                        let queue = queue.clone();
+                        let consumer = consumer.clone();
+                        let seen = seen.clone();
+                        move || {
+                            queue.report_input_floor();
+                            *seen.lock().unwrap() = consumer.state().reported.last().cloned();
+                        }
+                    })),
+                }) as Box<dyn InputBuffer>,
+            )),
             Vec::new(),
         );
         queue.set_push_lower(None);

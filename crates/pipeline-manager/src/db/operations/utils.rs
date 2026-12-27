@@ -1,7 +1,15 @@
 use crate::db::error::DBError;
 use crate::db::types::tenant::TenantId;
 use crate::db::types::user::UserId;
+use jiff::Timestamp;
 use tokio_postgres::error::Error as PgError;
+
+/// Cuts a time to the whole microseconds that Postgres stores. Every time that a query writes
+/// goes through this function, so that the stored time does not depend on how the driver converts
+/// a finer one.
+pub(crate) fn cut_to_micros(time: Timestamp) -> Timestamp {
+    Timestamp::from_microsecond(time.as_microsecond()).expect("a cut time stays in range")
+}
 
 /// Converts the Postgres error into our `DBError`.
 /// If the underlying Postgres error is a unique constraint violation,

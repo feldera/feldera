@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use jiff::civil::{Date, DateTime, Time};
 use thiserror::Error as ThisError;
 use uuid::Uuid;
 
@@ -45,16 +45,17 @@ pub enum VariantValue {
     Decimal16(VariantDecimal16),
     String(String),
     Binary(Vec<u8>),
-    Date(NaiveDate),
-    Time(NaiveTime),
-    /// A zoned timestamp, microsecond precision.
-    TimestampMicros(DateTime<Utc>),
+    Date(Date),
+    Time(Time),
+    /// A zoned timestamp, as its date and time in UTC, microsecond precision. It is not a
+    /// `jiff::Timestamp`, which ends 26 hours before the last SQL timestamp.
+    TimestampMicros(DateTime),
     /// An unzoned timestamp, microsecond precision.
-    TimestampNtzMicros(NaiveDateTime),
-    /// A zoned timestamp, nanosecond precision.
-    TimestampNanos(DateTime<Utc>),
+    TimestampNtzMicros(DateTime),
+    /// A zoned timestamp, as its date and time in UTC, nanosecond precision.
+    TimestampNanos(DateTime),
     /// An unzoned timestamp, nanosecond precision.
-    TimestampNtzNanos(NaiveDateTime),
+    TimestampNtzNanos(DateTime),
     Uuid(Uuid),
     List(Vec<VariantValue>),
     /// Object field names are strings: that is what the encoding permits.

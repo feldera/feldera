@@ -19,9 +19,9 @@ use crate::db::types::version::Version;
 use crate::diagnostic_redaction::{
     redact_connection_credentials, redact_connection_credentials_in_json,
 };
-use chrono::{DateTime, Utc};
 use feldera_types::error::{ErrorResponse, debug_detail};
 use feldera_types::runtime_status::{BootstrapConfig, RuntimeDesiredStatus, RuntimeStatus};
+use jiff::Timestamp;
 use tokio_postgres::Row;
 use tracing::{debug, error};
 use uuid::Uuid;
@@ -270,7 +270,7 @@ fn parse_from_row_client_metadata(row: &Row) -> ClientMetadata {
     ClientMetadata::from_db_string(row.get::<_, &str>("client_metadata"))
 }
 
-fn parse_from_row_created_at(row: &Row) -> DateTime<Utc> {
+fn parse_from_row_created_at(row: &Row) -> Timestamp {
     row.get("created_at")
 }
 
@@ -316,7 +316,7 @@ fn parse_from_row_program_status(row: &Row) -> Result<ProgramStatus, DBError> {
     row.get::<_, String>("program_status").try_into()
 }
 
-fn parse_from_row_program_status_since(row: &Row) -> DateTime<Utc> {
+fn parse_from_row_program_status_since(row: &Row) -> Timestamp {
     row.get("program_status_since")
 }
 
@@ -509,7 +509,7 @@ fn parse_from_row_deployment_resources_status_details(
     )
 }
 
-fn parse_from_row_deployment_resources_status_since(row: &Row) -> DateTime<Utc> {
+fn parse_from_row_deployment_resources_status_since(row: &Row) -> Timestamp {
     row.get("deployment_resources_status_since")
 }
 
@@ -520,7 +520,7 @@ fn parse_from_row_deployment_resources_desired_status(
         .try_into()
 }
 
-fn parse_from_row_deployment_resources_desired_status_since(row: &Row) -> DateTime<Utc> {
+fn parse_from_row_deployment_resources_desired_status_since(row: &Row) -> Timestamp {
     row.get("deployment_resources_desired_status_since")
 }
 
@@ -544,8 +544,8 @@ fn parse_from_row_deployment_runtime_status_details(
     )
 }
 
-fn parse_from_row_deployment_runtime_status_since(row: &Row) -> Option<DateTime<Utc>> {
-    row.get::<_, Option<DateTime<Utc>>>("deployment_runtime_status_since")
+fn parse_from_row_deployment_runtime_status_since(row: &Row) -> Option<Timestamp> {
+    row.get::<_, Option<Timestamp>>("deployment_runtime_status_since")
 }
 
 fn parse_from_row_deployment_runtime_desired_status(
@@ -559,7 +559,7 @@ fn parse_from_row_deployment_runtime_desired_status(
     )
 }
 
-fn parse_from_row_deployment_runtime_desired_status_since(row: &Row) -> Option<DateTime<Utc>> {
+fn parse_from_row_deployment_runtime_desired_status_since(row: &Row) -> Option<Timestamp> {
     row.get("deployment_runtime_desired_status_since")
 }
 
@@ -574,8 +574,8 @@ fn parse_from_row_event_id(row: &Row) -> PipelineMonitorEventId {
     PipelineMonitorEventId(row.get("event_id"))
 }
 
-fn parse_from_row_recorded_at(row: &Row) -> DateTime<Utc> {
-    row.get::<_, DateTime<Utc>>("recorded_at")
+fn parse_from_row_recorded_at(row: &Row) -> Timestamp {
+    row.get::<_, Timestamp>("recorded_at")
 }
 
 fn parse_from_row_deployment_has_error(row: &Row) -> bool {

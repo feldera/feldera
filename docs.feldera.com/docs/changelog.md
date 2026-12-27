@@ -10,6 +10,41 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Behavior change (time zones): `CONVERT_TIMEZONE` and the casts and literals
+  of `TIMESTAMP WITH TIME ZONE` with a zone name use the IANA time zone
+  database 2026f instead of 2025b.
+  - `America/Vancouver`, `America/Edmonton`, `America/Winnipeg`,
+    `Africa/Casablanca` and the zones that follow them were an hour off since
+    autumn 2026.
+  - Every zone with daylight saving time had no summer time from the year 2100
+    on.
+  - `EST5EDT`, `CST6CDT`, `MST7MDT` and `PST8PDT` can give other times before
+    1967. They follow the rules of the United States, and no longer the local
+    ones of New York, Chicago, Denver and Los Angeles.
+  - A view keeps the rows that it computed before the upgrade. Recompute it
+    from its inputs if it has such a time.
+
+- Rust UDFs: the conversions of `Timestamp`, `TimestampTz`, `Date` and `Time`
+  to and from `chrono` types, such as `to_dateTime` and `from_date`, are
+  deprecated, because `chrono` is no longer maintained. Use `to_jiff` and
+  `from_jiff`, which have the types of the [`jiff`](https://docs.rs/jiff)
+  crate.
+
+- Breaking change (preprocessors): the dates, times and timestamps of a
+  `VariantValue` are `jiff::civil` types instead of `chrono` types. A
+  preprocessor that reads one, such as `kafka_timestamp`, must use the new
+  type.
+
+- Breaking change (Rust client): the times in the responses of the
+  `feldera-rest-api` crate are `feldera_datetime::DateTime` values in UTC
+  instead of `chrono::DateTime<Utc>`. The JSON of the REST API is the same.
+
+- Rust API change (`feldera-types` and `feldera-adapterlib` crates): public
+  fields and functions that had `chrono::DateTime<Utc>`, such as
+  `CompletedWatermark` and `Watermark::new`, have `jiff::Timestamp`.
+  `DevTweaks.now_offset` has `feldera_datetime::DateTime`. The JSON is the
+  same.
+
 - Iceberg input connector: after a restart during the initial snapshot, the
   connector continues after the last group of data files that it read. See
   `snapshot_chunk_size`. An older version refuses such a checkpoint. A version

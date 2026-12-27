@@ -8,7 +8,6 @@ use anyhow::{Error as AnyError, Result as AnyResult, bail};
 use async_channel::{Receiver, SendError, Sender, bounded, unbounded};
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::{get_object::GetObjectOutput, list_objects_v2::ListObjectsV2Error};
-use chrono::{DateTime, Utc};
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::{
     PipelineState,
@@ -22,6 +21,7 @@ use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::s3::S3InputConfig;
 use feldera_types::{config::FtModel, program_schema::Relation};
 use futures::future::join_all;
+use jiff::Timestamp;
 #[cfg(any(test, feature = "testing"))]
 use mockall::automock;
 use serde::{Deserialize, Serialize};
@@ -450,7 +450,7 @@ struct QueuedBuffer {
     start_offset: u64,
     end_offset: Option<u64>,
     buffer: Option<Box<dyn InputBuffer>>,
-    timestamp: DateTime<Utc>,
+    timestamp: Timestamp,
 }
 
 impl S3InputReader {
@@ -763,7 +763,7 @@ impl S3InputReader {
 
                                 // Use the time when we start reading the next chunk of the object as the timestamp
                                 // for all buffers derived from this chunk.
-                                let timestamp = Utc::now();
+                                let timestamp = Timestamp::now();
 
                                 // Flag to indicate if we had a connection failure and reconnected when reading the object.
                                 let mut reconnected = false;
@@ -950,7 +950,7 @@ impl S3InputReader {
                                 start_offset: splitter.position(),
                                 end_offset: None,
                                 buffer: None,
-                                timestamp: Utc::now(),
+                                timestamp: Timestamp::now(),
                             });
                         }
                         Err(_) => break, // Channel closed

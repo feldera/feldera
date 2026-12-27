@@ -47,11 +47,12 @@ use actix_web::{
 use arrow::ipc::writer::StreamWriter;
 use async_stream;
 use bytes::Bytes;
-use chrono::Utc;
 use clap::Parser;
 use colored::Colorize;
 use feldera_adapterlib::PipelineState;
 use feldera_adapterlib::errors::controller::ConfigError;
+use feldera_datetime::rfc3339::Fraction;
+use feldera_datetime::{DateTime, OffsetDateTime};
 use feldera_mtls::{Caller, PipelineClientAuth, PipelinePeerTls};
 use feldera_observability as observability;
 use feldera_observability::json_logging::init_pipeline_logging_with_redaction;
@@ -103,6 +104,7 @@ use futures::StreamExt;
 use futures::stream::unfold;
 use futures_util::FutureExt;
 use futures_util::stream::once;
+use jiff::{SignedDuration, Timestamp};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
@@ -238,7 +240,7 @@ impl CheckpointState {
                     self.status.failure = Some(CheckpointFailure {
                         sequence_number: seq,
                         error: error.to_string(),
-                        failed_at: Utc::now(),
+                        failed_at: Timestamp::now(),
                     });
                 }
             }
@@ -2523,7 +2525,7 @@ async fn metrics_handler(
 #[get("/time_series")]
 async fn time_series(state: WebData<ServerState>) -> Result<HttpResponse, PipelineError> {
     let time_series = TimeSeries {
-        now: Utc::now(),
+        now: Timestamp::now(),
         samples: state
             .controller()?
             .status()
@@ -4559,7 +4561,7 @@ async fn samply_profile(
     }
 
     // Set the state to InProgress with expected completion time
-    let expected_after = chrono::Utc::now() + chrono::Duration::seconds(duration as i64);
+    let expected_after = Timestamp::now() + SignedDuration::from_secs(duration as i64);
     state_samply_state
         .lock()
         .unwrap()
@@ -4610,8 +4612,8 @@ async fn get_samply_profile(
     // with Retry-After, one is in progress; without it, none was started.
     if query_params.latest {
         if let SamplyStatus::InProgress { expected_after } = samply_state.samply_status {
-            let now = chrono::Utc::now();
-            let retry_after_secs = (expected_after - now).num_seconds().max(0);
+            let now = Timestamp::now();
+            let retry_after_secs = (expected_after - now).as_secs().max(0);
 
             return Ok(HttpResponse::NoContent()
                 .insert_header(("Retry-After", retry_after_secs.to_string()))
@@ -4648,7 +4650,7 @@ fn samply_profile_response(last_profile: &SamplyProfile) -> HttpResponse {
                     "Content-Disposition",
                     format!(
                         "attachment; filename=\"{}-samply_profile.json.gz\"",
-                        chrono::Local::now().to_rfc3339()
+                        OffsetDateTime::now_on_this_host().to_rfc3339()
                     ),
                 ))
                 .streaming(byte_stream)
@@ -5129,8 +5131,8 @@ async fn clock_advance(
                 error: e.to_string(),
             })?;
 
-    let now = chrono::DateTime::<Utc>::from_timestamp_millis(now_ms)
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    let now = DateTime::from_epoch_millis(now_ms)
+        .map(|dt| dt.to_rfc3339_z(Fraction::Millis))
         .unwrap_or_else(|| format!("{now_ms} ms since epoch"));
 
     Ok(HttpResponse::Ok().json(ClockAdvanceResponse { now_ms, now }))

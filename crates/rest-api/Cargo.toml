@@ -16,7 +16,7 @@ readme = { workspace = true }
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-chrono = { workspace = true, features = ["serde"] }
+feldera-datetime = { workspace = true }
 uuid = { workspace = true, features = ["serde", "v7"] }
 reqwest = { workspace = true, features = ["json", "stream"] }
 feldera-types = { workspace = true }
@@ -39,4 +39,4 @@ syn = { workspace = true }
 
 [package.metadata.cargo-machete]
 # The build.rs-generated client code references these.
-ignored = ["progenitor-client", "chrono", "serde", "uuid", "reqwest", "feldera-types", "rustversion"]
+ignored = ["progenitor-client", "feldera-datetime", "serde", "uuid", "reqwest", "feldera-types", "rustversion"]

@@ -18,7 +18,6 @@ use crate::{
     },
 };
 use anyhow::{Error as AnyError, Result as AnyResult, anyhow, bail};
-use chrono::{DateTime, Utc};
 use crossbeam::queue::ArrayQueue;
 use crossbeam::sync::{Parker, Unparker};
 use feldera_adapterlib::ConnectorMetadata;
@@ -29,6 +28,7 @@ use feldera_adapterlib::transport::{
     InputEndpoint, InputReaderCommand, Resume, Watermark, parse_resume_info,
 };
 use feldera_adapterlib::utils::datafusion::{integer_lateness, lateness_millis};
+use feldera_datetime::DateTime;
 use feldera_types::config::FtModel;
 use feldera_types::coordination::{InputFloor, InputShard, OrderKey};
 use feldera_types::program_schema::{Relation, SqlType};
@@ -38,6 +38,7 @@ use feldera_types::transport::kafka::{
 };
 use feldera_types::variant::VariantValue;
 use itertools::Itertools;
+use jiff::Timestamp;
 use rdkafka::client::OAuthToken;
 use rdkafka::config::RDKafkaLogLevel;
 use rdkafka::consumer::base_consumer::PartitionQueue;
@@ -831,7 +832,7 @@ impl KafkaFtInputReaderInner {
         let mut kafka_paused = false;
         struct StagedBuffer {
             buffers: Box<dyn StagedBuffers>,
-            timestamp: DateTime<Utc>,
+            timestamp: Timestamp,
             amt: BufferSize,
             hash: Option<u64>,
             offsets: Vec<Range<i64>>,
@@ -849,7 +850,7 @@ impl KafkaFtInputReaderInner {
             hasher: Option<KafkaFtHasher>,
             inputs: Vec<Box<dyn InputBuffer>>,
             amt: BufferSize,
-            timestamp: Option<DateTime<Utc>>,
+            timestamp: Option<Timestamp>,
             /// The `first_ranks` of the buffer being staged (see
             /// [StagedBuffer::first_ranks]).
             first_ranks: Vec<Option<i64>>,
@@ -889,7 +890,7 @@ impl KafkaFtInputReaderInner {
             fn take_buffer(&mut self, parser: &dyn Parser) -> StagedBuffer {
                 StagedBuffer {
                     buffers: parser.stage(std::mem::take(&mut self.inputs)),
-                    timestamp: self.timestamp.take().unwrap_or_else(Utc::now),
+                    timestamp: self.timestamp.take().unwrap_or_else(Timestamp::now),
                     amt: std::mem::take(&mut self.amt),
                     hash: self.hasher.as_mut().map(KafkaFtHasher::take),
                     offsets: self.take_offsets(),
@@ -928,7 +929,7 @@ impl KafkaFtInputReaderInner {
                 }
                 // Set the time when we start getting new data to be staged as ingestion timestamp.
                 if self.timestamp.is_none() {
-                    self.timestamp = Some(Utc::now());
+                    self.timestamp = Some(Timestamp::now());
                 }
                 let amt = msg.len();
                 consumer.buffered(amt);
@@ -1987,16 +1988,18 @@ impl PartitionReceiver {
         if self.config.include_timestamp == Some(true) {
             let timestamp = message.timestamp().to_millis();
             if let Some(timestamp) = timestamp {
-                // Saturates at chrono's limits; the SQL engine clamps to the TIMESTAMP range
+                // Saturates at jiff's limits; the SQL engine clamps to the TIMESTAMP range
                 let saturated = if timestamp < 0 {
-                    DateTime::<Utc>::MIN_UTC
+                    jiff::civil::DateTime::MIN
                 } else {
-                    DateTime::<Utc>::MAX_UTC
+                    jiff::civil::DateTime::MAX
                 };
-                let timestamp = DateTime::from_timestamp_millis(timestamp).unwrap_or(saturated);
+                let timestamp = DateTime::from_epoch_millis(timestamp)
+                    .and_then(|timestamp| timestamp.try_into().ok())
+                    .unwrap_or(saturated);
                 metadata.insert(
                     "kafka_timestamp",
-                    VariantValue::TimestampNtzMicros(timestamp.naive_utc()),
+                    VariantValue::TimestampNtzMicros(timestamp),
                 );
             }
         }

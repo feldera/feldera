@@ -1,5 +1,4 @@
 use anyhow::Result;
-use chrono::Datelike;
 use csv::Reader;
 use dbsp::typed_batch::IndexedZSetReader;
 use dbsp::{
@@ -8,6 +7,7 @@ use dbsp::{
     utils::{Tup2, Tup3},
 };
 use feldera_macros::{IsNone, OrdRepr};
+use jiff::ToSpan;
 use rkyv::{Archive, Serialize};
 use size_of::SizeOf;
 
@@ -51,9 +51,9 @@ fn build_circuit(
     });
     let monthly_totals = subset
         .map_index(|r| {
-            let date = chrono::NaiveDate::from_epoch_days(r.date).unwrap();
+            let date = jiff::civil::date(1970, 1, 1) + r.date.days();
             (
-                Tup3(r.location.clone(), date.year(), date.month() as u8),
+                Tup3(r.location.clone(), date.year() as i32, date.month() as u8),
                 r.daily_vaccinations.unwrap_or(0),
             )
         })

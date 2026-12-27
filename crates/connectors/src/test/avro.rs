@@ -18,7 +18,7 @@ use arrow::datatypes::{
     Int64Type, Time64NanosecondType, TimestampMicrosecondType, UInt8Type, UInt16Type, UInt32Type,
     UInt64Type,
 };
-use chrono::{DateTime, NaiveTime, TimeDelta};
+use feldera_datetime::{Date, DateTime};
 use feldera_types::program_schema::{ColumnType, Field, Relation, SqlType};
 use num_bigint::BigInt;
 use serde_json::{Map, Value as JsonValue};
@@ -374,11 +374,11 @@ fn struct_json(fields: &[Field], value: &Value) -> AnyResult<JsonValue> {
 fn json_value(column: &ColumnType, value: &Value) -> AnyResult<JsonValue> {
     let hex = |bytes: &[u8]| -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() };
     let time = |micros: i64| {
-        let time = NaiveTime::MIN + TimeDelta::microseconds(micros);
+        let time = super::rows::time_of_day(micros);
         JsonValue::from(time.format("%H:%M:%S%.6f").to_string())
     };
     let timestamp = |micros: i64| -> AnyResult<JsonValue> {
-        let timestamp = DateTime::from_timestamp_micros(micros)
+        let timestamp = DateTime::from_epoch_micros(micros)
             .ok_or_else(|| anyhow!("timestamp {micros} is out of range"))?;
         Ok(JsonValue::from(match column.typ {
             SqlType::TimestampTz => timestamp.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
@@ -391,7 +391,7 @@ fn json_value(column: &ColumnType, value: &Value) -> AnyResult<JsonValue> {
         Value::Boolean(value) => JsonValue::from(*value),
         Value::Int(value) => match column.typ {
             SqlType::Date => {
-                let date = DateTime::UNIX_EPOCH.date_naive() + TimeDelta::days((*value).into());
+                let date = Date::from_epoch_days((*value).into()).unwrap();
                 JsonValue::from(date.format("%Y-%m-%d").to_string())
             }
             _ => JsonValue::from(*value),
@@ -424,7 +424,7 @@ fn json_value(column: &ColumnType, value: &Value) -> AnyResult<JsonValue> {
             })
         }
         Value::Date(days) => {
-            let date = DateTime::UNIX_EPOCH.date_naive() + TimeDelta::days((*days).into());
+            let date = Date::from_epoch_days((*days).into()).unwrap();
             JsonValue::from(date.format("%Y-%m-%d").to_string())
         }
         Value::TimeMillis(millis) => time(i64::from(*millis) * 1000),

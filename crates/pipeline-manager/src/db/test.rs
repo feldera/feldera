@@ -2,7 +2,9 @@ use crate::api::support_data_collector::SupportBundleData;
 use crate::auth::{TenantRecord, generate_api_key};
 use crate::db::error::DBError;
 use crate::db::error::DBError::InvalidResourcesStatusNotRemain;
-use crate::db::operations::pipeline::get_pipeline_by_id_for_monitoring;
+use crate::db::operations::pipeline::{
+    get_pipeline_by_id_for_monitoring, store_support_data_collection,
+};
 use crate::db::operations::pipeline_parsing::LARGE_PROGRAM_INFO_FIELDS;
 use crate::db::storage::{ExtendedPipelineDescrRunner, Storage};
 use crate::db::storage_postgres::{StoragePostgres, is_pipeline_assigned_to_worker};
@@ -51,7 +53,6 @@ use async_trait::async_trait;
 use aws_lc_rs::digest;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use chrono::{DateTime, TimeZone, Utc};
 use deadpool_postgres::GenericClient;
 use feldera_types::checkpoint::CheckpointMetadata;
 use feldera_types::config::{
@@ -65,6 +66,7 @@ use feldera_types::runtime_status::{
     BootstrapConfig, BootstrapPolicy, RuntimeDesiredStatus, RuntimeStatus, StorageStatusDetails,
 };
 use feldera_types::size::ConfigSize;
+use jiff::{SignedDuration, Timestamp};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use proptest_derive::Arbitrary;
@@ -1086,12 +1088,12 @@ async fn user_created_at_is_recorded() {
         .unwrap();
     assert_eq!(created_at("alice").await, None);
 
-    let before = Utc::now();
+    let before = Timestamp::now();
     login("acme").await;
     let first = created_at("alice")
         .await
         .expect("the first membership records the creation time");
-    assert!(first >= before - chrono::Duration::seconds(5));
+    assert!(first >= before - SignedDuration::from_secs(5));
 
     // A later login and a later membership do not move the creation time.
     login("acme").await;
@@ -1114,6 +1116,33 @@ async fn user_created_at_is_recorded() {
         .await
         .unwrap();
     assert_eq!(created_at("alice").await, None);
+}
+
+/// The database gets the time of a support bundle cut to microseconds, not rounded.
+#[tokio::test]
+async fn support_bundle_time_is_cut_to_microseconds() {
+    let handle = test_setup().await;
+    let tenant_id = TenantRecord::default().id;
+    let pipeline_id = PipelineId(Uuid::now_v7());
+    handle
+        .db
+        .new_pipeline(tenant_id, pipeline_id.0, "v0", PipelineDescr::test_descr())
+        .await
+        .unwrap();
+    let mut bundle = SupportBundleData::test_data();
+    bundle.time = "2026-01-01T00:00:00.123456789Z".parse().unwrap();
+
+    let mut client = handle.db.pool.get().await.unwrap();
+    let txn = transaction::begin(&mut client).await.unwrap();
+    store_support_data_collection(&txn, pipeline_id, tenant_id, &bundle)
+        .await
+        .unwrap();
+    let collected_at: jiff::civil::DateTime = txn
+        .query_one("SELECT collected_at FROM support_data_collections", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(collected_at, "2026-01-01T00:00:00.123456".parse().unwrap());
 }
 
 /// Creation, deletion and validation of API keys.
@@ -6505,7 +6534,7 @@ type DBResult<T> = Result<T, DBError>;
 fn convert_pipeline_with_constant_timestamps(
     mut pipeline: ExtendedPipelineDescr,
 ) -> ExtendedPipelineDescr {
-    let timestamp = Utc.timestamp_nanos(0);
+    let timestamp = Timestamp::UNIX_EPOCH;
     pipeline.created_at = timestamp;
     pipeline.program_status_since = timestamp;
     pipeline.deployment_resources_status_since = timestamp;
@@ -6526,7 +6555,7 @@ fn convert_pipeline_with_constant_timestamps(
 fn convert_pipeline_for_monitoring_with_constant_timestamps(
     mut pipeline: ExtendedPipelineDescrMonitoring,
 ) -> ExtendedPipelineDescrMonitoring {
-    let timestamp = Utc.timestamp_nanos(0);
+    let timestamp = Timestamp::UNIX_EPOCH;
     pipeline.created_at = timestamp;
     pipeline.program_status_since = timestamp;
     pipeline.deployment_resources_status_since = timestamp;
@@ -6546,7 +6575,7 @@ fn convert_pipeline_for_monitoring_with_constant_timestamps(
 fn convert_cluster_monitor_event_short_with_constant_timestamps(
     mut event: ClusterMonitorEvent,
 ) -> ClusterMonitorEvent {
-    let timestamp = Utc.timestamp_nanos(0);
+    let timestamp = Timestamp::UNIX_EPOCH;
     event.recorded_at = timestamp;
     event
 }
@@ -6555,7 +6584,7 @@ fn convert_cluster_monitor_event_short_with_constant_timestamps(
 fn convert_cluster_monitor_event_extended_with_constant_timestamps(
     mut event: ExtendedClusterMonitorEvent,
 ) -> ExtendedClusterMonitorEvent {
-    let timestamp = Utc.timestamp_nanos(0);
+    let timestamp = Timestamp::UNIX_EPOCH;
     event.recorded_at = timestamp;
     event
 }
@@ -6564,7 +6593,7 @@ fn convert_cluster_monitor_event_extended_with_constant_timestamps(
 fn convert_pipeline_monitor_event_short_with_constant_timestamps(
     mut event: PipelineMonitorEvent,
 ) -> PipelineMonitorEvent {
-    let timestamp = Utc.timestamp_nanos(0);
+    let timestamp = Timestamp::UNIX_EPOCH;
     event.event_id = PipelineMonitorEventId(Uuid::nil());
     event.recorded_at = timestamp;
     event
@@ -6574,7 +6603,7 @@ fn convert_pipeline_monitor_event_short_with_constant_timestamps(
 fn convert_pipeline_monitor_event_extended_with_constant_timestamps(
     mut event: ExtendedPipelineMonitorEvent,
 ) -> ExtendedPipelineMonitorEvent {
-    let timestamp = Utc.timestamp_nanos(0);
+    let timestamp = Timestamp::UNIX_EPOCH;
     event.event_id = PipelineMonitorEventId(Uuid::nil());
     event.recorded_at = timestamp;
     event
@@ -7514,12 +7543,12 @@ fn rbac_db_impl_behaves_like_model() {
 struct UserRecord {
     id: UserId,
     profile: UserProfile,
-    refreshed_at: Option<DateTime<Utc>>,
+    refreshed_at: Option<Timestamp>,
     refreshed_auth_time: Option<i64>,
 }
 
 /// `program_status_since` of the active and the staged program of each pipeline.
-type ProgramTimestamps = BTreeMap<(TenantId, PipelineId), (DateTime<Utc>, Option<DateTime<Utc>>)>;
+type ProgramTimestamps = BTreeMap<(TenantId, PipelineId), (Timestamp, Option<Timestamp>)>;
 
 /// Model of the database to which its operations are compared.
 #[derive(Debug)]
@@ -7534,7 +7563,7 @@ struct DbModel {
     /// Keyed by the `(provider, subject)` identity.
     pub users: BTreeMap<(String, String), UserRecord>,
     /// The role, the origin and the creation time of each membership.
-    pub memberships: BTreeMap<(TenantId, UserId), (Role, MembershipOrigin, DateTime<Utc>)>,
+    pub memberships: BTreeMap<(TenantId, UserId), (Role, MembershipOrigin, Timestamp)>,
 }
 
 impl DbModel {
@@ -7551,7 +7580,7 @@ impl DbModel {
 
     /// Gives each program whose status changed after `before` the time `now`, as Postgres
     /// `now()` does for all rows of one transaction.
-    fn restamp_changed_programs(&mut self, before: &ProgramTimestamps, now: DateTime<Utc>) {
+    fn restamp_changed_programs(&mut self, before: &ProgramTimestamps, now: Timestamp) {
         for (key, p) in self.pipelines.iter_mut() {
             let (active, staged) = before.get(key).copied().unwrap_or_default();
             if p.program_status_since != active {
@@ -7598,14 +7627,14 @@ impl DbModel {
             if staged.platform_version == platform_version {
                 if staged.program_status == compiling {
                     staged.program_status = requeued;
-                    staged.program_status_since = Utc::now();
+                    staged.program_status_since = Timestamp::now();
                     pipeline.refresh_version = Version(pipeline.refresh_version.0 + 1);
                 }
             } else if other_platform.contains(&staged.program_status) {
                 staged.platform_version = platform_version.to_string();
                 staged.program_version = next_version;
                 staged.program_status = ProgramStatus::Pending;
-                staged.program_status_since = Utc::now();
+                staged.program_status_since = Timestamp::now();
                 staged.program_error = ProgramError {
                     sql_compilation: None,
                     rust_compilation: None,
@@ -7692,7 +7721,7 @@ impl ModelHelpers for Mutex<DbModel> {
             .unwrap()
             .push(ExtendedPipelineMonitorEvent {
                 event_id: PipelineMonitorEventId(Uuid::now_v7()),
-                recorded_at: Utc::now(),
+                recorded_at: Timestamp::now(),
                 deployment_resources_status: pipeline.deployment_resources_status,
                 deployment_resources_status_details: pipeline.deployment_resources_status_details,
                 deployment_resources_desired_status: pipeline.deployment_resources_desired_status,
@@ -7991,7 +8020,7 @@ impl ModelHelpers for Mutex<DbModel> {
             pipeline.program_version = next_program_version;
             pipeline.max_program_version = next_program_version;
             pipeline.program_status = ProgramStatus::Pending;
-            pipeline.program_status_since = Utc::now();
+            pipeline.program_status_since = Timestamp::now();
             pipeline.program_error = ProgramError {
                 sql_compilation: None,
                 rust_compilation: None,
@@ -8648,7 +8677,7 @@ impl Storage for Mutex<DbModel> {
         ttl_seconds: i64,
     ) -> DBResult<bool> {
         let mut s = self.lock().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let key = (provider.to_string(), subject.to_string());
         let Some(user) = s.users.get_mut(&key) else {
             s.users.insert(
@@ -8664,7 +8693,7 @@ impl Storage for Mutex<DbModel> {
         };
         let aged_out = user
             .refreshed_at
-            .is_none_or(|at| now - at > chrono::Duration::seconds(ttl_seconds));
+            .is_none_or(|at| now - at > SignedDuration::from_secs(ttl_seconds));
         let reauthenticated = match (auth_time, user.refreshed_auth_time) {
             (Some(now), Some(then)) => now > then,
             (Some(_), None) => true,
@@ -8764,7 +8793,7 @@ impl Storage for Mutex<DbModel> {
             // Enroll only where no membership exists; never touch a role.
             s.memberships
                 .entry((tenant_id, user_id))
-                .or_insert((role, origin, Utc::now()));
+                .or_insert((role, origin, Timestamp::now()));
         }
         Ok(())
     }
@@ -8773,7 +8802,7 @@ impl Storage for Mutex<DbModel> {
         &self,
         provider: &str,
         subject: &str,
-    ) -> DBResult<(Vec<UserMembership>, Option<DateTime<Utc>>)> {
+    ) -> DBResult<(Vec<UserMembership>, Option<Timestamp>)> {
         let s = self.lock().await;
         let Some(user) = s.users.get(&(provider.to_string(), subject.to_string())) else {
             return Ok((vec![], None));
@@ -8823,7 +8852,7 @@ impl Storage for Mutex<DbModel> {
         s.memberships
             .entry((tenant_id, user_id))
             .and_modify(|(r, _, _)| *r = role)
-            .or_insert((role, origin, Utc::now()));
+            .or_insert((role, origin, Timestamp::now()));
         Ok(())
     }
 
@@ -9012,7 +9041,7 @@ impl Storage for Mutex<DbModel> {
 
         // Create extended descriptor
         let pipeline_id = PipelineId(new_id);
-        let now = Utc::now();
+        let now = Timestamp::now();
         let extended_pipeline = ExtendedPipelineDescr {
             max_program_version: Version(0),
             staged_program: None,
@@ -9254,7 +9283,7 @@ impl Storage for Mutex<DbModel> {
             platform_version: platform_version.to_string(),
             program_version: pipeline.max_program_version,
             program_status: ProgramStatus::Pending,
-            program_status_since: Utc::now(),
+            program_status_since: Timestamp::now(),
             program_error: ProgramError {
                 sql_compilation: None,
                 rust_compilation: None,
@@ -9332,7 +9361,7 @@ impl Storage for Mutex<DbModel> {
 
         // Apply changes: update
         pipeline.program_status = new_status;
-        pipeline.program_status_since = Utc::now();
+        pipeline.program_status_since = Timestamp::now();
         pipeline.program_error = ProgramError {
             sql_compilation: None,
             rust_compilation: None,
@@ -9367,7 +9396,7 @@ impl Storage for Mutex<DbModel> {
 
         // Apply changes: update
         pipeline.program_status = new_status;
-        pipeline.program_status_since = Utc::now();
+        pipeline.program_status_since = Timestamp::now();
         // Only a Success program has a delivered-artifact checksum.
         pipeline.program_info_integrity_checksum = None;
         let pipeline = merge_program_slot(original, pipeline, staged);
@@ -9400,7 +9429,7 @@ impl Storage for Mutex<DbModel> {
 
         // Apply changes: update
         pipeline.program_status = new_status;
-        pipeline.program_status_since = Utc::now();
+        pipeline.program_status_since = Timestamp::now();
         pipeline.program_error = ProgramError {
             sql_compilation: Some(sql_compilation.clone()),
             rust_compilation: None,
@@ -9433,7 +9462,7 @@ impl Storage for Mutex<DbModel> {
 
         // Apply changes: update
         pipeline.program_status = new_status;
-        pipeline.program_status_since = Utc::now();
+        pipeline.program_status_since = Timestamp::now();
         // Only a Success program has a delivered-artifact checksum.
         pipeline.program_info_integrity_checksum = None;
         let pipeline = merge_program_slot(original, pipeline, staged);
@@ -9464,7 +9493,7 @@ impl Storage for Mutex<DbModel> {
 
         // Apply changes: update
         pipeline.program_status = new_status;
-        pipeline.program_status_since = Utc::now();
+        pipeline.program_status_since = Timestamp::now();
         pipeline.program_error = ProgramError {
             sql_compilation: pipeline.program_error.sql_compilation,
             rust_compilation: Some(rust_compilation.clone()),
@@ -9509,7 +9538,7 @@ impl Storage for Mutex<DbModel> {
         // and program info (CompilingSql stored neither), delivers no binary, and stores no
         // Rust log.
         pipeline.program_status = new_status;
-        pipeline.program_status_since = Utc::now();
+        pipeline.program_status_since = Timestamp::now();
         pipeline.program_error = ProgramError {
             sql_compilation: Some(sql_compilation.clone()),
             rust_compilation: None,
@@ -9546,7 +9575,7 @@ impl Storage for Mutex<DbModel> {
 
         // Apply changes: update
         pipeline.program_status = new_status;
-        pipeline.program_status_since = Utc::now();
+        pipeline.program_status_since = Timestamp::now();
         pipeline.program_error = ProgramError {
             sql_compilation: Some(sql_compilation.clone()),
             rust_compilation: None,
@@ -9579,7 +9608,7 @@ impl Storage for Mutex<DbModel> {
 
         // Apply changes: update
         pipeline.program_status = new_status;
-        pipeline.program_status_since = Utc::now();
+        pipeline.program_status_since = Timestamp::now();
         pipeline.program_error = ProgramError {
             sql_compilation: pipeline.program_error.sql_compilation,
             rust_compilation: Some(rust_compilation.clone()),
@@ -9612,7 +9641,7 @@ impl Storage for Mutex<DbModel> {
 
         // Apply changes: update
         pipeline.program_status = new_status;
-        pipeline.program_status_since = Utc::now();
+        pipeline.program_status_since = Timestamp::now();
         pipeline.program_error = ProgramError {
             sql_compilation: pipeline.program_error.sql_compilation,
             rust_compilation: pipeline.program_error.rust_compilation,
@@ -9758,7 +9787,7 @@ impl Storage for Mutex<DbModel> {
         pipeline.deployment_initial = Some(initial);
         pipeline.bootstrap_policy = Some(bootstrap_config);
         pipeline.deployment_resources_desired_status = new_resources_desired_status;
-        pipeline.deployment_resources_desired_status_since = Utc::now();
+        pipeline.deployment_resources_desired_status_since = Timestamp::now();
         pipeline.deployment_error = new_deployment_error;
         self.lock()
             .await
@@ -9796,7 +9825,7 @@ impl Storage for Mutex<DbModel> {
                 // Retain: pipeline.bootstrap_policy
             }
             pipeline.deployment_resources_desired_status = new_resources_desired_status;
-            pipeline.deployment_resources_desired_status_since = Utc::now();
+            pipeline.deployment_resources_desired_status_since = Timestamp::now();
             self.lock()
                 .await
                 .pipelines
@@ -9835,7 +9864,7 @@ impl Storage for Mutex<DbModel> {
             // Retain: pipeline.bootstrap_policy
         }
         pipeline.deployment_resources_desired_status = new_resources_desired_status;
-        pipeline.deployment_resources_desired_status_since = Utc::now();
+        pipeline.deployment_resources_desired_status_since = Timestamp::now();
         pipeline.refresh_version = Version(pipeline.refresh_version.0 + 1);
         self.lock()
             .await
@@ -9901,7 +9930,7 @@ impl Storage for Mutex<DbModel> {
         pipeline.deployment_error = None;
         pipeline.deployment_resources_status = new_resources_status;
         pipeline.deployment_resources_status_details = None;
-        pipeline.deployment_resources_status_since = Utc::now();
+        pipeline.deployment_resources_status_since = Timestamp::now();
         // Retain: pipeline.deployment_resources_desired_status
         // Retain: pipeline.deployment_resources_desired_status_since
         pipeline.deployment_runtime_status = None;
@@ -9981,14 +10010,14 @@ impl Storage for Mutex<DbModel> {
         pipeline.deployment_error = None;
         pipeline.deployment_resources_status = new_resources_status;
         pipeline.deployment_resources_status_details = Some(deployment_resources_status_details);
-        pipeline.deployment_resources_status_since = Utc::now();
+        pipeline.deployment_resources_status_since = Timestamp::now();
         // Retain: pipeline.deployment_resources_desired_status
         // Retain: pipeline.deployment_resources_desired_status_since
         pipeline.deployment_runtime_status = Some(new_runtime_status);
         pipeline.deployment_runtime_status_details = Some(new_runtime_status_details);
-        pipeline.deployment_runtime_status_since = Some(Utc::now());
+        pipeline.deployment_runtime_status_since = Some(Timestamp::now());
         pipeline.deployment_runtime_desired_status = Some(new_runtime_desired_status);
-        pipeline.deployment_runtime_desired_status_since = Some(Utc::now());
+        pipeline.deployment_runtime_desired_status_since = Some(Timestamp::now());
         pipeline.refresh_version = Version(pipeline.refresh_version.0 + 1);
         self.lock()
             .await
@@ -10035,9 +10064,9 @@ impl Storage for Mutex<DbModel> {
         pipeline.deployment_resources_status_details = Some(deployment_resources_status_details);
         pipeline.deployment_runtime_status = Some(new_runtime_status);
         pipeline.deployment_runtime_status_details = Some(new_runtime_status_details);
-        pipeline.deployment_runtime_status_since = Some(Utc::now());
+        pipeline.deployment_runtime_status_since = Some(Timestamp::now());
         pipeline.deployment_runtime_desired_status = Some(new_runtime_desired_status);
-        pipeline.deployment_runtime_desired_status_since = Some(Utc::now());
+        pipeline.deployment_runtime_desired_status_since = Some(Timestamp::now());
         if storage_status_details.is_some() {
             pipeline.storage_status_details = storage_status_details;
         }
@@ -10092,7 +10121,7 @@ impl Storage for Mutex<DbModel> {
         pipeline.deployment_initial = None;
         pipeline.bootstrap_policy = None;
         pipeline.deployment_resources_desired_status = ResourcesDesiredStatus::Stopped;
-        pipeline.deployment_resources_desired_status_since = Utc::now();
+        pipeline.deployment_resources_desired_status_since = Timestamp::now();
         self.lock()
             .await
             .pipelines
@@ -10114,7 +10143,7 @@ impl Storage for Mutex<DbModel> {
         pipeline.deployment_error = deployment_error;
         pipeline.deployment_resources_status = new_resources_status;
         pipeline.deployment_resources_status_details = None;
-        pipeline.deployment_resources_status_since = Utc::now();
+        pipeline.deployment_resources_status_since = Timestamp::now();
         pipeline.deployment_runtime_status = None;
         pipeline.deployment_runtime_status_since = None;
         pipeline.deployment_runtime_desired_status = None;
@@ -10152,7 +10181,7 @@ impl Storage for Mutex<DbModel> {
         pipeline.deployment_initial = None;
         pipeline.bootstrap_policy = None;
         pipeline.deployment_resources_desired_status = ResourcesDesiredStatus::Stopped;
-        pipeline.deployment_resources_desired_status_since = Utc::now();
+        pipeline.deployment_resources_desired_status_since = Timestamp::now();
         self.lock()
             .await
             .pipelines
@@ -10169,7 +10198,7 @@ impl Storage for Mutex<DbModel> {
         pipeline.deployment_error = Some(deployment_error);
         pipeline.deployment_resources_status = new_resources_status;
         pipeline.deployment_resources_status_details = None;
-        // Retain: pipeline.deployment_resources_status_since = Utc::now();
+        // Retain: pipeline.deployment_resources_status_since = Timestamp::now();
         pipeline.deployment_runtime_status = None;
         pipeline.deployment_runtime_status_since = None;
         pipeline.deployment_runtime_desired_status = None;
@@ -10238,9 +10267,9 @@ impl Storage for Mutex<DbModel> {
         // Retain: pipeline.deployment_error
         pipeline.deployment_resources_status = new_resources_status;
         pipeline.deployment_resources_status_details = None;
-        pipeline.deployment_resources_status_since = Utc::now();
+        pipeline.deployment_resources_status_since = Timestamp::now();
         pipeline.deployment_resources_desired_status = ResourcesDesiredStatus::Stopped;
-        pipeline.deployment_resources_desired_status_since = Utc::now();
+        pipeline.deployment_resources_desired_status_since = Timestamp::now();
         pipeline.deployment_runtime_status = None;
         pipeline.deployment_runtime_status_since = None;
         pipeline.deployment_runtime_desired_status = None;
@@ -10357,7 +10386,7 @@ impl Storage for Mutex<DbModel> {
         worker_id: usize,
         total_workers: usize,
     ) -> Result<(), DBError> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let before = self.lock().await.program_status_since();
         let pipelines = self
             .list_pipelines_across_all_tenants_for_monitoring()
@@ -10416,7 +10445,7 @@ impl Storage for Mutex<DbModel> {
         worker_id: usize,
         total_workers: usize,
     ) -> Result<(), DBError> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let before = self.lock().await.program_status_since();
         let pipelines = self
             .list_pipelines_across_all_tenants_for_monitoring()
@@ -10727,7 +10756,7 @@ impl Storage for Mutex<DbModel> {
             ClusterMonitorEventId(new_id),
             ExtendedClusterMonitorEvent {
                 id: ClusterMonitorEventId(new_id),
-                recorded_at: Utc::now(),
+                recorded_at: Timestamp::now(),
                 api_status: event_descr.api_status,
                 api_self_info: event_descr.api_self_info,
                 api_resources_info: event_descr.api_resources_info,
@@ -10758,7 +10787,8 @@ impl Storage for Mutex<DbModel> {
         let s1 = events.len() as u64;
         events.retain(|e| {
             first_event_id.is_some_and(|e1| e.id == e1)
-                || e.recorded_at >= Utc::now() - Duration::from_secs(retention_hours as u64 * 3600)
+                || e.recorded_at
+                    >= Timestamp::now() - Duration::from_secs(retention_hours as u64 * 3600)
         });
 
         // Exceeding retention number

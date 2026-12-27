@@ -14,9 +14,9 @@ use actix_web::{
     http::header::{CacheControl, CacheDirective},
     web::{self, Data as WebData, ReqData},
 };
-use chrono::{DateTime, Utc};
 use feldera_types::error::ErrorResponse;
 use feldera_types::runtime_status::{RuntimeDesiredStatus, RuntimeStatus};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use utoipa::{IntoParams, ToSchema};
@@ -27,7 +27,9 @@ use uuid::Uuid;
 #[derive(Serialize, ToSchema, PartialEq, Debug, Clone)]
 pub struct PipelineMonitorEventSelectedInfo {
     pub event_id: PipelineMonitorEventId,
-    pub recorded_at: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub recorded_at: Timestamp,
     pub deployment_resources_status: ResourcesStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deployment_resources_status_details: Option<Option<serde_json::Value>>,

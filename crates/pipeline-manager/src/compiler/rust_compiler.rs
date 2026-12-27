@@ -26,11 +26,12 @@ use crate::db::types::version::Version;
 use crate::error::source_error;
 use crate::has_unstable_feature;
 use aws_lc_rs::digest;
-use chrono::{DateTime, Utc};
+use feldera_datetime::DateTime;
 use feldera_types::config::PipelineConfigProgramInfo;
 use feldera_types::error::DetailedError;
 use futures_util::stream;
 use indoc::formatdoc;
+use jiff::Timestamp;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -2765,11 +2766,12 @@ async fn cleanup_rust_compilation(
     let found = HashSet::<String>::from_iter(found);
     for artifact_name in found.iter() {
         if !artifacts_in_use.contains(artifact_name) && !cleanup_state.contains_key(artifact_name) {
-            let expiration_datetime: DateTime<Utc> = (current_timestamp + CLEANUP_RETENTION).into();
+            let expiration = Timestamp::try_from(current_timestamp + CLEANUP_RETENTION)
+                .expect("the clock is before the year 9999");
             trace!(
                 "Rust compilation cleanup: artifact '{}' will be deleted some time after retention expires (currently: {})",
                 artifact_name,
-                expiration_datetime.format("%Y-%m-%d %H:%M:%S")
+                DateTime::from(expiration).format("%Y-%m-%d %H:%M:%S")
             );
             cleanup_state.insert(artifact_name.clone(), current_timestamp);
         }

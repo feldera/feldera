@@ -7,7 +7,7 @@ use crate::db::operations::pipeline_parsing::{
     parse_pipeline_row_monitoring, serialize_error_response, serialize_program_error,
 };
 use crate::db::operations::utils::{
-    maybe_tenant_id_foreign_key_constraint_err, maybe_unique_violation,
+    cut_to_micros, maybe_tenant_id_foreign_key_constraint_err, maybe_unique_violation,
 };
 use crate::db::types::deployment::merge_deployment_config_on_edit;
 use crate::db::types::pipeline::{
@@ -37,6 +37,7 @@ use feldera_types::error::ErrorResponse;
 use feldera_types::error::{DetailedError, debug_detail};
 use feldera_types::runtime_status::{BootstrapConfig, RuntimeDesiredStatus, RuntimeStatus};
 use feldera_types::size::ConfigSize;
+use jiff::tz::Offset;
 use rmp_serde::{from_slice, to_vec};
 use serde_json::json;
 use tokio_postgres::Row;
@@ -2674,7 +2675,7 @@ pub(crate) async fn store_support_data_collection(
         &[
             &pipeline_id.0,
             &tenant_id.0,
-            &support_bundle.time.naive_utc(),
+            &Offset::UTC.to_datetime(cut_to_micros(support_bundle.time)),
             &serialized_data,
         ],
     )

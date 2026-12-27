@@ -8,8 +8,8 @@
 
 use std::ops::RangeInclusive;
 
-use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta};
 use feldera_adapterlib::test::Updates;
+use feldera_datetime::{Date, DateTime, Time};
 use feldera_types::program_schema::{ColumnType, Relation, SqlType};
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::*;
@@ -140,7 +140,7 @@ fn non_null_value(column: &ColumnType) -> BoxedStrategy<Value> {
             .boxed(),
         SqlType::Time => (0..MICROS_PER_DAY)
             .prop_map(|micros| {
-                let time = NaiveTime::MIN + TimeDelta::microseconds(micros);
+                let time = time_of_day(micros);
                 Value::from(time.format("%H:%M:%S%.6f").to_string())
             })
             .boxed(),
@@ -235,14 +235,20 @@ fn decimal(mantissa: i128, scale: u32) -> String {
     format!("{sign}{whole}.{fraction}")
 }
 
+/// Returns the time of day `micros` microseconds after midnight.
+pub(crate) fn time_of_day(micros: i64) -> Time {
+    let (seconds, micros) = (micros / 1_000_000, micros % 1_000_000);
+    Time::from_second_of_day(seconds as u32, micros as u32 * 1_000).unwrap()
+}
+
 /// Returns the date `days` days after 1970-01-01.
-fn date(days: i64) -> NaiveDate {
-    DateTime::UNIX_EPOCH.date_naive() + TimeDelta::days(days)
+fn date(days: i64) -> Date {
+    Date::from_epoch_days(days).unwrap()
 }
 
 /// Returns the time `micros` microseconds after 1970-01-01 00:00:00.
-fn timestamp(micros: i64) -> chrono::NaiveDateTime {
-    DateTime::UNIX_EPOCH.naive_utc() + TimeDelta::microseconds(micros)
+fn timestamp(micros: i64) -> DateTime {
+    DateTime::from_epoch_micros(micros).unwrap()
 }
 
 /// Returns `bytes` as lowercase hex digits.

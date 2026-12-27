@@ -26,7 +26,6 @@ use arrow::datatypes::{
 use async_trait::async_trait;
 use atomic::Atomic;
 use bytemuck::NoUninit;
-use chrono::{DateTime, Utc};
 use datafusion::catalog::{ScanArgs, ScanResult, Session, TableProvider};
 use datafusion::common::Constraints;
 use datafusion::common::arrow::array::RecordBatch;
@@ -108,6 +107,7 @@ use feldera_types::transport::delta_table::{
     DeltaTableIngestMode, DeltaTableReaderConfig, DeltaTableTransactionMode,
 };
 use futures_util::{StreamExt, TryStreamExt};
+use jiff::Timestamp;
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -2040,7 +2040,7 @@ impl DeltaTableInputEndpointInner {
         let status = self.last_resume_status.lock().unwrap().clone();
         self.queue.push_with_aux(
             (None, Vec::new()),
-            Utc::now(),
+            Timestamp::now(),
             QueueEntry::ResumeInfo(status),
         );
     }
@@ -2474,7 +2474,7 @@ impl DeltaTableInputEndpointInner {
         // transaction open until every host has committed its part.  During a
         // snapshot, every queue entry's resume info is `None`.
         self.queue.push_entry(
-            InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::ResumeInfo(None))
+            InputQueueEntry::new_with_aux(Timestamp::now(), QueueEntry::ResumeInfo(None))
                 .with_start_transaction_on_all_hosts(label.clone()),
             Vec::new(),
         );
@@ -2715,7 +2715,7 @@ impl DeltaTableInputEndpointInner {
         };
 
         // Use the time when we started reading the snapshot as the ingestion timestamp for the snapshot.
-        let timestamp = Utc::now();
+        let timestamp = Timestamp::now();
 
         let groups = self
             .snapshot_groups(table, &query(SNAPSHOT_CHUNK_TABLE))
@@ -2977,7 +2977,7 @@ impl DeltaTableInputEndpointInner {
         adds: &[AddAction],
         ranges: Vec<Range<usize>>,
         query: &str,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         input_stream: &mut dyn ArrowStream,
         receiver: &mut Receiver<PipelineState>,
     ) -> AnyResult<usize> {
@@ -3055,7 +3055,7 @@ impl DeltaTableInputEndpointInner {
         receiver: &mut Receiver<PipelineState>,
     ) -> AnyResult<usize> {
         // Use the time when we started reading the snapshot as the ingestion timestamp for the snapshot.
-        let timestamp = Utc::now();
+        let timestamp = Timestamp::now();
 
         let total_records = self
             .read_ordered_snapshot_inner(table, input_stream, receiver)
@@ -3256,7 +3256,7 @@ impl DeltaTableInputEndpointInner {
                 if !done {
                     self.queue.push_entry(
                         InputQueueEntry::new_with_aux(
-                            Utc::now(),
+                            Timestamp::now(),
                             QueueEntry::ResumeInfo(Some(DeltaResumeInfo::snapshot_mode(
                                 // We verified that the table version is not None in the open_table method.
                                 table.version().unwrap() as i64,
@@ -3637,7 +3637,7 @@ impl DeltaTableInputEndpointInner {
             if !self.config.snapshot() {
                 self.queue.push_with_aux(
                     (None, Vec::new()),
-                    Utc::now(),
+                    Timestamp::now(),
                     QueueEntry::ResumeInfo(Some(DeltaResumeInfo::follow_mode(version, false))),
                 );
             }
@@ -3786,7 +3786,7 @@ impl DeltaTableInputEndpointInner {
                         // Empty buffer to indicate eoi.
                         self.queue.push_with_aux(
                             (None, Vec::new()),
-                            Utc::now(),
+                            Timestamp::now(),
                             QueueEntry::ResumeInfo(Some(DeltaResumeInfo::eoi())),
                         );
 
@@ -4808,8 +4808,8 @@ impl DeltaTableInputEndpointInner {
 
         // Create a job queue to efficiently parse record batches retrieved by the query.
         let job_queue = JobQueue::<
-            (RecordBatch, DateTime<Utc>),
-            (Option<StagedInputBuffer>, Vec<ParseError>, DateTime<Utc>),
+            (RecordBatch, Timestamp),
+            (Option<StagedInputBuffer>, Vec<ParseError>, Timestamp),
         >::new(
             num_parsers,
             move || {
@@ -4838,7 +4838,7 @@ impl DeltaTableInputEndpointInner {
         );
 
         // Use the timestamp when we start retrieving the next batch as the ingestion timestamp.
-        let mut timestamp = Utc::now();
+        let mut timestamp = Timestamp::now();
 
         while let Some(batch) = stream.next().await {
             if *receiver.borrow() != PipelineState::Running {
@@ -4886,7 +4886,7 @@ impl DeltaTableInputEndpointInner {
 
             // Use the timestamp when the batch was retrieved as the ingestion timestamp.
             job_queue.push_job((batch, timestamp)).await;
-            timestamp = Utc::now();
+            timestamp = Timestamp::now();
         }
 
         job_queue.flush().await;
@@ -5035,7 +5035,7 @@ impl DeltaTableInputEndpointInner {
         self.advance_schema(new_version, actions).await?;
 
         // Use the time when we _started_ reading transaction data as the ingestion timestamp.
-        let timestamp = Utc::now();
+        let timestamp = Timestamp::now();
 
         if self.config.is_cdc() {
             self.process_cdc_transaction(
@@ -7805,12 +7805,10 @@ mod read_schema_tests {
             .column(0)
             .as_primitive::<arrow::datatypes::TimestampMicrosecondType>()
             .value(0);
-        let expected = chrono::NaiveDate::from_ymd_opt(9999, 12, 31)
+        let expected = feldera_datetime::Date::new(9999, 12, 31)
             .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_micros();
+            .midnight()
+            .epoch_micros();
         assert_eq!(big_date, expected);
     }
 }
@@ -8207,7 +8205,6 @@ pub mod distributed_snapshot_tests {
         array::{Int64Array, RecordBatch, StringArray},
         datatypes::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema},
     };
-    use chrono::Utc;
     use datafusion::datasource::MemTable;
     use deltalake::{
         DeltaTable,
@@ -8228,6 +8225,7 @@ pub mod distributed_snapshot_tests {
         serde_with_context::SqlSerdeConfig,
         transport::delta_table::DeltaTableReaderConfig,
     };
+    use jiff::Timestamp;
     use serde_json::json;
     use std::{collections::BTreeMap, sync::Arc};
     #[cfg(test)]
@@ -8930,7 +8928,7 @@ pub mod distributed_snapshot_tests {
                 // The snapshot's first records start its transaction.
                 let transaction = Some(Some("snapshot-0".to_string()));
                 endpoint.queue.push_entry(
-                    InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::ResumeInfo(None))
+                    InputQueueEntry::new_with_aux(Timestamp::now(), QueueEntry::ResumeInfo(None))
                         .with_start_transaction(transaction.clone()),
                     Vec::new(),
                 );

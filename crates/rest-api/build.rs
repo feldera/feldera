@@ -1,4 +1,5 @@
-use progenitor::{GenerationSettings, InterfaceStyle};
+use progenitor::{GenerationSettings, InterfaceStyle, TypeImpl};
+use serde_json::json;
 use std::{env, fs, path::Path};
 
 fn type_replacement() -> Vec<(&'static str, &'static str)> {
@@ -252,6 +253,12 @@ fn main() {
         let impls = vec![];
         settings.with_replacement(from, to, impls.into_iter());
     }
+    let date_time_schema = json!({"type": "string", "format": "date-time"});
+    settings.with_conversion(
+        serde_json::from_value(date_time_schema).unwrap(),
+        "::feldera_datetime::DateTime",
+        [TypeImpl::Display].into_iter(),
+    );
 
     let mut generator = progenitor::Generator::new(&settings);
 

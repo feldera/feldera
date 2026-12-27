@@ -1,91 +1,24 @@
-//! This RFC 3339 parser is adapted from the `chrono` crate. The only change is that we make the
-//! timezone component optional, allowing, e.g., `2025-11-15T16:39:57` and `2025-11-15 16:39:57`
-//! timestamps. Unfortunately, this simple change required copying a bunch of `chrono`-internal code.
-//!
-//! Since the chrono error type cannot be instantiated outside of the `chrono` crate, we changed
-//! the implementation to return a `String` error message instead. This gave us the ability to
-//! return more detailed error messages.
+//! An RFC 3339 parser with an optional time zone, for texts such as `2025-11-15T16:39:57` and
+//! `2025-11-15 16:39:57`. Its errors say which part of the text is wrong. Adapted from the
+//! `chrono` crate.
 
-use chrono::{DateTime, FixedOffset, format::Parsed};
+use feldera_datetime::{Date, Offset, OffsetDateTime, ParseErrorKind, Time};
 
-/// Parses an RFC 3339 date-and-time string into a `DateTime<FixedOffset>` value.
-///
-/// Parses all valid RFC 3339 values (as well as the subset of valid ISO 8601 values that are
-/// also valid RFC 3339 date-and-time values) and returns a new [`DateTime`] with a
-/// [`FixedOffset`] corresponding to the parsed timezone. While RFC 3339 values come in a wide
-/// variety of shapes and sizes, `1996-12-19T16:39:57-08:00` is an example of the most commonly
-/// encountered variety of RFC 3339 formats.
-///
-/// Why isn't this named `parse_from_iso8601`? That's because ISO 8601 allows representing
-/// values in a wide range of formats, only some of which represent actual date-and-time
-/// instances (rather than periods, ranges, dates, or times). Some valid ISO 8601 values are
-/// also simultaneously valid RFC 3339 values, but not all RFC 3339 values are valid ISO 8601
-/// values (or the other way around).
-pub(crate) fn parse_timestamp_from_rfc3339(s: &str) -> Result<DateTime<FixedOffset>, String> {
-    let mut parsed = Parsed::new();
-    let (s, _) = parse_rfc3339(&mut parsed, s)?;
-    if !s.is_empty() {
-        return Err(format!(
-            "RFC3339 string is too long; trailing characters: {s}"
-        ));
-    }
-    parsed.to_datetime().map_err(|e| e.to_string())
-}
+/// Parses an RFC 3339 date and time, such as `1996-12-19T16:39:57-08:00`. A text without an
+/// offset is a time in UTC.
+pub(crate) fn parse_timestamp_from_rfc3339(s: &str) -> Result<OffsetDateTime, String> {
+    // Section 5.6 of RFC 3339, with these additions:
+    //
+    // - A space can separate the date and the time.
+    // - The offset can be missing.
+    // - The digits of a fraction after the ninth are skipped.
+    let (s, year) = scan::number(s, 4, 4)?;
+    let s = scan::char(s, b'-')?;
+    let (s, month) = scan::number_in(s, 1..=12)?;
+    let s = scan::char(s, b'-')?;
+    let (s, day) = scan::number_in(s, 1..=31)?;
 
-pub(crate) fn parse_rfc3339<'a>(
-    parsed: &mut Parsed,
-    mut s: &'a str,
-) -> Result<(&'a str, ()), String> {
-    macro_rules! try_consume {
-        ($e:expr_2021) => {{
-            let (s_, v) = $e.map_err(|e| e.to_string())?;
-            s = s_;
-            v
-        }};
-    }
-
-    // an adapted RFC 3339 syntax from Section 5.6:
-    //
-    // date-fullyear  = 4DIGIT
-    // date-month     = 2DIGIT ; 01-12
-    // date-mday      = 2DIGIT ; 01-28, 01-29, 01-30, 01-31 based on month/year
-    // time-hour      = 2DIGIT ; 00-23
-    // time-minute    = 2DIGIT ; 00-59
-    // time-second    = 2DIGIT ; 00-58, 00-59, 00-60 based on leap second rules
-    // time-secfrac   = "." 1*DIGIT
-    // time-numoffset = ("+" / "-") time-hour ":" time-minute
-    // time-offset    = "Z" / time-numoffset
-    // partial-time   = time-hour ":" time-minute ":" time-second [time-secfrac]
-    // full-date      = date-fullyear "-" date-month "-" date-mday
-    // full-time      = partial-time time-offset
-    // date-time      = full-date "T" full-time
-    //
-    // some notes:
-    //
-    // - quoted characters can be in any mixture of lower and upper cases.
-    //
-    // - it may accept any number of fractional digits for seconds.
-    //   for Chrono, this means that we should skip digits past first 9 digits.
-    //
-    // - unlike RFC 2822, the valid offset ranges from -23:59 to +23:59.
-    //   note that this restriction is unique to RFC 3339 and not ISO 8601.
-    //   since this is not a typical Chrono behavior, we check it earlier.
-    //
-    // - For readability a full-date and a full-time may be separated by a space character.
-
-    parsed
-        .set_year(try_consume!(scan::number(s, 4, 4)))
-        .map_err(|e| e.to_string())?;
-    s = scan::char(s, b'-')?;
-    parsed
-        .set_month(try_consume!(scan::number(s, 2, 2)))
-        .map_err(|e| e.to_string())?;
-    s = scan::char(s, b'-')?;
-    parsed
-        .set_day(try_consume!(scan::number(s, 2, 2)))
-        .map_err(|e| e.to_string())?;
-
-    s = match s.as_bytes().first() {
+    let s = match s.as_bytes().first() {
         Some(&b't' | &b'T' | &b' ') => &s[1..],
         Some(c) => {
             return Err(format!(
@@ -100,43 +33,59 @@ pub(crate) fn parse_rfc3339<'a>(
         }
     };
 
-    parsed
-        .set_hour(try_consume!(scan::number(s, 2, 2)))
-        .map_err(|e| e.to_string())?;
-    s = scan::char(s, b':')?;
-    parsed
-        .set_minute(try_consume!(scan::number(s, 2, 2)))
-        .map_err(|e| e.to_string())?;
-    s = scan::char(s, b':')?;
-    parsed
-        .set_second(try_consume!(scan::number(s, 2, 2)))
-        .map_err(|e| e.to_string())?;
-    if s.starts_with('.') {
-        let nanosecond = try_consume!(scan::nanosecond(&s[1..]));
-        parsed
-            .set_nanosecond(nanosecond)
-            .map_err(|e| e.to_string())?;
-    }
+    let (s, hour) = scan::number_in(s, 0..=23)?;
+    let s = scan::char(s, b':')?;
+    let (s, minute) = scan::number_in(s, 0..=59)?;
+    let s = scan::char(s, b':')?;
+    let (s, second) = scan::number_in(s, 0..=60)?;
+    let (s, nanosecond) = match s.strip_prefix('.') {
+        Some(fraction) => scan::nanosecond(fraction)?,
+        None => (s, 0),
+    };
 
-    let offset = try_consume!(scan::timezone_offset(s, |s| scan::char(s, b':'),));
-    // This range check is similar to the one in `FixedOffset::east_opt`, so it would be redundant.
-    // But it is possible to read the offset directly from `Parsed`. We want to only successfully
-    // populate `Parsed` if the input is fully valid RFC 3339.
-    // Max for the hours field is `23`, and for the minutes field `59`.
+    let (s, offset_seconds) = scan::timezone_offset(s, |s| scan::char(s, b':'))?;
     const MAX_RFC3339_OFFSET: i32 = (23 * 60 + 59) * 60;
-    if !(-MAX_RFC3339_OFFSET..=MAX_RFC3339_OFFSET).contains(&offset) {
+    if !(-MAX_RFC3339_OFFSET..=MAX_RFC3339_OFFSET).contains(&offset_seconds) {
         return Err(format!(
-            "offset {offset} is out of range; expected range is -{MAX_RFC3339_OFFSET}..={MAX_RFC3339_OFFSET}"
+            "offset {offset_seconds} is out of range; expected range is -{MAX_RFC3339_OFFSET}..={MAX_RFC3339_OFFSET}"
         ));
     }
-    parsed
-        .set_offset(i64::from(offset))
-        .map_err(|e| e.to_string())?;
+    if !s.is_empty() {
+        return Err(format!(
+            "RFC3339 string is too long; trailing characters: {s}"
+        ));
+    }
 
-    Ok((s, ()))
+    let (second, leap_nanos) = if second == 60 {
+        (59, 1_000_000_000)
+    } else {
+        (second, 0)
+    };
+    Date::new(year as i32, month, day)
+        .zip(Time::new(
+            hour,
+            minute,
+            second,
+            leap_nanos + nanosecond as u32,
+        ))
+        .zip(Offset::from_seconds(offset_seconds))
+        .and_then(|((date, time), offset)| OffsetDateTime::from_local(date.at(time), offset))
+        .ok_or_else(|| ParseErrorKind::OutOfRange.to_string())
 }
 
 mod scan {
+    use super::ParseErrorKind;
+    use std::ops::RangeInclusive;
+
+    /// Tries to parse a number of two digits in `range`.
+    pub(super) fn number_in(s: &str, range: RangeInclusive<i64>) -> Result<(&str, u32), String> {
+        let (s, number) = number(s, 2, 2)?;
+        if !range.contains(&number) {
+            return Err(ParseErrorKind::OutOfRange.to_string());
+        }
+        Ok((s, number as u32))
+    }
+
     /// Tries to parse the non-negative number from `min` to `max` digits.
     ///
     /// The absence of digits at all is an unconditional error.
@@ -354,25 +303,25 @@ mod test {
         let timestamp = parse_timestamp_from_rfc3339("2025-11-15T16:39:57+00:00").unwrap();
         assert_eq!(
             timestamp,
-            DateTime::parse_from_rfc3339("2025-11-15T16:39:57+00:00").unwrap()
+            OffsetDateTime::parse_rfc3339("2025-11-15T16:39:57+00:00").unwrap()
         );
 
         let timestamp = parse_timestamp_from_rfc3339("2025-11-15 16:39:57+00:00").unwrap();
         assert_eq!(
             timestamp,
-            DateTime::parse_from_rfc3339("2025-11-15T16:39:57+00:00").unwrap()
+            OffsetDateTime::parse_rfc3339("2025-11-15T16:39:57+00:00").unwrap()
         );
 
         let timestamp = parse_timestamp_from_rfc3339("2025-11-15 16:39:57").unwrap();
         assert_eq!(
             timestamp,
-            DateTime::parse_from_rfc3339("2025-11-15T16:39:57+00:00").unwrap()
+            OffsetDateTime::parse_rfc3339("2025-11-15T16:39:57+00:00").unwrap()
         );
 
         let timestamp = parse_timestamp_from_rfc3339("2025-11-15 16:39:57+02:00").unwrap();
         assert_eq!(
             timestamp,
-            DateTime::parse_from_rfc3339("2025-11-15T16:39:57+02:00").unwrap()
+            OffsetDateTime::parse_rfc3339("2025-11-15T16:39:57+02:00").unwrap()
         );
 
         let result = parse_timestamp_from_rfc3339("2025-11-15 16:39");

@@ -24,9 +24,10 @@ use actix_web::{
     web::{self, Data as WebData, ReqData},
 };
 use async_stream::try_stream;
-use chrono::{DateTime, Utc};
+use feldera_datetime::DateTime;
 use feldera_types::constants::NO_USER_DATA_HEADER;
 use futures_util::{Stream, TryStreamExt};
+use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::HashSet;
 use tokio::time::{Instant, interval_at};
@@ -38,7 +39,8 @@ use tracing::error;
 struct BundleMetadata<'a> {
     /// Wire format version of the metadata document itself.
     metadata_version: u32,
-    requested_at: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    requested_at: Timestamp,
     pipeline: PipelineMetadata<'a>,
     collections: Vec<CollectionMetadata>,
 }
@@ -47,7 +49,8 @@ struct BundleMetadata<'a> {
 struct PipelineMetadata<'a> {
     name: &'a str,
     status: String,
-    status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    status_since: Timestamp,
     /// Present only when the desired status differs from the current status.
     #[serde(skip_serializing_if = "Option::is_none")]
     desired_status: Option<String>,
@@ -57,7 +60,8 @@ struct PipelineMetadata<'a> {
 struct CollectionMetadata {
     /// Directory inside the ZIP that holds this collection's files.
     directory: String,
-    time: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    time: Timestamp,
     /// Version of the support bundle data format that produced this entry.
     data_version: u32,
     #[serde(flatten)]
@@ -66,11 +70,13 @@ struct CollectionMetadata {
 
 const METADATA_VERSION: u32 = 1;
 
-/// Format `DateTime<Utc>` for use as a directory name. Colons are problematic
+/// Format a time for use as a directory name. Colons are problematic
 /// on some filesystems and inside ZIP tooling, so we use a hyphen-separated
 /// layout (e.g., `2026-05-25T12-34-56.789Z`).
-fn timestamp_dir(time: &DateTime<Utc>) -> String {
-    time.format("%Y-%m-%dT%H-%M-%S%.fZ").to_string()
+fn timestamp_dir(time: Timestamp) -> String {
+    DateTime::from(time)
+        .format("%Y-%m-%dT%H-%M-%S%.fZ")
+        .to_string()
 }
 
 /// Reserve a unique directory name inside the ZIP. If `candidate` was already
@@ -212,9 +218,13 @@ impl SupportBundleZip {
     /// Writes a line to `COLLECTION_LOG`, and flushes the compressor so that
     /// the line is ready to send.
     fn log(&mut self, line: &str) -> Result<(), ManagerError> {
-        writeln!(self.zip, "{} {line}", Utc::now().to_rfc3339())
-            .and_then(|()| self.zip.flush())
-            .map_err(|e| bundle_error("Failed to write the collection log", e))
+        writeln!(
+            self.zip,
+            "{} {line}",
+            DateTime::from(Timestamp::now()).to_rfc3339()
+        )
+        .and_then(|()| self.zip.flush())
+        .map_err(|e| bundle_error("Failed to write the collection log", e))
     }
 
     /// Adds the entries of one collection, in its own directory.
@@ -223,7 +233,7 @@ impl SupportBundleZip {
         data: &SupportBundleData,
         params: &SupportBundleParameters,
     ) -> Result<(), ManagerError> {
-        let directory = unique_directory(&timestamp_dir(&data.time), &mut self.used_dirs);
+        let directory = unique_directory(&timestamp_dir(data.time), &mut self.used_dirs);
         let zip = &mut self.zip;
         let mut add_to_zip =
             |filename: &str, content: ZipContent<'_>| -> Result<(), Box<dyn std::error::Error>> {
@@ -279,7 +289,7 @@ impl SupportBundleZip {
 
         let metadata = BundleMetadata {
             metadata_version: METADATA_VERSION,
-            requested_at: Utc::now(),
+            requested_at: Timestamp::now(),
             pipeline: PipelineMetadata {
                 name: &pipeline.name,
                 status: format!("{:?}", combined_status),
@@ -405,12 +415,16 @@ fn render_metadata_text(meta: &BundleMetadata<'_>) -> String {
     let mut out = String::with_capacity(8 * 1024);
     out.push_str("\n# Support Bundle Table of Contents\n\n");
     let _ = writeln!(&mut out, "Pipeline: {}", meta.pipeline.name);
-    let _ = writeln!(&mut out, "Requested at: {}", meta.requested_at.to_rfc3339());
+    let _ = writeln!(
+        &mut out,
+        "Requested at: {}",
+        DateTime::from(meta.requested_at).to_rfc3339()
+    );
     let _ = writeln!(
         &mut out,
         "Pipeline Status: {} (since {})",
         meta.pipeline.status,
-        meta.pipeline.status_since.to_rfc3339()
+        DateTime::from(meta.pipeline.status_since).to_rfc3339()
     );
     if let Some(desired) = &meta.pipeline.desired_status {
         let _ = writeln!(&mut out, "Pipeline Desired Status: {desired}");
@@ -420,7 +434,7 @@ fn render_metadata_text(meta: &BundleMetadata<'_>) -> String {
         let _ = write!(
             &mut out,
             "\n## Collection {idx} ({})\nDirectory: {}/\n",
-            collection.time.to_rfc3339(),
+            DateTime::from(collection.time).to_rfc3339(),
             collection.directory
         );
 
@@ -579,6 +593,7 @@ mod tests {
     use crate::db::types::resources_status::{ResourcesDesiredStatus, ResourcesStatus};
     use crate::db::types::storage::StorageStatus;
     use crate::db::types::version::Version;
+    use jiff::SignedDuration;
     use std::collections::BTreeSet;
     use std::io::Read;
     use uuid::Uuid;
@@ -626,6 +641,27 @@ mod tests {
     fn read_zip(buffer: &[u8]) -> ZipArchive<std::io::Cursor<&[u8]>> {
         check_compression_and_data_descriptors(buffer).unwrap();
         ZipArchive::new(std::io::Cursor::new(buffer)).unwrap()
+    }
+
+    /// Directory names and `metadata.txt` show a fraction with 3, 6 or 9 digits.
+    #[test]
+    fn times_in_a_bundle_have_a_fixed_format() {
+        let time: Timestamp = "2026-05-25T12:34:56.78Z".parse().unwrap();
+        assert_eq!(timestamp_dir(time), "2026-05-25T12-34-56.780Z");
+
+        let text = render_metadata_text(&BundleMetadata {
+            metadata_version: METADATA_VERSION,
+            requested_at: time,
+            pipeline: PipelineMetadata {
+                name: "p1",
+                status: "Running".to_string(),
+                status_since: "2026-05-25T12:00:00Z".parse().unwrap(),
+                desired_status: None,
+            },
+            collections: vec![],
+        });
+        assert!(text.contains("Requested at: 2026-05-25T12:34:56.780+00:00\n"));
+        assert!(text.contains("Running (since 2026-05-25T12:00:00+00:00)\n"));
     }
 
     #[tokio::test]
@@ -957,7 +993,7 @@ mod tests {
     async fn duplicate_collection_timestamps_get_suffixed_directories() {
         let descr = fake_pipeline("p1");
         let params = SupportBundleParameters::default();
-        let shared_time = chrono::Utc::now();
+        let shared_time = Timestamp::now();
         let mut a = SupportBundleData::test_data();
         let mut b = SupportBundleData::test_data();
         a.time = shared_time;
@@ -976,7 +1012,7 @@ mod tests {
             .filter_map(|n| n.split('/').next())
             .collect();
         assert_eq!(dirs.len(), 2);
-        let base = timestamp_dir(&shared_time);
+        let base = timestamp_dir(shared_time);
         assert!(dirs.contains(base.as_str()));
         assert!(dirs.contains(format!("{base}-1").as_str()));
     }
@@ -1050,8 +1086,8 @@ mod tests {
         );
         let mut fresh = SupportBundleData::test_data();
         fresh.stats = Ok(br#"{"inputs":[],"outputs":[]}"#.to_vec());
-        fresh.time = stored.time + chrono::Duration::days(1);
-        let fresh_dir = timestamp_dir(&fresh.time);
+        fresh.time = stored.time + SignedDuration::from_hours(24);
+        let fresh_dir = timestamp_dir(fresh.time);
         let params = SupportBundleParameters {
             no_user_data: true,
             ..Default::default()
@@ -1178,8 +1214,8 @@ mod tests {
     #[tokio::test]
     async fn limit_counts_the_new_collection() {
         let mut new = SupportBundleData::test_data();
-        new.time += chrono::Duration::days(1);
-        let new_dir = timestamp_dir(&new.time);
+        new.time += SignedDuration::from_hours(24);
+        let new_dir = timestamp_dir(new.time);
         let params = SupportBundleParameters {
             limit: Some(1),
             ..Default::default()

@@ -23,7 +23,6 @@ use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_types::secret_redaction::SecretRedactor;
 
 use anyhow::{Result as AnyResult, anyhow};
-use chrono::Utc;
 use feldera_adapterlib::{
     PipelineState,
     format::{BufferSize, Parser},
@@ -42,6 +41,7 @@ use feldera_types::{
     program_schema::Relation,
     transport::clock::ClockConfig,
 };
+use jiff::Timestamp;
 use rmpv::Value as RmpValue;
 use std::{
     borrow::Cow,
@@ -378,7 +378,7 @@ impl ClockReader {
                              seek: serde_json::Value::Null,
                              replay: RmpValue::from(now),
                              hash: 0
-                        }), vec![Watermark::new(Utc::now(), None)]);
+                        }), vec![Watermark::new(Timestamp::now(), None)]);
 
                         current_now_ms = now;
 
@@ -443,9 +443,10 @@ pub mod test {
 
     /// Returns `rfc3339` in milliseconds since the epoch.
     fn millis(rfc3339: &str) -> i64 {
-        chrono::DateTime::parse_from_rfc3339(rfc3339)
+        feldera_datetime::OffsetDateTime::parse_rfc3339(rfc3339)
             .unwrap()
-            .timestamp_millis()
+            .utc()
+            .epoch_millis()
     }
 
     /// Returns the number of ticks that the circuit received, and the last one in milliseconds
@@ -697,7 +698,7 @@ pub mod test {
     /// the wall clock is supplied by the test, not read from the system.
     #[test]
     fn test_current_time_with_offset() {
-        use chrono::{TimeZone, Utc};
+        use feldera_datetime::DateTime;
         use feldera_types::transport::clock::ClockConfig;
         use std::time::{Duration, UNIX_EPOCH};
 
@@ -706,8 +707,8 @@ pub mod test {
         let wall_ms: i64 = 1_700_000_000_000;
         let wall = UNIX_EPOCH + Duration::from_millis(wall_ms as u64);
 
-        let make = |target: chrono::DateTime<Utc>| {
-            let target_ms = target.timestamp_millis();
+        let make = |target: DateTime| {
+            let target_ms = target.epoch_millis();
             let cfg = ClockConfig {
                 clock_resolution: Some(ConfigDuration::from_secs(1)),
                 timezone_offset_ms: 0,
@@ -722,21 +723,21 @@ pub mod test {
         };
 
         for target in [
-            Utc.with_ymd_and_hms(1970, 1, 1, 0, 0, 0).unwrap(),
-            Utc.with_ymd_and_hms(2036, 1, 1, 0, 0, 0).unwrap(),
+            DateTime::parse("1970-01-01 00:00:00", "%F %T").unwrap(),
+            DateTime::parse("2036-01-01 00:00:00", "%F %T").unwrap(),
             // Upper bound of the documented supported range.
-            Utc.with_ymd_and_hms(9999, 12, 31, 23, 59, 59).unwrap(),
+            DateTime::parse("9999-12-31 23:59:59", "%F %T").unwrap(),
         ] {
             let (cfg, delta) = make(target);
             let ts = super::ClockReader::current_time_at(&cfg, wall, delta);
-            assert_eq!(ts, target.timestamp_millis(), "target {target}");
+            assert_eq!(ts, target.epoch_millis(), "target {target}");
         }
     }
 
     /// Pre-epoch anchors emit negative epoch-ms verbatim (no clamping).
     #[test]
     fn test_current_time_with_pre_epoch_offset() {
-        use chrono::{TimeZone, Utc};
+        use feldera_datetime::DateTime;
         use feldera_types::transport::clock::ClockConfig;
         use std::time::{Duration, UNIX_EPOCH};
 
@@ -744,11 +745,11 @@ pub mod test {
         let wall = UNIX_EPOCH + Duration::from_millis(wall_ms as u64);
 
         for target in [
-            Utc.with_ymd_and_hms(1, 1, 1, 0, 0, 0).unwrap(),
-            Utc.with_ymd_and_hms(1950, 1, 1, 0, 0, 0).unwrap(),
-            Utc.timestamp_millis_opt(-1).unwrap(),
+            DateTime::parse("0001-01-01 00:00:00", "%F %T").unwrap(),
+            DateTime::parse("1950-01-01 00:00:00", "%F %T").unwrap(),
+            DateTime::from_epoch_millis(-1).unwrap(),
         ] {
-            let target_ms = target.timestamp_millis();
+            let target_ms = target.epoch_millis();
             let config = ClockConfig {
                 clock_resolution: Some(ConfigDuration::from_secs(1)),
                 timezone_offset_ms: 0,
@@ -806,9 +807,10 @@ pub mod test {
                 "dev_tweaks": { "now_offset": "2036-01-01T00:00:00Z" },
             })),
             Some(
-                chrono::DateTime::parse_from_rfc3339("2036-01-01T00:00:00Z")
+                feldera_datetime::OffsetDateTime::parse_rfc3339("2036-01-01T00:00:00Z")
                     .unwrap()
-                    .timestamp_millis()
+                    .utc()
+                    .epoch_millis()
             ),
         );
         // No override → no target.
