@@ -2,9 +2,9 @@ use crate::db::error::DBError;
 use crate::db::types::program::ProgramStatus;
 use crate::db::types::resources_status::{ResourcesDesiredStatus, ResourcesStatus};
 use crate::db::types::storage::StorageStatus;
-use chrono::{DateTime, Utc};
 use feldera_types::error::ErrorResponse;
 use feldera_types::runtime_status::{RuntimeDesiredStatus, RuntimeStatus};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::convert::TryFrom;
 use std::fmt;
@@ -89,7 +89,9 @@ pub struct ClusterMonitorEvent {
 
     /// Timestamp at which the event was recorded in the database. Because collecting the data for
     /// the health checks can take time, this timestamp is approximate.
-    pub recorded_at: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub recorded_at: Timestamp,
 
     /// Collective API server(s) status.
     pub api_status: MonitorStatus,
@@ -109,7 +111,9 @@ pub struct ExtendedClusterMonitorEvent {
 
     /// Timestamp at which the event was recorded in the database. Because collecting the data for
     /// the health checks can take time, this timestamp is approximate.
-    pub recorded_at: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub recorded_at: Timestamp,
 
     /// Collective API server(s) status.
     pub api_status: MonitorStatus,
@@ -160,7 +164,9 @@ impl Display for PipelineMonitorEventId {
 #[derive(Clone, Debug, Serialize, ToSchema, PartialEq)]
 pub struct PipelineMonitorEvent {
     pub event_id: PipelineMonitorEventId,
-    pub recorded_at: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub recorded_at: Timestamp,
     pub deployment_resources_status: ResourcesStatus,
     pub deployment_resources_desired_status: ResourcesDesiredStatus,
     pub deployment_runtime_status: Option<RuntimeStatus>,
@@ -174,7 +180,9 @@ pub struct PipelineMonitorEvent {
 #[derive(Clone, Debug, Serialize, ToSchema, PartialEq)]
 pub struct ExtendedPipelineMonitorEvent {
     pub event_id: PipelineMonitorEventId,
-    pub recorded_at: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub recorded_at: Timestamp,
     pub deployment_resources_status: ResourcesStatus,
     pub deployment_resources_status_details: Option<serde_json::Value>,
     pub deployment_resources_desired_status: ResourcesDesiredStatus,

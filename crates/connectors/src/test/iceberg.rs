@@ -8,9 +8,9 @@ use crate::{
         published_schema, read, relations,
     },
 };
-use chrono::{NaiveDateTime, TimeDelta};
 use crossbeam::channel::Receiver;
 use feldera_adapterlib::test::{ConnectorTestEngine, Updates, ZSet, wait};
+use feldera_datetime::DateTime;
 use feldera_types::{
     adapter_stats::{ConnectorHealthStatus, TransactionStatus},
     program_schema::{ColumnType, Field, Relation},
@@ -255,8 +255,7 @@ fn basic(id: usize) -> Value {
 pub(crate) fn data(n_records: usize) -> Vec<Value> {
     let mut result = Vec::with_capacity(n_records);
 
-    let mut time =
-        NaiveDateTime::parse_from_str("2024-01-01 00:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+    let mut time = DateTime::parse("2024-01-01 00:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
 
     for i in 0..n_records {
         result.push(json!({
@@ -272,7 +271,7 @@ pub(crate) fn data(n_records: usize) -> Vec<Value> {
             "s": format!("s{i}"),
             "fixed": [0, 0, 0, 0, 0],
             "varbin": [0, 0, 0, 0, 0],
-            "tstz": time.and_utc().format("%F %T%.f%:z").to_string(),
+            "tstz": time.format_utc("%F %T%.f%:z").to_string(),
             "string_array": [format!("a{i}"), format!("b{i}")],
             "struct1": basic(i),
             "struct_array": [basic(i)],
@@ -280,7 +279,7 @@ pub(crate) fn data(n_records: usize) -> Vec<Value> {
             "string_struct_map": { format!("k{i}"): basic(i) },
         }));
 
-        time += TimeDelta::seconds(1);
+        time = time.checked_add_seconds(1).unwrap();
     }
 
     result
@@ -423,7 +422,7 @@ pub fn localfs_input_test_datetime(engine: &dyn PipelineTestEngine) {
     );
 
     // Between the appends: the first is visible, the second is not.
-    let read_at = chrono::DateTime::from_timestamp_millis((stamps[0] + stamps[1]) / 2)
+    let read_at = DateTime::from_epoch_millis((stamps[0] + stamps[1]) / 2)
         .unwrap()
         .to_rfc3339();
     let (json_file, _metrics) = iceberg_snapshot_to_json(

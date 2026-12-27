@@ -15,7 +15,8 @@ feldera-types = { workspace = true }
 feldera-adapterlib = { workspace = true }
 feldera-storage = { workspace = true }
 anyhow = { workspace = true }
-chrono = { workspace = true }
+feldera-datetime = { workspace = true }
+jiff = { workspace = true }
 feldera-fxp = { workspace = true, features = ["serde"] }
 num-traits = { workspace = true }
 rand = { workspace = true, features = ["small_rng"] }

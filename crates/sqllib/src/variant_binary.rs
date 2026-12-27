@@ -412,7 +412,8 @@ where
 /// The [Date] for a Parquet variant date, or an error if it is outside
 /// the legal range.
 pub(crate) fn legal_date(date: NaiveDate) -> Result<Date, String> {
-    Date::legal_from_date(date).ok_or_else(|| format!("date '{date}' is {DATE_RANGE}"))
+    Date::legal_from_days(i64::from(date.to_epoch_days()))
+        .ok_or_else(|| format!("date '{date}' is {DATE_RANGE}"))
 }
 
 /// The [Timestamp] for a Parquet variant timestamp, or an error if it is
@@ -430,6 +431,7 @@ pub(crate) fn legal_timestamp_tz(timestamp: DateTime<Utc>) -> Result<TimestampTz
 }
 
 #[cfg(test)]
+#[expect(deprecated, reason = "parquet_variant has chrono types")]
 mod test {
     use super::*;
     use crate::flat_variant::casts::decimal_payload;

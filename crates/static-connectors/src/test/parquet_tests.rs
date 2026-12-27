@@ -174,9 +174,7 @@ fn parquet_input_variant_test() {
                 (key("bool"), SqlVariant::from(true)),
                 (
                     key("date"),
-                    SqlVariant::from(Date::from_date(
-                        NaiveDate::from_ymd_opt(2026, 9, 1).unwrap(),
-                    )),
+                    SqlVariant::from(Date::from_jiff(jiff::civil::date(2026, 9, 1))),
                 ),
                 (
                     key("dec"),

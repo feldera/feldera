@@ -130,7 +130,7 @@ pprof = { workspace = true, features = ["flamegraph", "criterion"] }
 rand_xoshiro = { workspace = true }
 indicatif = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
-chrono = { workspace = true, features = ["serde"] }
+jiff = { workspace = true }
 tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
 tarpc = { workspace = true, features = ["full"] }
 rcgen = { workspace = true }

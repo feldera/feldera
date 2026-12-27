@@ -42,7 +42,8 @@ xxhash-rust = { workspace = true, features = ["xxh3"] }
 datafusion = { workspace = true }
 datafusion-functions-json = { workspace = true }
 serde_json_path_to_error = { workspace = true }
-chrono = { workspace = true }
+feldera-datetime = { workspace = true }
+jiff = { workspace = true }
 tracing = { workspace = true }
 async-channel = { workspace = true }
 futures = { workspace = true }

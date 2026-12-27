@@ -57,7 +57,6 @@ use anyhow::{Context, Error as AnyError, anyhow};
 use arrow::datatypes::Schema;
 use arrow::util::pretty::pretty_format_batches;
 use atomic::Atomic;
-use chrono::{DateTime, Utc};
 use crossbeam::{
     queue::SegQueue,
     sync::{Parker, ShardedLock, Unparker},
@@ -120,6 +119,7 @@ use governor::DefaultDirectRateLimiter;
 use governor::Quota;
 use governor::RateLimiter;
 use itertools::Itertools;
+use jiff::Timestamp;
 use journal::InputChecksums;
 use nonzero_ext::nonzero;
 use preprocessor_stalls::PreprocessorStalls;
@@ -1605,13 +1605,13 @@ impl Controller {
 
     /// Returns the time when the current checkpoint delay started, or `None`
     /// if no checkpoint is delayed.
-    pub fn checkpoint_delay_started(&self) -> Option<DateTime<Utc>> {
+    pub fn checkpoint_delay_started(&self) -> Option<Timestamp> {
         self.checkpoint_activity().delayed_since()
     }
 
     /// Returns the time when the current in-progress checkpoint started, or
     /// `None` if no checkpoint is in progress.
-    pub fn checkpoint_started(&self) -> Option<DateTime<Utc>> {
+    pub fn checkpoint_started(&self) -> Option<Timestamp> {
         match self.checkpoint_activity() {
             CheckpointActivity::InProgress { started_at } => Some(started_at),
             _ => None,
@@ -3854,7 +3854,7 @@ impl CircuitThread {
                 step += 1;
                 transaction_number += 1;
                 processed_records += open.records();
-                let started = *initial_start_time.get_or_insert_with(Utc::now);
+                let started = *initial_start_time.get_or_insert_with(Timestamp::now);
                 let config = PipelineConfig {
                     global: pipeline_config.global.clone(),
                     multihost: pipeline_config.multihost.clone(),
@@ -5156,7 +5156,7 @@ impl CircuitThread {
             // so that a coordinator that reacts to the state change already
             // sees the matching activity.
             let mut activity = self.controller.checkpoint_activity.lock().unwrap();
-            let delayed_since = activity.delayed_since().unwrap_or_else(Utc::now);
+            let delayed_since = activity.delayed_since().unwrap_or_else(Timestamp::now);
             *activity = match &checkpoint_coordination {
                 Some(
                     CheckpointCoordination::Delayed(reasons)
@@ -5171,7 +5171,7 @@ impl CircuitThread {
                     delayed_since,
                 },
                 Some(CheckpointCoordination::InProgress) => CheckpointActivity::InProgress {
-                    started_at: Utc::now(),
+                    started_at: Timestamp::now(),
                 },
                 // `None`, `Done`, `Error`.
                 _ => CheckpointActivity::Idle,
@@ -7276,7 +7276,7 @@ pub struct ControllerInit {
     transaction_number: u64,
 
     /// Value for `initial_start_time`.
-    initial_start_time: Option<DateTime<Utc>>,
+    initial_start_time: Option<Timestamp>,
 
     /// The first step that the circuit will execute.
     step: Step,
@@ -8154,7 +8154,7 @@ impl StatisticsThread {
             // Update time series.
             let memory_bytes = process_rss_bytes().unwrap_or_default();
             let sample = SampleStatistics {
-                time: Utc::now(),
+                time: Timestamp::now(),
                 total_processed_records: controller_status
                     .global_metrics
                     .num_total_processed_records(),
@@ -10076,7 +10076,7 @@ impl ControllerInner {
         error_cb: Box<dyn Fn(Arc<ControllerError>, Option<String>) + Send + Sync>,
         processed_records: u64,
         transaction_number: u64,
-        initial_start_time: Option<DateTime<Utc>>,
+        initial_start_time: Option<Timestamp>,
         resume_info: &HashMap<String, (JsonValue, CheckpointInputEndpointMetrics)>,
         resumed_initiators: BTreeSet<String>,
         output_statistics: &HashMap<String, CheckpointOutputEndpointMetrics>,

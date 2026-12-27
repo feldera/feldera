@@ -8,8 +8,8 @@ use crate::db::operations::utils::{
 use crate::db::types::role::Role;
 use crate::db::types::tenant::TenantId;
 use crate::db::types::user::{MembershipOrigin, TenantMember, UserId, UserMembership, UserProfile};
-use chrono::{DateTime, Utc};
 use deadpool_postgres::{GenericClient, Transaction};
+use jiff::Timestamp;
 use std::str::FromStr;
 use uuid::Uuid;
 
@@ -290,7 +290,7 @@ pub async fn list_user_memberships(
     client: &impl GenericClient,
     provider: &str,
     subject: &str,
-) -> Result<(Vec<UserMembership>, Option<DateTime<Utc>>), DBError> {
+) -> Result<(Vec<UserMembership>, Option<Timestamp>), DBError> {
     let stmt = client
         .prepare_cached(
             "SELECT m.tenant_id, t.tenant, m.role, \

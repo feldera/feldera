@@ -2,7 +2,7 @@ use crate::db::storage::Storage;
 use crate::db::storage_postgres::StoragePostgres;
 use crate::error::ManagerError;
 use actix_web::HttpResponse;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
@@ -12,7 +12,7 @@ use tracing::{error, info};
 const DATABASE_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 
 pub struct DbProbe {
-    pub last_checked: DateTime<Utc>,
+    pub last_checked: Timestamp,
     pub last_error: Option<ManagerError>,
 }
 
@@ -21,7 +21,7 @@ impl DbProbe {
     /// The background thread regularly updates the returned shared mutex.
     pub async fn new(db: Arc<StoragePostgres>) -> Arc<Mutex<DbProbe>> {
         let probe = DbProbe {
-            last_checked: Utc::now(),
+            last_checked: Timestamp::now(),
             last_error: None,
         };
         let probe = Arc::new(Mutex::new(probe));
@@ -56,7 +56,7 @@ async fn regular_database_probe(
 ) {
     loop {
         // Perform probe
-        let probe_at = Utc::now();
+        let probe_at = Timestamp::now();
         let probe_error = match db.check_connection().await {
             Ok(()) => None,
             Err(e) => {

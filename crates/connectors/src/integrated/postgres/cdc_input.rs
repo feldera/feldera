@@ -1714,7 +1714,7 @@ impl Debug for QueueAux {
 }
 
 /// Snapshot buffers among the entries a flush put into the circuit.
-fn count_snapshot_buffers(flushed: &[(chrono::DateTime<Utc>, QueueAux)]) -> usize {
+fn count_snapshot_buffers(flushed: &[(jiff::Timestamp, QueueAux)]) -> usize {
     flushed.iter().filter(|(_, aux)| aux.snapshot).count()
 }
 
@@ -1722,7 +1722,7 @@ fn count_snapshot_buffers(flushed: &[(chrono::DateTime<Utc>, QueueAux)]) -> usiz
 ///
 /// A write is here only once every one of its entries has reached the circuit,
 /// so these are exactly the writes this step may answer.
-fn take_acks(flushed: Vec<(chrono::DateTime<Utc>, QueueAux)>) -> DeferredAcks {
+fn take_acks(flushed: Vec<(jiff::Timestamp, QueueAux)>) -> DeferredAcks {
     flushed.into_iter().filter_map(|(_, aux)| aux.ack).collect()
 }
 
@@ -1825,7 +1825,7 @@ impl Destination for FelderaDestination {
         let mut stream = self.input_stream.lock().unwrap();
         let mut bytes = 0;
         let mut errors = Vec::new();
-        let timestamp = Utc::now();
+        let timestamp = jiff::Timestamp::now();
 
         for row in &table_rows {
             let cells = row.values();
@@ -1890,7 +1890,7 @@ impl FelderaDestination {
         let mut queued = 0usize;
         let mut bytes = 0;
         let mut errors = Vec::new();
-        let timestamp = Utc::now();
+        let timestamp = jiff::Timestamp::now();
 
         for event in events {
             match event {
@@ -2105,7 +2105,7 @@ impl FelderaDestination {
             Option<Box<dyn feldera_adapterlib::format::InputBuffer>>,
             Vec<ParseError>,
         ),
-        timestamp: chrono::DateTime<Utc>,
+        timestamp: jiff::Timestamp,
         ack: Option<Ack>,
     ) {
         self.queue.push_with_aux(
@@ -2126,7 +2126,7 @@ impl FelderaDestination {
             Option<Box<dyn feldera_adapterlib::format::InputBuffer>>,
             Vec<ParseError>,
         ),
-        timestamp: chrono::DateTime<Utc>,
+        timestamp: jiff::Timestamp,
     ) {
         // Account for the buffer first, so the reader never counts a flush it
         // has not seen queued.
@@ -3250,7 +3250,6 @@ pub mod tests {
         transport::InputQueue,
     };
     use anyhow::Error as AnyError;
-    use chrono::Utc;
     #[cfg(test)]
     use chrono::{FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
     #[cfg(test)]
@@ -4450,8 +4449,8 @@ pub mod tests {
     ) {
         let copy = Arc::new(CopyBarrier::new());
         let destination = destination(engine, &copy);
-        destination.push_snapshot_buffer((None, Vec::new()), Utc::now());
-        destination.push_snapshot_buffer((None, Vec::new()), Utc::now());
+        destination.push_snapshot_buffer((None, Vec::new()), jiff::Timestamp::now());
+        destination.push_snapshot_buffer((None, Vec::new()), jiff::Timestamp::now());
 
         let flag = Arc::new(AtomicBool::new(false));
         assert!(
@@ -4502,10 +4501,10 @@ pub mod tests {
         let flag = Arc::new(AtomicBool::new(false));
         for id in 0..2 {
             let buffer = event_buffer(&destination, id);
-            destination.push_event_buffer(buffer, Utc::now(), None);
+            destination.push_event_buffer(buffer, jiff::Timestamp::now(), None);
         }
         let last = event_buffer(&destination, 2);
-        destination.push_event_buffer(last, Utc::now(), Some(terminal(&flag)));
+        destination.push_event_buffer(last, jiff::Timestamp::now(), Some(terminal(&flag)));
 
         for flush in 1..=2 {
             let (_, _, flushed) = destination.queue.flush_with_aux();
@@ -4539,7 +4538,7 @@ pub mod tests {
         let destination = destination_with(engine, &copy, MockInputConsumer::new(), true);
 
         let buffer = event_buffer(&destination, 0);
-        destination.push_event_buffer(buffer, Utc::now(), None);
+        destination.push_event_buffer(buffer, jiff::Timestamp::now(), None);
 
         // The handler's flush.
         let (_, _, flushed) = destination.queue.flush_with_aux();
@@ -4550,7 +4549,7 @@ pub mod tests {
         // row of it.
         let flag = Arc::new(AtomicBool::new(false));
         let buffer = event_buffer(&destination, 1);
-        destination.push_event_buffer(buffer, Utc::now(), Some(terminal(&flag)));
+        destination.push_event_buffer(buffer, jiff::Timestamp::now(), Some(terminal(&flag)));
 
         // The handler's answers, drawn from what its own flush returned.
         assert!(
@@ -4851,7 +4850,7 @@ pub mod tests {
         );
 
         let buffer = event_buffer(&destination, 0);
-        destination.push_snapshot_buffer(buffer, Utc::now());
+        destination.push_snapshot_buffer(buffer, jiff::Timestamp::now());
 
         // The reader flushes the buffer, and the barrier counts it, which is
         // what lets a terminal barrier be answered afterwards.

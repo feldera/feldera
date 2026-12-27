@@ -612,7 +612,7 @@ mod tests {
             config: serde_json::from_value(json!({"name": "test", "inputs": {}})).unwrap(),
             processed_records: step * 10,
             transaction_number: 0,
-            initial_start_time: chrono::DateTime::UNIX_EPOCH,
+            initial_start_time: jiff::Timestamp::UNIX_EPOCH,
             input_metadata: CheckpointOffsets::default(),
             input_statistics: HashMap::new(),
             output_statistics: HashMap::new(),

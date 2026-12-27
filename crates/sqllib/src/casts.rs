@@ -13,8 +13,8 @@ use crate::{
     timestamp::*,
     uuid::*,
 };
+use feldera_datetime as datetime;
 
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use dbsp::algebra::{F32, F64, HasOne, HasZero};
 use feldera_types::panic_summary::panic_with_summary;
 use num::{One, Zero};
@@ -336,8 +336,8 @@ pub fn cast_to_bN_bN(value: Option<bool>) -> SqlResult<Option<bool>> {
 
 #[doc(hidden)]
 pub fn cast_to_Date_s(value: SqlString) -> SqlResult<Date> {
-    match NaiveDate::parse_from_str(java_trim(value.str()), "%Y-%m-%d") {
-        Ok(date) => Date::legal_from_date(date).ok_or_else(|| {
+    match datetime::Date::parse(java_trim(value.str()), "%Y-%m-%d") {
+        Ok(date) => Date::legal_from_civil(date).ok_or_else(|| {
             SqlRuntimeError::with_summary(
                 "Converting [value withheld] to DATE produces a value outside the range \
                  0001-01-01 to 9999-12-31",
@@ -388,12 +388,12 @@ cast_function!(Date, Date, Date, Date);
 
 #[doc(hidden)]
 pub fn cast_to_Time_s(value: SqlString) -> SqlResult<Time> {
-    match NaiveTime::parse_from_str(java_trim(value.str()), "%H:%M:%S%.f") {
+    match datetime::Time::parse(java_trim(value.str()), "%H:%M:%S%.f") {
         Err(e) => Err(SqlRuntimeError::with_summary(
             "Error converting [value withheld] to TIME",
             format!("Error converting {value} to TIME: {}", e),
         )),
-        Ok(value) => Ok(Time::from_time(value)),
+        Ok(value) => Ok(Time::from_civil(value)),
     }
 }
 
@@ -415,14 +415,14 @@ cast_function!(Time, Time, Time, Time);
 
 #[doc(hidden)]
 pub fn cast_to_Time_Timestamp(value: Timestamp) -> SqlResult<Time> {
-    Ok(Time::from_time(value.to_dateTime().time()))
+    Ok(Time::from_civil(value.to_civil().time()))
 }
 
 cast_function!(Time, Time, Timestamp, Timestamp);
 
 #[doc(hidden)]
 pub fn cast_to_Time_TimestampTz(value: TimestampTz) -> SqlResult<Time> {
-    Ok(Time::from_time(value.to_dateTime().time()))
+    Ok(Time::from_civil(value.to_civil().time()))
 }
 
 cast_function!(Time, Time, TimestampTz, TimestampTz);
@@ -3206,20 +3206,20 @@ cast_function!(
 #[doc(hidden)]
 pub fn cast_to_Timestamp_s(value: SqlString) -> SqlResult<Timestamp> {
     let trimmed = java_trim(value.str());
-    if let Ok(v) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f") {
+    if let Ok(v) = datetime::DateTime::parse(trimmed, "%Y-%m-%d %H:%M:%S%.f") {
         //println!("Parsed successfully {} using {} into {:?} ({})",
         //         value, "%Y-%m-%d %H:%M:%S%.f", result, result.microseconds());
-        return Timestamp::legal_from_naiveDateTime(crate::timestamp::without_leap_second(v))
+        return Timestamp::legal_from_civil(v.without_leap_second())
             .ok_or_else(|| timestamp_out_of_range(&value, "TIMESTAMP"));
     }
 
     // Try just a date.
     // parse_from_str fails to parse a datetime if there is no time in the format!
-    if let Ok(v) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-        let dt = v.and_hms_opt(0, 0, 0).unwrap();
+    if let Ok(v) = datetime::Date::parse(trimmed, "%Y-%m-%d") {
+        let dt = v.midnight();
         //println!("Parsed successfully {} using {} into {:?} ({})",
         //         value, "%Y-%m-%d", result, result.microseconds());
-        return Timestamp::legal_from_naiveDateTime(dt)
+        return Timestamp::legal_from_civil(dt)
             .ok_or_else(|| timestamp_out_of_range(&value, "TIMESTAMP"));
     }
 
@@ -3240,11 +3240,8 @@ cast_function!(Timestamp, Timestamp, Date, Date);
 
 #[doc(hidden)]
 pub fn cast_to_Timestamp_Time(value: Time) -> SqlResult<Timestamp> {
-    let dt = NaiveDateTime::new(
-        NaiveDate::from_ymd_opt(1970, 1, 1).unwrap(),
-        value.to_time(),
-    );
-    Ok(Timestamp::from_naiveDateTime(dt))
+    let dt = datetime::Date::UNIX_EPOCH.at(value.to_civil());
+    Ok(Timestamp::from_civil(dt))
 }
 
 cast_function!(Timestamp, Timestamp, Time, Time);
@@ -4018,6 +4015,7 @@ pub fn unwrap_value<T>(value: Option<T>, message: &'static str) -> SqlResult<T> 
 #[cfg(test)]
 mod tests {
     use arcstr::ArcStr;
+    use feldera_datetime as datetime;
 
     use crate::{
         SqlString, Uuid, cast_to_s_LongInterval_MONTHS, cast_to_s_LongInterval_YEARS,
@@ -4117,12 +4115,10 @@ mod tests {
         };
 
         let millis = |text: &str| {
-            chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+            datetime::Date::parse(text, "%Y-%m-%d")
                 .unwrap()
-                .and_hms_opt(0, 0, 0)
-                .unwrap()
-                .and_utc()
-                .timestamp_millis()
+                .midnight()
+                .epoch_millis()
         };
         let year_10000 = millis("+10000-01-01");
         assert!(cast_to_Timestamp_i64(year_10000).is_err());

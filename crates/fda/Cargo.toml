@@ -40,7 +40,8 @@ rmpv = { workspace = true, features = ["with-serde"] }
 arrow = { workspace = true, features = ["ipc", "prettyprint"] }
 serde = { workspace = true, features = ["derive"] }
 uuid = { workspace = true, features = ["serde", "v4"] }
-chrono = { workspace = true, features = ["serde"] }
+feldera-datetime = { workspace = true }
+jiff = { workspace = true }
 anyhow = { workspace = true }
 ordered-float.workspace = true
 itertools.workspace = true

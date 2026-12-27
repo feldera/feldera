@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -6,8 +6,9 @@ use utoipa::ToSchema;
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 pub struct TimeSeries {
     /// Current time as of the creation of the structure.
-    #[serde(with = "chrono::serde::ts_milliseconds")]
-    pub now: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339::epoch_millis")]
+    #[schema(value_type = String, format = DateTime)]
+    pub now: Timestamp,
 
     /// Time series.
     ///
@@ -19,9 +20,10 @@ pub struct TimeSeries {
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 pub struct SampleStatistics {
     /// Sample time.
-    #[serde(with = "chrono::serde::ts_milliseconds")]
+    #[serde(with = "feldera_datetime::rfc3339::epoch_millis")]
     #[serde(rename = "t")]
-    pub time: DateTime<Utc>,
+    #[schema(value_type = String, format = DateTime)]
+    pub time: Timestamp,
 
     /// Records processed.
     #[serde(rename = "r")]

@@ -8,10 +8,10 @@ use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_types::library_error::LibraryError;
 use feldera_types::secret_redaction::SecretRedactor;
 
-use chrono::{DateTime, Utc};
 use feldera_adapterlib::format::BufferSize;
 use feldera_adapterlib::transport::{InputReaderCommand, Resume, Watermark, parse_resume_info};
 use feldera_types::config::{FtModel, TransportConfig};
+use jiff::Timestamp;
 use std::cmp::min;
 use std::collections::VecDeque;
 use std::hash::Hasher;
@@ -470,7 +470,7 @@ fn generate_thread(
     options: NexmarkInputOptions,
     mut parsers: EnumMap<NexmarkTable, Box<dyn Parser>>,
     consumer: Box<dyn InputConsumer>,
-    queue: Arc<Mutex<VecDeque<(Range<u64>, Option<Box<dyn InputBuffer>>, DateTime<Utc>)>>>,
+    queue: Arc<Mutex<VecDeque<(Range<u64>, Option<Box<dyn InputBuffer>>, Timestamp)>>>,
     index: usize,
     barrier: Arc<Barrier>,
     mut command_receiver: BroadcastReceiver<Range<u64>>,
@@ -512,7 +512,7 @@ fn generate_thread(
                 buffer
             })
             .collect::<Vec<_>>();
-        let timestamp = Utc::now();
+        let timestamp = Timestamp::now();
 
         queue.lock().unwrap().extend(
             buffers

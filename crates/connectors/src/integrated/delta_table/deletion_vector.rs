@@ -959,12 +959,10 @@ mod tests {
             .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
             .unwrap()
             .value(0);
-        let expected = chrono::NaiveDate::from_ymd_opt(9999, 12, 31)
+        let expected = feldera_datetime::Date::new(9999, 12, 31)
             .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_micros();
+            .midnight()
+            .epoch_micros();
         assert_eq!(big_date, expected);
     }
 

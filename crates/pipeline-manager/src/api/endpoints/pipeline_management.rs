@@ -36,7 +36,6 @@ use actix_web::{
     patch, post, put,
     web::{self, Data as WebData, ReqData},
 };
-use chrono::{DateTime, Utc};
 use feldera_types::adapter_stats::PipelineStatsErrorsResponse;
 use feldera_types::config::{
     InputEndpointConfig, OutputEndpointConfig, PipelineConfigProgramInfo, ResourceConfig,
@@ -52,6 +51,7 @@ use feldera_types::runtime_status::{
     RuntimeStatusDetails, StorageStatusDetails,
 };
 use futures_util::future::join_all;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::borrow::Cow;
@@ -107,7 +107,9 @@ pub struct StagedProgramInfo {
     /// Give this version as `staged_program_version` to `/start` to make this program active.
     pub program_version: Version,
     pub program_status: ProgramStatus,
-    pub program_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub program_status_since: Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -158,7 +160,9 @@ pub struct PipelineInfo {
     /// present on the wire: an unset description is `""` and unset tags `[]`.
     #[serde(flatten)]
     pub client_metadata: ClientMetadata,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: Timestamp,
     pub version: Version,
     pub platform_version: String,
     pub runtime_config: RuntimeConfig,
@@ -172,7 +176,9 @@ pub struct PipelineInfo {
     pub program_config: ProgramConfig,
     pub program_version: Version,
     pub program_status: ProgramStatus,
-    pub program_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub program_status_since: Timestamp,
     pub program_error: ProgramError,
     pub program_info: Option<PartialProgramInfo>,
     pub deployment_error: Option<ErrorResponse>,
@@ -182,19 +188,31 @@ pub struct PipelineInfo {
     pub deployment_id: Option<Uuid>,
     pub deployment_initial: Option<RuntimeDesiredStatus>,
     pub deployment_status: CombinedStatus,
-    pub deployment_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub deployment_status_since: Timestamp,
     pub deployment_desired_status: CombinedDesiredStatus,
-    pub deployment_desired_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub deployment_desired_status_since: Timestamp,
     pub deployment_resources_status: ResourcesStatus,
     pub deployment_resources_status_details: Option<serde_json::Value>,
-    pub deployment_resources_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub deployment_resources_status_since: Timestamp,
     pub deployment_resources_desired_status: ResourcesDesiredStatus,
-    pub deployment_resources_desired_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub deployment_resources_desired_status_since: Timestamp,
     pub deployment_runtime_status: Option<RuntimeStatus>,
     pub deployment_runtime_status_details: Option<RuntimeStatusDetails>,
-    pub deployment_runtime_status_since: Option<DateTime<Utc>>,
+    #[serde(with = "feldera_datetime::rfc3339::option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub deployment_runtime_status_since: Option<Timestamp>,
     pub deployment_runtime_desired_status: Option<RuntimeDesiredStatus>,
-    pub deployment_runtime_desired_status_since: Option<DateTime<Utc>>,
+    #[serde(with = "feldera_datetime::rfc3339::option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub deployment_runtime_desired_status_since: Option<Timestamp>,
     /// The staged program that replaces the active program at the next start. It is absent if no
     /// program is staged.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -217,7 +235,8 @@ pub struct PipelineInfoInternal {
     pub name: String,
     #[serde(flatten)]
     pub client_metadata: ClientMetadata,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub created_at: Timestamp,
     pub version: Version,
     pub platform_version: String,
     pub runtime_config: serde_json::Value,
@@ -228,7 +247,8 @@ pub struct PipelineInfoInternal {
     pub program_config: serde_json::Value,
     pub program_version: Version,
     pub program_status: ProgramStatus,
-    pub program_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub program_status_since: Timestamp,
     pub program_error: ProgramError,
     pub program_info: Option<serde_json::Value>,
     pub deployment_error: Option<ErrorResponse>,
@@ -238,19 +258,25 @@ pub struct PipelineInfoInternal {
     pub deployment_id: Option<Uuid>,
     pub deployment_initial: Option<RuntimeDesiredStatus>,
     pub deployment_status: CombinedStatus,
-    pub deployment_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub deployment_status_since: Timestamp,
     pub deployment_desired_status: CombinedDesiredStatus,
-    pub deployment_desired_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub deployment_desired_status_since: Timestamp,
     pub deployment_resources_status: ResourcesStatus,
     pub deployment_resources_status_details: Option<serde_json::Value>,
-    pub deployment_resources_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub deployment_resources_status_since: Timestamp,
     pub deployment_resources_desired_status: ResourcesDesiredStatus,
-    pub deployment_resources_desired_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub deployment_resources_desired_status_since: Timestamp,
     pub deployment_runtime_status: Option<RuntimeStatus>,
     pub deployment_runtime_status_details: Option<serde_json::Value>,
-    pub deployment_runtime_status_since: Option<DateTime<Utc>>,
+    #[serde(with = "feldera_datetime::rfc3339::option")]
+    pub deployment_runtime_status_since: Option<Timestamp>,
     pub deployment_runtime_desired_status: Option<RuntimeDesiredStatus>,
-    pub deployment_runtime_desired_status_since: Option<DateTime<Utc>>,
+    #[serde(with = "feldera_datetime::rfc3339::option")]
+    pub deployment_runtime_desired_status_since: Option<Timestamp>,
     /// The staged program that replaces the active program at the next start. It is absent if no
     /// program is staged.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -339,7 +365,9 @@ pub struct PipelineSelectedInfo {
     /// present on the wire: an unset description is `""` and unset tags `[]`.
     #[serde(flatten)]
     pub client_metadata: ClientMetadata,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: Timestamp,
     pub version: Version,
     pub platform_version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -359,7 +387,9 @@ pub struct PipelineSelectedInfo {
     pub program_config: Option<ProgramConfig>,
     pub program_version: Version,
     pub program_status: ProgramStatus,
-    pub program_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub program_status_since: Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program_error: Option<ProgramError>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -371,20 +401,32 @@ pub struct PipelineSelectedInfo {
     pub deployment_id: Option<Uuid>,
     pub deployment_initial: Option<RuntimeDesiredStatus>,
     pub deployment_status: CombinedStatus,
-    pub deployment_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub deployment_status_since: Timestamp,
     pub deployment_desired_status: CombinedDesiredStatus,
-    pub deployment_desired_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub deployment_desired_status_since: Timestamp,
     pub deployment_resources_status: ResourcesStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deployment_resources_status_details: Option<Option<serde_json::Value>>,
-    pub deployment_resources_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub deployment_resources_status_since: Timestamp,
     pub deployment_resources_desired_status: ResourcesDesiredStatus,
-    pub deployment_resources_desired_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub deployment_resources_desired_status_since: Timestamp,
     pub deployment_runtime_status: Option<RuntimeStatus>,
     pub deployment_runtime_status_details: Option<RuntimeStatusDetails>,
-    pub deployment_runtime_status_since: Option<DateTime<Utc>>,
+    #[serde(with = "feldera_datetime::rfc3339::option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub deployment_runtime_status_since: Option<Timestamp>,
     pub deployment_runtime_desired_status: Option<RuntimeDesiredStatus>,
-    pub deployment_runtime_desired_status_since: Option<DateTime<Utc>>,
+    #[serde(with = "feldera_datetime::rfc3339::option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub deployment_runtime_desired_status_since: Option<Timestamp>,
     /// The staged program that replaces the active program at the next start. It is absent if no
     /// program is staged.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -406,7 +448,8 @@ pub struct PipelineSelectedInfoInternal {
     pub name: String,
     #[serde(flatten)]
     pub client_metadata: ClientMetadata,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub created_at: Timestamp,
     pub version: Version,
     pub platform_version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -423,7 +466,8 @@ pub struct PipelineSelectedInfoInternal {
     pub program_config: Option<serde_json::Value>,
     pub program_version: Version,
     pub program_status: ProgramStatus,
-    pub program_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub program_status_since: Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program_error: Option<ProgramError>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -435,20 +479,26 @@ pub struct PipelineSelectedInfoInternal {
     pub deployment_id: Option<Uuid>,
     pub deployment_initial: Option<RuntimeDesiredStatus>,
     pub deployment_status: CombinedStatus,
-    pub deployment_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub deployment_status_since: Timestamp,
     pub deployment_desired_status: CombinedDesiredStatus,
-    pub deployment_desired_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub deployment_desired_status_since: Timestamp,
     pub deployment_resources_status: ResourcesStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deployment_resources_status_details: Option<Option<serde_json::Value>>,
-    pub deployment_resources_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub deployment_resources_status_since: Timestamp,
     pub deployment_resources_desired_status: ResourcesDesiredStatus,
-    pub deployment_resources_desired_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub deployment_resources_desired_status_since: Timestamp,
     pub deployment_runtime_status: Option<RuntimeStatus>,
     pub deployment_runtime_status_details: Option<serde_json::Value>,
-    pub deployment_runtime_status_since: Option<DateTime<Utc>>,
+    #[serde(with = "feldera_datetime::rfc3339::option")]
+    pub deployment_runtime_status_since: Option<Timestamp>,
     pub deployment_runtime_desired_status: Option<RuntimeDesiredStatus>,
-    pub deployment_runtime_desired_status_since: Option<DateTime<Utc>>,
+    #[serde(with = "feldera_datetime::rfc3339::option")]
+    pub deployment_runtime_desired_status_since: Option<Timestamp>,
     /// The staged program that replaces the active program at the next start. It is absent if no
     /// program is staged.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -1295,7 +1295,7 @@ These statements were successfully prepared before reconnecting. Does the table 
             buf,
             r#","{}":{}"#,
             self.config.cdc_ts_column,
-            chrono::Utc::now().timestamp_micros()
+            jiff::Timestamp::now().as_microsecond()
         )
         .context("failed when encoding CDC TS field")?;
 
@@ -2468,6 +2468,7 @@ pub mod tests {
     /// the writer with an engine.
     pub mod parallel {
         use super::super::PostgresOutputEndpoint;
+        use crate::integrated::postgres::datetime::PgValue;
         use crate::{
             catalog::{RecordFormat, SerBatch, SerBatchReader, SerCursor, SerKeyRange},
             controller::EndpointId,
@@ -2482,11 +2483,11 @@ pub mod tests {
                 postgres::{SELECT_BLOCKED_PIDS, postgres_url},
             },
         };
-        use chrono::NaiveDateTime;
         use feldera_adapterlib::{
             test::{ConnectorTestEngine, wait},
             transport::{OutputBatchType, OutputEndpoint},
         };
+        use feldera_datetime::DateTime;
         use feldera_types::{
             size::ConfigSize,
             transport::postgres::{PostgresTlsConfig, PostgresWriteMode, PostgresWriterConfig},
@@ -2671,8 +2672,8 @@ pub mod tests {
                     );
                     record["EXTRA.COLUMN1"] = json!(row.get::<_, Option<String>>(4));
                     record["extra_column2"] = json!(
-                        row.get::<_, Option<NaiveDateTime>>(5)
-                            .map(|t| t.to_string())
+                        row.get::<_, Option<PgValue<DateTime>>>(5)
+                            .map(|t| t.0.to_string())
                     );
                     record["extra_column3"] = json!(row.get::<_, Option<i64>>(6));
                     (record, row.get::<_, Option<Value>>(7))

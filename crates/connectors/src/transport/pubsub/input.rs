@@ -3,8 +3,8 @@ use crate::{
     transport::{InputQueue, InputReaderCommand, NonFtInputReaderCommand},
 };
 use anyhow::{Error as AnyError, Result as AnyResult, anyhow, bail};
-use chrono::{DateTime, Utc};
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+use feldera_datetime::OffsetDateTime;
 use feldera_storage::tokio::TOKIO;
 use feldera_types::{
     config::FtModel, config_diagnostics::deserialization_error, program_schema::Relation,
@@ -18,6 +18,7 @@ use google_cloud_pubsub::{
     subscriber::ReceivedMessage,
     subscription::{SeekTo, Subscription},
 };
+use jiff::Timestamp;
 use std::{fmt::Display, sync::Arc, thread, time::SystemTime};
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -141,10 +142,10 @@ impl PubSubReader {
                 .await
                 .map_err(|e| anyhow!("error retrieving Pub/Sub snapshot '{snapshot}': {e}"))?;
         } else if let Some(timestamp) = &config.timestamp {
-            let ts = DateTime::parse_from_rfc3339(timestamp)
+            let ts = OffsetDateTime::parse_rfc3339(timestamp)
                 .map_err(|e| anyhow!("not a valid ISO 8601 date-time string '{timestamp}' {e}"))?;
             subscription
-                .seek(SeekTo::Timestamp(SystemTime::from(ts)), None)
+                .seek(SeekTo::Timestamp(SystemTime::from(ts.utc())), None)
                 .await
                 .map_err(|e| anyhow!("error seeking to timestamp '{timestamp}': {e}"))?;
         }
@@ -247,7 +248,7 @@ async fn read_messages<M: Message>(
     } {
         // Use the time when we start processing the message as the ingestion timestamp,
         // since we don't have a way to get the time we _start_ reading the message.
-        let timestamp = Utc::now();
+        let timestamp = Timestamp::now();
         queue.push(parser.parse(message.data(), None), timestamp);
         // Pub/Sub delivers a message that is not acknowledged again, so a
         // failed ack loses nothing.  It can duplicate the message, which

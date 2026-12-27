@@ -1,8 +1,9 @@
-use chrono::{DateTime, Utc};
+use feldera_datetime::DateTime;
 use feldera_types::{
     adapter_stats::ConnectorError, checkpoint::CheckpointMetadata, config::PipelineConfig,
     coordination::InputDistribution,
 };
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::{
@@ -52,8 +53,11 @@ pub struct Checkpoint {
 
     /// Time at which the ultimate ancestor pipeline process of this
     /// checkpoint started.
-    #[serde(with = "chrono::serde::ts_seconds", default = "unix_epoch")]
-    pub initial_start_time: DateTime<Utc>,
+    #[serde(
+        with = "feldera_datetime::rfc3339::epoch_seconds",
+        default = "unix_epoch"
+    )]
+    pub initial_start_time: Timestamp,
 
     /// Initial offsets for the input endpoints.
     pub input_metadata: CheckpointOffsets,
@@ -177,7 +181,8 @@ impl Checkpoint {
             .as_ref()
             .and_then(|circuit| circuit.uuid.get_timestamp())
             .and_then(|timestamp| {
-                DateTime::<Utc>::from_timestamp(timestamp.to_unix().0 as i64, timestamp.to_unix().1)
+                let (seconds, nanosecond) = timestamp.to_unix();
+                DateTime::from_epoch_seconds(seconds as i64, nanosecond)
             })
             .map(|timestamp| timestamp.to_rfc3339())
             .unwrap_or_else(|| "Unknown".to_string());
@@ -197,7 +202,7 @@ impl Checkpoint {
 {}"#,
             self.step,
             self.runtime_version.as_deref().unwrap_or("Unknown"),
-            self.initial_start_time,
+            DateTime::from(self.initial_start_time).format_utc("%F %T%.f %Z"),
             checkpoint_timestamp,
             self.processed_records,
             if let Some(circuit) = &self.circuit {
@@ -345,8 +350,8 @@ impl CheckpointOutputEndpointMetrics {
 /// This is only used if the checkpoint lacks an initial start time, which will
 /// only happen if it is old enough that this feature did not exist when it was
 /// written.
-fn unix_epoch() -> DateTime<Utc> {
-    DateTime::UNIX_EPOCH
+fn unix_epoch() -> Timestamp {
+    Timestamp::UNIX_EPOCH
 }
 
 #[cfg(test)]
@@ -356,13 +361,12 @@ mod tests {
         runtime_version,
     };
     use crate::controller::stats::{ConnectorErrorList, MAX_CONNECTOR_ERRORS};
-    use chrono::{TimeZone, Utc};
     use feldera_types::adapter_stats::ConnectorError;
     use feldera_types::secret_redaction::SecretRedactor;
 
     fn mk_error(index: u64, tag: Option<&str>, msg: &str) -> ConnectorError {
         ConnectorError {
-            timestamp: Utc.with_ymd_and_hms(2026, 4, 22, 12, 0, 0).unwrap(),
+            timestamp: "2026-04-22T12:00:00Z".parse().unwrap(),
             index,
             tag: tag.map(str::to_string),
             message: msg.to_string(),

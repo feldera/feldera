@@ -1,5 +1,7 @@
-use chrono::{SecondsFormat, Utc};
+use feldera_datetime::DateTime;
+use feldera_datetime::rfc3339::Fraction;
 use feldera_observability::json_logging::use_json_log_format;
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::VecDeque;
@@ -233,7 +235,7 @@ impl LogMessage {
             pipeline_id: pipeline_id.into(),
             level,
             line: line.to_string(),
-            timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
+            timestamp: DateTime::from(Timestamp::now()).to_rfc3339_z(Fraction::Micros),
         }
     }
 }

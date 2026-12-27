@@ -193,7 +193,10 @@ google-cloud-googleapis = { workspace = true, optional = true }
 clap = { workspace = true }
 tokio = { workspace = true, features = ["sync", "macros", "fs", "rt", "time", "signal"] }
 utoipa = { workspace = true }
-chrono = { workspace = true, features = ["serde"] }
+feldera-datetime = { workspace = true }
+jiff = { workspace = true }
+# Only for the types of `etl`, `deltalake` and `parquet-variant`.
+chrono = { workspace = true }
 colored = { workspace = true }
 uuid = { workspace = true, features = ["v4", "v7", "std"] }
 rand = { workspace = true, features = ["small_rng"] }
@@ -251,7 +254,6 @@ comfy-table = { workspace = true }
 tokio-postgres = { workspace = true, features = [
     "with-serde_json-1",
     "with-uuid-1",
-    "with-chrono-0_4",
 ] }
 num-bigint = { workspace = true }
 redis = { workspace = true, features = ["r2d2", "tls-rustls"], optional = true }

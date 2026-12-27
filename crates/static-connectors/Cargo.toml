@@ -90,7 +90,8 @@ anyhow = { workspace = true, features = ["backtrace"] }
 apache-avro = { workspace = true, optional = true }
 arrow = { workspace = true, features = ["chrono-tz"] }
 aws-sdk-dynamodb = { workspace = true, optional = true }
-chrono = { workspace = true, features = ["serde"] }
+feldera-datetime = { workspace = true }
+jiff = { workspace = true }
 clap = { workspace = true }
 crossbeam = { workspace = true }
 csv = { workspace = true }
@@ -122,6 +123,8 @@ size-of = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Only for the types of `parquet-variant`.
+chrono = { workspace = true }
 static-connectors = { path = ".", default-features = false, features = ["testing"] }
 dbsp_connectors = { path = "../connectors", default-features = false, features = ["testing"] }
 feldera-adapterlib = { workspace = true, features = ["testing"] }

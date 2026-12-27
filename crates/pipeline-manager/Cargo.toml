@@ -42,7 +42,8 @@ futures-util = { workspace = true }
 
 # Encoding, decoding and formatting
 uuid = { workspace = true, features = ["v7", "std", "serde"] }
-chrono = { workspace = true, features = ["clock", "serde"] }
+feldera-datetime = { workspace = true }
+jiff = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
 serde_yaml = { workspace = true }
@@ -72,7 +73,7 @@ clap = { workspace = true }
 termbg = { workspace = true }
 
 # Database
-tokio-postgres = { workspace = true, features = ["with-serde_json-1", "with-uuid-1", "with-chrono-0_4"] }
+tokio-postgres = { workspace = true, features = ["with-serde_json-1", "with-uuid-1", "with-jiff-1"] }
 deadpool-postgres = { workspace = true }
 postgresql_embedded = { workspace = true, optional = true }
 # Migrations run on a client this crate creates, so refinery needs no TLS
@@ -91,6 +92,7 @@ actix-ws = { workspace = true }
 bytestring = { workspace = true }
 jsonwebtoken = { workspace = true }
 static-files = { workspace = true }
+# `chrono` is for the schemas of `feldera-cloud1-client`, which has chrono types in its API.
 utoipa = { workspace = true, features = ["actix_extras", "chrono", "uuid"] }
 # The `rustls-0_23-native-roots` feature is such that when you create a default awc::Client (during auth workflow),
 # it can connect to HTTPS with the system root certificates.

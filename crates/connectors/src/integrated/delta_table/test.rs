@@ -17,7 +17,6 @@ use arrow::{
     compute::cast,
     datatypes::{DataType as ArrowDataType, FieldRef, Int64Type, Schema as ArrowSchema},
 };
-use chrono::{DateTime, NaiveDate};
 use delta_kernel::engine::arrow_conversion::TryFromArrow;
 use deltalake::{
     DeltaTable, DeltaTableBuilder,
@@ -32,6 +31,7 @@ use feldera_adapterlib::{
     errors::controller::ControllerError,
     test::{Capability, ConnectorTestEngine, Updates, ZSet, default_timeout_ms, wait},
 };
+use feldera_datetime::{Date, DateTime};
 #[cfg(feature = "delta-unity-test")]
 use feldera_storage::tokio::TOKIO;
 use feldera_types::{
@@ -3449,17 +3449,16 @@ fn bigint(row: &Value) -> i64 {
 
 /// Returns the TIMESTAMP `millis` milliseconds after the epoch, as arrow-json reads it.
 fn timestamp_value(millis: i64) -> Value {
-    let timestamp = DateTime::from_timestamp_millis(millis).unwrap().naive_utc();
+    let timestamp = DateTime::from_epoch_millis(millis).unwrap();
     Value::from(timestamp.format("%Y-%m-%dT%H:%M:%S%.6f").to_string())
 }
 
 /// Returns the `timestamp_ntz` of `row`, a row of [`relation`], in milliseconds after the epoch.
 fn timestamp_millis(row: &Value) -> i64 {
     let text = row["timestamp_ntz"].as_str().unwrap();
-    chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f")
+    DateTime::parse(text, "%Y-%m-%dT%H:%M:%S%.f")
         .unwrap()
-        .and_utc()
-        .timestamp_millis()
+        .epoch_millis()
 }
 
 /// Returns the `id` of `row`, a row of [`basic_relation`].
@@ -5495,7 +5494,7 @@ pub fn snapshot_datetime_test(engine: &dyn PipelineTestEngine) {
         }
 
         // The first append is visible at that point, the second is not.
-        let read_at = DateTime::from_timestamp(READ_AT_SECS as i64, 0)
+        let read_at = DateTime::from_epoch_seconds(READ_AT_SECS as i64, 0)
             .unwrap()
             .to_rfc3339();
         let read = off_runtime(move || {
@@ -10004,12 +10003,9 @@ pub fn file_output_proptest(engine: &dyn PipelineTestEngine) {
         &relation(),
         &HashMap::from([("snapshot_filter".to_string(), "timestamp_ntz >= '2005-01-01 00:00:00'".to_string())]));
 
-    let start = NaiveDate::from_ymd_opt(2005, 1, 1)
-            .unwrap()
-            .and_hms_milli_opt(0, 0, 0, 0)
-            .unwrap();
+    let start = Date::new(2005, 1, 1).unwrap().midnight();
 
-    let expected_filtered_zset = rows_zset(&relation(), &data.into_iter().filter(|x| timestamp_millis(x) >= start.and_utc().timestamp_millis()).collect::<Vec<_>>());
+    let expected_filtered_zset = rows_zset(&relation(), &data.into_iter().filter(|x| timestamp_millis(x) >= start.epoch_millis()).collect::<Vec<_>>());
 
     let zset = file_zset(&relation(), &json_file_filtered_by_ts);
     assert_eq!(zset, expected_filtered_zset);
