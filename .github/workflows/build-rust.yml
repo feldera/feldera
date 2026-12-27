@@ -163,7 +163,7 @@ jobs:
           # The executables we ship to users.
           place build-release-artifacts - fda pipeline-manager
           place unit-test-binaries test-unit.yml \
-            feldera_types-* dbsp-* feldera_fxp-* feldera_sqllib-* \
+            feldera_types-* dbsp-* feldera_datetime-* chrono_oracle-* feldera_fxp-* feldera_sqllib-* \
             tuple_formats-* tuple_proptest-* storage_test_compat-* feldera_ir-* \
             fda-* feldera_datagen-* feldera_storage-* \
             feldera_modular_bloom-* bloom_* readers-* dbsp_nexmark-* nexmark-* \

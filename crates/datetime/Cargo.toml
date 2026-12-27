@@ -1,0 +1,24 @@
+[package]
+name = "feldera-datetime"
+description = "Dates, times, time zones and the format language of Feldera SQL"
+authors = { workspace = true }
+version = { workspace = true }
+license = { workspace = true }
+homepage = { workspace = true }
+repository = { workspace = true }
+keywords = { workspace = true }
+readme = { workspace = true }
+rust-version = { workspace = true }
+edition = "2024"
+
+[dependencies]
+jiff = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# The oracle of `tests/chrono_oracle.rs`.
+chrono = { workspace = true, features = ["serde", "std"] }
+proptest = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
