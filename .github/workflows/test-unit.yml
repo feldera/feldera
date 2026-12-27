@@ -120,6 +120,12 @@ jobs:
           # Timing bounds; parallel tests in one binary can skew them.
           ./build/circuit_wait_time-* --test-threads 1
 
+      - name: feldera-datetime
+        if: ${{ vars.CI_DRY_RUN != 'true' }}
+        run: |
+          ./build/feldera_datetime-*
+          ./build/chrono_oracle-*
+
       - name: feldera-fxp
         if: ${{ vars.CI_DRY_RUN != 'true' }}
         run: ./build/feldera_fxp-*

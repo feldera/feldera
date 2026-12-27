@@ -30,6 +30,7 @@ members = [
   "crates/storage",
   "crates/rest-api",
   "crates/ir",
+  "crates/datetime",
   "crates/fxp",
   "crates/storage-test-compat",
   "crates/buffer-cache",
@@ -189,6 +190,7 @@ fdlimit = "0.3.0"
 feldera-buffer-cache = { version = "0.402.0", path = "crates/buffer-cache" }
 feldera-cloud1-client = "0.3.0"
 feldera-datagen = { path = "crates/datagen" }
+feldera-datetime = { version = "0.402.0", path = "crates/datetime" }
 feldera-fxp = { version = "0.402.0", path = "crates/fxp" }
 feldera-iceberg = { path = "crates/iceberg" }
 feldera-observability = { version = "0.402.0", path = "crates/feldera-observability" }
@@ -244,6 +246,9 @@ indoc = "2.0.5"
 inventory = "0.3"
 itertools = "0.14.0"
 jemalloc_pprof = "0.7.0"
+# Without `serde`: its text differs from the one our clients read (see `feldera_datetime::rfc3339`).
+# Without `tzdb-zoneinfo`: SQL results must not depend on the zones of the host.
+jiff = { version = "1.1.1", default-features = false, features = ["std", "perf-inline", "tz-fat", "tz-system", "tzdb-bundle-always"] }
 json_to_table = "0.14.0"
 jsonwebtoken = { version = "10.4.0", features = ["aws_lc_rs"] }
 lexical-core = "1.0.5"
