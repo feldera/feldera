@@ -294,6 +294,11 @@ kubectl delete pvc -n $NAMESPACE $PVC
 
 ## Expand existing pipeline storage
 
+On Kubernetes, a running pipeline's storage can be expanded without a
+restart when its storage class allows volume expansion. See
+[Resizing a running pipeline](/pipelines/configuration#resizing-a-running-pipeline)
+for the supported configuration.
+
 :::note Advanced Enterprise-only feature
 This guide is only applicable to the Feldera Enterprise Edition and is
 for advanced users as it details out-of-band steps that make certain
@@ -305,10 +310,11 @@ written with only single-host pipelines in mind.
 Choosing a larger storage without preserving existing state can be done
 by clearing the storage, followed by increasing the runtime configuration's
 `resources.storage_max`. However, this field cannot be edited with uncleared
-storage (i.e., while preserving existing state). Currently, Feldera does not
-have the feature to expand existing storage. It is however possible to do it
-out-of-band by directly interacting with the underlying Kubernetes PVC.
-This is only possible if its storage class allows volume expansion.
+storage (i.e., while preserving existing state). For installations that cannot
+expand storage on a running pipeline as described above, it is possible to
+expand existing storage out-of-band by directly interacting with the
+underlying Kubernetes PVC. This is only possible if its storage class allows
+volume expansion.
 
 This out-of-band action will result in a discrepancy between what the runtime
 configuration `resources.storage_max` states and the actual size of the

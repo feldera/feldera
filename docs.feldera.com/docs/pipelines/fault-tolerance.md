@@ -246,7 +246,7 @@ tolerance.
 |[Debezium]|✅|✅|✅|
 |[Delta Lake]|✅|✅|❌|
 |[HTTP GET (URL)]|✅|✅|✅|
-|[HTTP]|✅|✅|✅|
+|[HTTP]|✅|✅ (see note)|✅|
 |[Iceberg]|✅|✅|❌|
 |[Kafka]|✅|✅|✅|
 |[NATS]|✅|✅|✅|
@@ -269,6 +269,11 @@ tolerance.
 [Pub/Sub]: /connectors/sources/pubsub.md
 [S3]: /connectors/sources/s3.md
 [File]: /connectors/sources/file.md
+
+With `at_least_once` fault tolerance, input that the HTTP connector acknowledged
+after the last completed checkpoint is lost if the pipeline crashes, so the
+client must send that data again. This does not apply to an `exactly_once`
+pipeline.
 
 ## Implementation details
 

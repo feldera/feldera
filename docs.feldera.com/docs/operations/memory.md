@@ -24,8 +24,10 @@ available memory at startup.
 In every case, the pipeline caps its memory limit at the memory
 available to it, which is the host's memory or the container's memory
 limit, whichever is smaller.  The pipeline rechecks this every second,
-so if the container's memory limit changes while the pipeline runs,
-the pipeline adjusts its limit to match.
+so if the container's memory limit is lowered while the pipeline runs,
+the pipeline adjusts its limit to match.  On a single host, if neither
+`max_rss` nor `memory_max` is set, raising the container's memory limit
+takes effect only after the pipeline starts again.
 
 When [a running pipeline is resized](/pipelines/configuration#resizing-a-running-pipeline),
 its memory limit becomes the smaller of `max_rss` and the new

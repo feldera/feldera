@@ -235,10 +235,10 @@ support it:
 | All other input connectors | Input | No | The pipeline fails to start. |
 | All other output connectors | Output | No | The setting has no effect. The connector runs on one host and logs a warning. |
 
-Each connector's page shows its limits.  For example, a distributed input
-connector does not support `synchronize_partitions` (Kafka) or
-`timestamp_column` (Delta Lake, Iceberg).  The pipeline and its multihost
-coordinator must both support distributed connectors.
+Each connector's page shows its limits.  A distributed input connector for a
+table with `LATENESS` must synchronize, using `synchronize_partitions`
+(Kafka) or `timestamp_column` (Delta Lake, Iceberg).  The pipeline and its
+multihost coordinator must both support distributed connectors.
 
 ### Soft deletes
 
