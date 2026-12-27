@@ -559,4 +559,18 @@ public class Regression4Tests extends SqlIoTest {
                           HOP(TABLE t, DESCRIPTOR(ts), %s));""".formatted(arguments),
                         "Hopping window interval must be positive");
     }
+
+    /** Date and time functions of a NULL literal */
+    @Test
+    public void datePartOfNull() {
+        // A strict function of NULL is NULL
+        this.getCCS("""
+                CREATE VIEW v AS SELECT YEAR(NULL) AS y, QUARTER(NULL) AS q, MONTH(NULL) AS m,
+                DAYOFMONTH(NULL) AS dm, DAYOFWEEK(NULL) AS dw, HOUR(NULL) AS h, MINUTE(NULL) AS mi,
+                SECOND(NULL) AS s, TIME_TRUNC(NULL, HOUR) AS t;""")
+                .step("", """
+                 y | q | m | dm | dw | h | mi | s | t | weight
+                -----------------------------------------------
+                   |   |   |    |    |   |    |   |   | 1""");
+    }
 }

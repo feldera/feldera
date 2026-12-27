@@ -2044,6 +2044,8 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                     }
                     case "timestamp_trunc":
                     case "time_trunc":
+                        if (ops.get(0).getType().is(DBSPTypeNull.class))
+                            return type.none();
                         // Like DATE_TRUNC
                         return compileKeywordFunction(call, node, null, type, ops, 1, 2);
                     case "array_insert": {
@@ -2932,6 +2934,8 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         CalciteObject node = CalciteObject.create(this.context, call);
         String baseName = "extract";
         validateArgCount(node, baseName, ops.size(), 2);
+        if (ops.get(1).getType().is(DBSPTypeNull.class))
+            return type.none();
         DBSPKeywordLiteral keyword = ops.get(0).to(DBSPKeywordLiteral.class);
         StringBuilder name = new StringBuilder();
         name.append(baseName)
