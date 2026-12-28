@@ -15,6 +15,10 @@ pub mod mock_tests;
 pub mod util {
     use anyhow::{Result as AnyResult, anyhow};
     use async_nats::{self, Client, jetstream};
+    use nix::{
+        sys::wait::{WaitPidFlag, WaitStatus, waitpid},
+        unistd::Pid,
+    };
     use serde::{Deserialize, Serialize};
     use std::{
         fs,
@@ -101,8 +105,17 @@ pub mod util {
 
         /// Suspends the server with SIGSTOP. Its sockets stay open, so
         /// requests time out instead of failing fast, as on a stalled cluster.
+        ///
+        /// On Linux the server's threads can run on for a moment after the
+        /// signal and answer one more request, so this waits until all of them
+        /// have stopped.
         pub fn freeze(&self) -> AnyResult<()> {
-            self.signal("STOP")
+            self.signal("STOP")?;
+            let pid = Pid::from_raw(self.process.id().try_into()?);
+            match waitpid(pid, Some(WaitPidFlag::WUNTRACED))? {
+                WaitStatus::Stopped(..) => Ok(()),
+                status => Err(anyhow!("nats-server did not stop: {status:?}")),
+            }
         }
 
         /// Resumes a server suspended by [`Self::freeze`].
