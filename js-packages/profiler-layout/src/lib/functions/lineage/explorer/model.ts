@@ -15,6 +15,8 @@ export interface LineageModel {
   outputsFed: Int32Array
   /** Indexed by global column id: its relation. */
   columnRelation: Int32Array
+  /** `from:to` of each pair that `isValueEdge` of the graph marks. */
+  valuePairs: Set<string>
 }
 
 /** The direct neighbors of a relation, including the views that only count its rows. */
@@ -123,7 +125,12 @@ export const createModel = (graph: LineageGraph): LineageModel => {
       .filter((r) => graph.kinds[r] === 'local_view')
       .sort((a, b) => depth[a] - depth[b]),
     outputsFed,
-    columnRelation
+    columnRelation,
+    valuePairs: new Set(
+      Array.from(graph.isValueEdge.keys())
+        .filter((i) => graph.isValueEdge[i] === 1)
+        .map((i) => `${graph.relationEdges[2 * i]}:${graph.relationEdges[2 * i + 1]}`)
+    )
   }
 }
 

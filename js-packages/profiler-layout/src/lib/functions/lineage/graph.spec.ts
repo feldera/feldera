@@ -18,7 +18,7 @@ describe('parseLineage of an empty or small program', () => {
     expect(graph.columnCount).toBe(0)
     expect([...graph.columnOffset]).toEqual([0])
     expect([...graph.connectorOffset]).toEqual([0])
-    expect([...graph.relationUp.offsets]).toEqual([0])
+    expect([...graph.valueRelationUp.offsets]).toEqual([0])
     expect(graph.relationEdges.length).toBe(0)
     expect(graph.connectors).toEqual([])
   })
@@ -82,8 +82,8 @@ describe('parseLineage edges', () => {
     for (let seed = 1; seed <= 20; seed++) {
       const { lineage } = randomLineage(seed, 30, { isAcyclic: false })
       const graph = parseLineage(lineage)
-      const down = rowsOf(graph.relationDown)
-      const up = rowsOf(graph.relationUp)
+      const down = rowsOf(graph.valueRelationDown)
+      const up = rowsOf(graph.valueRelationUp)
       for (let r = 0; r < graph.relationCount; r++) {
         for (const d of down[r]) {
           expect(up[d], `seed ${seed}: ${r}>${d}`).toContain(r)

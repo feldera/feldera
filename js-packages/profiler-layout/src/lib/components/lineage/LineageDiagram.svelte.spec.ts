@@ -214,7 +214,7 @@ describe('LineageDiagram row-only reads', () => {
     await header('counted').click()
     await expect
       .element(upstream().getByTestId('box-lineage-relation').filter({ hasText: 'orders' }))
-      .toHaveTextContent('row count only')
+      .toHaveTextContent('rows only')
   })
 })
 

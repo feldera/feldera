@@ -363,14 +363,17 @@
   >
     <svg class="lin-edges" aria-hidden="true">
       {#each edges.filter((e) => e.tone !== 'lit') as edge (edge.id)}
-        <path class="is-{toneOf(edge)}" d={pathOf(edge)} />
+        <path
+          class="is-{toneOf(edge)} {edge.isRowOnly ? 'is-row-only' : ''}"
+          d={pathOf(edge)}
+        />
       {/each}
     </svg>
     {#key litKey}
       <svg class="lin-edges" aria-hidden="true">
         {#each edges.filter((e) => e.tone === 'lit') as edge (edge.id)}
           <path
-            class="is-lit {isDrawing ? 'is-drawn' : ''}"
+            class="is-lit {edge.isRowOnly ? 'is-row-only' : ''} {isDrawing ? 'is-drawn' : ''}"
             pathLength="1"
             style="--lin-delay: {delayOf(edge)}s"
             d={pathOf(edge)}

@@ -46,7 +46,7 @@ describe('parseLineage of row-only reads', () => {
     ]
     expect(up(2)).toEqual([0])
     expect(up(3)).toEqual([2])
-    expect(graph.relationUp.offsets[4] - graph.relationUp.offsets[3]).toBe(0)
+    expect(graph.valueRelationUp.offsets[4] - graph.valueRelationUp.offsets[3]).toBe(0)
   })
 
   it('skips extra trailing items of a pair, which a later minor version can add', () => {
@@ -127,7 +127,8 @@ describe('computeHighlight of a column with row-only edges', () => {
   it('traces the count downstream of a column that decides the rows of the source', () => {
     const h = computeHighlight(graph, { kind: 'column', relation: 0, column: 1 })
     expect(marked(h.downstream)).toEqual([1, 2, 3])
-    expect(marked(h.rowOnlyDownstream)).toEqual([2, 3])
+    // t.b only filters s, so s is downstream for its rows only, like the count.
+    expect(marked(h.rowOnlyDownstream)).toEqual([1, 2, 3])
   })
 
   it('traces the inputs of a row-only source that has no row condition', () => {
@@ -185,5 +186,29 @@ describe('layouts with row-only edges', () => {
     const ids = buildFullLayoutInput(graph, sizes, widths).edges.map((e) => e.id)
     expect(ids).toEqual(['r0>r2', 'r1>r2', 'r2>r3'])
     expect([...fullRowOnlyEdgeIds(graph)]).toEqual(['r1>r2', 'r2>r3'])
+  })
+
+  it('dashes a Simple layout pair and tags a relation reached only through a filter', () => {
+    const kind = (code: string) => LINEAGE_V1.kinds.indexOf(code)
+    const withRows = lineage()
+    // v filters on u.y, and w groups by v.x.
+    withRows.rows = [[], [], [[1, 0, kind('I:F')]], [[2, 0, kind('I:G')]]]
+    const rowGraph = parseLineage(withRows)
+    const all = computeTableViewPairs(rowGraph)
+    expect(pairsOf(all.pairs)).toEqual(['0>2', '0>3', '1>2', '1>3'])
+    expect([...all.isRowOnly], 'u only filters v and w').toEqual([0, 0, 1, 1])
+    const fromW = computeHighlight(rowGraph, { kind: 'relation', relation: 3 })
+    expect(marked(fromW.upstream)).toEqual([0, 1, 2])
+    expect(marked(fromW.rowOnlyUpstream), 'the GROUP BY key is a value edge').toEqual([1])
+    const fromWColumn = computeHighlight(rowGraph, { kind: 'column', relation: 3, column: 0 })
+    expect(marked(fromWColumn.rowOnlyUpstream)).toEqual([1])
+  })
+
+  it('dashes a Full layout edge from rows, unless it is a GROUP BY key', () => {
+    const kind = (code: string) => LINEAGE_V1.kinds.indexOf(code)
+    const withRows = lineage()
+    // v filters on u.y, and w groups by v.x.
+    withRows.rows = [[], [], [[1, 0, kind('I:F')]], [[2, 0, kind('I:G')]]]
+    expect([...fullRowOnlyEdgeIds(parseLineage(withRows))]).toEqual(['r1>r2'])
   })
 })

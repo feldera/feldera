@@ -3,11 +3,18 @@ import { CONNECTOR_NODE_METRICS } from './nodeSize'
 import type { StepNodes } from './step'
 import { groupNodeId, type LineageGraph, type RelationSizes, relationNodeId } from './types'
 
-/** Ids of the Full layout edges that come from row-only edges. */
+/** Ids of the Full layout edges that only decide rows. They are drawn dashed. */
 export const fullRowOnlyEdgeIds = (graph: LineageGraph): Set<string> => {
   const ids = new Set<string>()
+  const add = (source: number, target: number) =>
+    ids.add(`${relationNodeId(source)}>${relationNodeId(target)}`)
+  for (let i = 0; i < graph.relationEdges.length; i += 2) {
+    if (graph.isValueEdge[i / 2] === 0) {
+      add(graph.relationEdges[i], graph.relationEdges[i + 1])
+    }
+  }
   for (let i = 0; i < graph.rowOnlyEdges.length; i += 2) {
-    ids.add(`${relationNodeId(graph.rowOnlyEdges[i])}>${relationNodeId(graph.rowOnlyEdges[i + 1])}`)
+    add(graph.rowOnlyEdges[i], graph.rowOnlyEdges[i + 1])
   }
   return ids
 }

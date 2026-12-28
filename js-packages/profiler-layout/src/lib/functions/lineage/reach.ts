@@ -39,7 +39,7 @@ const markReachable = (csr: Csr, starts: number | readonly number[], seen: Uint8
 export interface TableViewPairs {
   /** Flat [table, view, ...]: the view reads the table through any path. */
   pairs: Int32Array
-  /** Parallel to the pairs: 1 if every path of the pair has a row-only edge. */
+  /** Parallel to the pairs: 1 if every path of the pair has an edge that only decides rows. */
   isRowOnly: Uint8Array
 }
 
@@ -54,7 +54,7 @@ export const computeTableViewPairs = (graph: LineageGraph): TableViewPairs => {
       continue
     }
     valueDownstream.fill(0)
-    markReachable(graph.relationDown, t, valueDownstream)
+    markReachable(graph.valueRelationDown, t, valueDownstream)
     downstream.fill(0)
     markReachable(graph.allRelationDown, t, downstream)
     for (let v = 0; v < graph.relationCount; v++) {
@@ -78,7 +78,7 @@ interface Reach {
   /** Indexed by relation. The selected relations are not marked. */
   valueUpstream: Uint8Array
   valueDownstream: Uint8Array
-  /** Also through the row-only edges. */
+  /** Also through the edges that only decide rows. */
   allUpstream: Uint8Array
   allDownstream: Uint8Array
   /** Indexed by global column id: Mark. Null for a relation selection. */
@@ -94,8 +94,8 @@ const computeRelationReach = (graph: LineageGraph, selected: readonly number[]):
     allDownstream: new Uint8Array(count),
     columns: null
   }
-  markReachable(graph.relationUp, selected, reach.valueUpstream)
-  markReachable(graph.relationDown, selected, reach.valueDownstream)
+  markReachable(graph.valueRelationUp, selected, reach.valueUpstream)
+  markReachable(graph.valueRelationDown, selected, reach.valueDownstream)
   markReachable(graph.allRelationUp, selected, reach.allUpstream)
   markReachable(graph.allRelationDown, selected, reach.allDownstream)
   return reach
@@ -127,8 +127,8 @@ const computeColumnReach = (graph: LineageGraph, selected: number, column: numbe
     markRelationsOfCells(graph, cells, relations)
     return { cells, relations }
   }
-  const valueUp = walk(graph.cellUp)
-  const valueDown = walk(graph.cellDown)
+  const valueUp = walk(graph.valueCellUp)
+  const valueDown = walk(graph.valueCellDown)
   const allUp = walk(graph.allCellUp)
   const allDown = walk(graph.allCellDown)
 

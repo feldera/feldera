@@ -54,6 +54,9 @@ const kindIndexOf = (edge: LineageEdge): number => {
 }
 const NO_KIND = 0xffff
 
+/** A GROUP BY key decides the values of a view: one row for each key. */
+const GROUP_BY_KIND = 'I:G'
+
 /**
  * Groups the connectors by direction and origin. A connector with no origin is a group of one.
  * Connectors are in relation order, so the connectors and relations of each group are ascending.
@@ -171,13 +174,17 @@ export const parseLineage = (lineage: Lineage): LineageGraph => {
 
   const hasSelfLoop = new Uint8Array(relationCount)
   const seenRelationEdges = new Set<number>()
+  const valueEdgeKeys = new Set<number>()
   const relationPairs: number[] = []
-  const addRelationEdge = (source: number, target: number) => {
+  const addRelationEdge = (source: number, target: number, isValueEdge: boolean) => {
     if (source === target) {
       hasSelfLoop[target] = 1
       return
     }
     const key = source * relationCount + target
+    if (isValueEdge) {
+      valueEdgeKeys.add(key)
+    }
     if (seenRelationEdges.has(key)) {
       return
     }
@@ -198,6 +205,7 @@ export const parseLineage = (lineage: Lineage): LineageGraph => {
   }
   const cellEdges = new Int32Array(2 * (columnEdgeCount + rowEdgeCount + columnCount))
   const cellEdgeKinds = new Uint16Array(cellEdges.length / 2)
+  const isGroupByRowEdge = new Uint8Array(rowEdgeCount)
   let columnCursor = 0
   let rowCursor = 2 * columnEdgeCount
   for (let r = 0; r < relationCount; r++) {
@@ -207,15 +215,17 @@ export const parseLineage = (lineage: Lineage): LineageGraph => {
         cellEdges[columnCursor + 1] = columnOffset[r] + c
         cellEdgeKinds[columnCursor / 2] = kindIndexOf(edge)
         columnCursor += 2
-        addRelationEdge(edge[0], r)
+        addRelationEdge(edge[0], r, true)
       }
     }
     for (const edge of rowEdges[r]) {
       cellEdges[rowCursor] = upstreamColumnId(edge, r)
       cellEdges[rowCursor + 1] = columnCount + r
       cellEdgeKinds[rowCursor / 2] = kindIndexOf(edge)
+      const isGroupBy = lineage.kinds?.[kindIndexOf(edge)] === GROUP_BY_KIND
+      isGroupByRowEdge[rowCursor / 2 - columnEdgeCount] = isGroupBy ? 1 : 0
       rowCursor += 2
-      addRelationEdge(edge[0], r)
+      addRelationEdge(edge[0], r, isGroupBy)
     }
   }
 
@@ -239,6 +249,9 @@ export const parseLineage = (lineage: Lineage): LineageGraph => {
   }
 
   const relationEdges = Int32Array.from(relationPairs)
+  const isValueEdge = Uint8Array.from({ length: relationPairs.length / 2 }, (_, i) =>
+    valueEdgeKeys.has(relationPairs[2 * i] * relationCount + relationPairs[2 * i + 1]) ? 1 : 0
+  )
   const rowOnlyEdges = Int32Array.from(rowOnlyPairs)
   const allRelationEdges = new Int32Array(relationEdges.length + rowOnlyEdges.length)
   allRelationEdges.set(relationEdges)
@@ -258,6 +271,12 @@ export const parseLineage = (lineage: Lineage): LineageGraph => {
   for (let i = 0; i < rowOnlyEdges.length; i++) {
     allCellEdges[cellEdges.length + i] = columnCount + rowOnlyEdges[i]
   }
+  // The value edges: the column edges, the GROUP BY row edges, and the edges from the row nodes.
+  const valueCellEdges = cellEdges.filter((_, i) => {
+    const rowEdge = (i >> 1) - columnEdgeCount
+    return rowEdge < 0 || rowEdge >= rowEdgeCount || isGroupByRowEdge[rowEdge] === 1
+  })
+  const valueRelationEdges = relationEdges.filter((_, i) => isValueEdge[i >> 1] === 1)
   const spans = relations.map(decodeRelationSpans)
   const cellUp = buildCsr(cellCount, cellEdges, true)
   return {
@@ -271,8 +290,9 @@ export const parseLineage = (lineage: Lineage): LineageGraph => {
     columnCount,
     hasSelfLoop,
     relationEdges,
-    relationUp: buildCsr(relationCount, relationEdges, true),
-    relationDown: buildCsr(relationCount, relationEdges, false),
+    isValueEdge,
+    valueRelationUp: buildCsr(relationCount, valueRelationEdges, true),
+    valueRelationDown: buildCsr(relationCount, valueRelationEdges, false),
     rowOnlyEdges,
     allRelationUp: buildCsr(relationCount, allRelationEdges, true),
     allRelationDown: buildCsr(relationCount, allRelationEdges, false),
@@ -280,6 +300,8 @@ export const parseLineage = (lineage: Lineage): LineageGraph => {
     cellUpKinds: orderLikeReversedCsr(cellUp, cellEdges, cellEdgeKinds),
     edgeKinds: lineage.kinds ?? [],
     cellDown: buildCsr(cellCount, cellEdges, false),
+    valueCellUp: buildCsr(cellCount, valueCellEdges, true),
+    valueCellDown: buildCsr(cellCount, valueCellEdges, false),
     allCellUp: buildCsr(cellCount, allCellEdges, true),
     allCellDown: buildCsr(cellCount, allCellEdges, false),
     connectors,

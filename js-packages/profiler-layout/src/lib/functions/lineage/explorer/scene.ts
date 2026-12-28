@@ -94,6 +94,8 @@ export interface SceneEdge {
   x2: number
   y2: number
   tone: 'base' | 'lit' | 'dim' | 'condition'
+  /** The relation only decides which rows the view has, so the line is dashed. */
+  isRowOnly?: boolean
 }
 
 export interface Scene {
@@ -128,6 +130,17 @@ const edgeBetween = (
 })
 
 type RelationNode = Extract<SceneNode, { type: 'relation' }>
+
+/** An edge between two relation cards. */
+const relationEdge = (
+  model: LineageModel,
+  from: RelationNode,
+  to: RelationNode,
+  tone: SceneEdge['tone'] = 'base'
+): SceneEdge => ({
+  ...edgeBetween(from, to, tone),
+  isRowOnly: !model.valuePairs.has(`${from.relation}:${to.relation}`)
+})
 
 const relationCard = (
   relation: number,
@@ -240,7 +253,7 @@ export const overviewScene = (model: LineageModel, limits: Limits): Scene => {
     const edges = left.cards.flatMap((from) =>
       right.cards
         .filter((to) => neighbors(graph, to.relation, 'up').includes(from.relation))
-        .map((to) => edgeBetween(from, to))
+        .map((to) => relationEdge(model, from, to))
     )
     return { nodes, edges, hasHover: true }
   }
@@ -346,7 +359,8 @@ export const allScene = (model: LineageModel, selected: number | null): Scene =>
     )
   )
   const edges = pairs.map(([from, to]) =>
-    edgeBetween(
+    relationEdge(
+      model,
       cards[from],
       cards[to],
       !lit ? 'base' : lit.has(from) && lit.has(to) ? 'lit' : 'dim'
@@ -583,7 +597,7 @@ export const focusScene = (model: LineageModel, options: FocusOptions): Scene =>
   const edges = pairs.map(([from, to]) => {
     const isLit =
       selected === null ? from === focus || to === focus : onRoute.has(from) && onRoute.has(to)
-    return edgeBetween(cards.get(from)!, cards.get(to)!, isLit ? 'lit' : 'base')
+    return relationEdge(model, cards.get(from)!, cards.get(to)!, isLit ? 'lit' : 'base')
   })
   return { nodes, edges, hasHover: false }
 }

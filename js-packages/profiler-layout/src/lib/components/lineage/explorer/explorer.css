@@ -73,7 +73,8 @@
   stroke-width: 2.25;
   stroke-linecap: round;
 }
-.lin-edges path.is-condition {
+.lin-edges path.is-condition,
+.lin-edges path.is-row-only {
   stroke-dasharray: 5 5;
 }
 .lin-edges path.is-dim {

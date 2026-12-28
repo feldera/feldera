@@ -129,8 +129,8 @@
             {#if rowOnlyMarks[relation] === 1}
               <span
                 class="shrink-0 text-sm text-surface-600-400"
-                title="Only its row count is used, for example with COUNT(*)"
-                data-testid="box-lineage-row-only">row count only</span
+                title="Its values only decide which rows exist, for example in a filter, a join or COUNT(*)"
+                data-testid="box-lineage-row-only">rows only</span
               >
             {/if}
             <button

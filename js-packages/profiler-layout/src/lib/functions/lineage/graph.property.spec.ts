@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { randomV1Model } from '../../test-support/lineageV1Model'
 import { parseLineage } from './graph'
-import type { Csr } from './types'
+import type { Csr, LineageGraph } from './types'
 
 const SEEDS = 300
 
@@ -77,6 +77,23 @@ describe('parseLineage on random valid v1 lineages', () => {
     })
   })
 
+  it('marks the relation edges with a column edge or a GROUP BY row edge as value edges', () => {
+    eachSeed((_seed, model) => {
+      const graph = parseLineage(model.lineage)
+      const { kinds, rows } = model.lineage
+      const groupByEdges = rows.flatMap((edges, r) =>
+        edges.filter((edge) => kinds?.[edge[2] ?? 0] === 'I:G').map(([u]) => [u, r])
+      )
+      const expected = unique(
+        [...model.columnEdges.map(([u, , r]) => [u, r]), ...groupByEdges]
+          .filter(([u, r]) => u !== r)
+          .map(([u, r]) => `${u}>${r}`)
+      )
+      const marked = graph.relationEdges.filter((_, i) => graph.isValueEdge[i >> 1] === 1)
+      expect(pairsOf(marked)).toEqual(expected)
+    })
+  })
+
   it('gives the absolute spans that the generator encoded', () => {
     eachSeed((_seed, model) => {
       const graph = parseLineage(model.lineage)
@@ -87,8 +104,21 @@ describe('parseLineage on random valid v1 lineages', () => {
 
   it('gives the same graph, except the edge kinds, when kind indexes and trailing tuple items are removed', () => {
     eachSeed((_seed, model) => {
-      const { cellUpKinds, ...graph } = parseLineage(model.lineage)
-      const { cellUpKinds: plainKinds, ...plain } = parseLineage(model.plain)
+      // The value edges depend on the edge kinds.
+      const withoutKinds = (graph: LineageGraph) => {
+        const {
+          cellUpKinds,
+          isValueEdge: _,
+          valueRelationUp: __,
+          valueRelationDown: ___,
+          valueCellUp: ____,
+          valueCellDown: _____,
+          ...rest
+        } = graph
+        return { cellUpKinds, rest }
+      }
+      const { cellUpKinds, rest: graph } = withoutKinds(parseLineage(model.lineage))
+      const { cellUpKinds: plainKinds, rest: plain } = withoutKinds(parseLineage(model.plain))
       expect(graph).toEqual(plain)
       expect(cellUpKinds).toHaveLength(plainKinds.length)
     })

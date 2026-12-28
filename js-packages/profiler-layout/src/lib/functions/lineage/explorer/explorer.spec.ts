@@ -282,6 +282,24 @@ describe('scenes', () => {
     }
   })
 
+  it('marks a line as row-only unless it has a column edge or a GROUP BY key', () => {
+    const rowOnlyIn = (scene: Scene) => (from: number, to: number) =>
+      scene.edges.find((e) => e.from === from && e.to === to)?.isRowOnly
+    const shopRowOnly = rowOnlyIn(focusScene(shop(), focusOptions(2)))
+    expect(shopRowOnly(2, 4), 'row_only_reads').toBe(true)
+    expect(shopRowOnly(1, 2), 'join condition in rows').toBe(true)
+    expect(shopRowOnly(2, 3), 'column edge').toBe(false)
+    expect(shopRowOnly(0, 2), 'column edge').toBe(false)
+
+    const grouped = lineageOf([
+      { name: 't', kind: 'table', columns: [['k', []]] },
+      { name: 'v', kind: 'view', columns: [['n', []]] }
+    ])
+    grouped.rows[1] = [[0, 0, grouped.kinds.indexOf('I:G')]]
+    const groupedRowOnly = rowOnlyIn(focusScene(modelOf(grouped), focusOptions(1)))
+    expect(groupedRowOnly(0, 1), 'GROUP BY key in rows').toBe(false)
+  })
+
   it('draws direct lines when there are no intermediate views', () => {
     const model = chain(2)
     const scene = overviewScene(model, {})

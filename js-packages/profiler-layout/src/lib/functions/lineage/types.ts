@@ -95,8 +95,14 @@ export interface LineageGraph {
   hasSelfLoop: Uint8Array
   /** Relation-level edges from `columns` and `rows`, no duplicates, no self loops. Flat [source, target, ...], source is upstream. */
   relationEdges: Int32Array
-  relationUp: Csr
-  relationDown: Csr
+  /**
+   * Parallel to the pairs of `relationEdges`: 1 if the pair has a column edge or a GROUP BY key (`I:G`) row edge.
+   * The other pairs, and all of `rowOnlyEdges`, only decide which rows the target has. They are drawn dashed.
+   */
+  isValueEdge: Uint8Array
+  /** Over the pairs of `relationEdges` that `isValueEdge` marks. */
+  valueRelationUp: Csr
+  valueRelationDown: Csr
   /** Relation-level edges from `row_only_reads` that are not in `relationEdges`, no self loops. Flat [source, target, ...]. */
   rowOnlyEdges: Int32Array
   /** Over `relationEdges` and `rowOnlyEdges` together. */
@@ -113,6 +119,9 @@ export interface LineageGraph {
   cellUpKinds: Uint16Array
   /** The kind codes of the lineage, such as `D:I`. */
   edgeKinds: readonly LineageKind[]
+  /** `cellUp` and `cellDown` without the row edges that only decide rows: only the GROUP BY (`I:G`) row edges stay. */
+  valueCellUp: Csr
+  valueCellDown: Csr
   /** `cellUp` and `cellDown` plus the row-only edges, from the row node of the source to the row node of the view. */
   allCellUp: Csr
   allCellDown: Csr
@@ -161,9 +170,9 @@ export interface LineageHighlight {
   upstream: Uint8Array
   /** Indexed by relation: 1 for the descendants of the selected relations. The selected relations are not marked. */
   downstream: Uint8Array
-  /** Relations upstream only through row-only edges. */
+  /** Relations upstream only through edges that only decide rows. */
   rowOnlyUpstream: Uint8Array
-  /** Relations downstream only through row-only edges. */
+  /** Relations downstream only through edges that only decide rows. */
   rowOnlyDownstream: Uint8Array
 }
 
@@ -174,7 +183,7 @@ export const DEFAULT_LINEAGE_MODE: LineageMode = 'step'
 
 /** A layout of the lineage diagram. */
 export interface LineageLayout extends GraphLayout {
-  /** Edges that exist only because of row-only edges. They are drawn dashed. */
+  /** Edges that only decide which rows the target has. They are drawn dashed. */
   rowOnlyEdgeIds: ReadonlySet<string>
 }
 
