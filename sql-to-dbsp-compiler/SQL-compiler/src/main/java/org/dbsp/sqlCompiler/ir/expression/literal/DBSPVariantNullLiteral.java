@@ -55,7 +55,7 @@ public class DBSPVariantNullLiteral extends DBSPLiteral {
 
     @Override
     public DBSPExpression deepCopy() {
-        return this;
+        return new DBSPVariantNullLiteral();
     }
 
     @Override

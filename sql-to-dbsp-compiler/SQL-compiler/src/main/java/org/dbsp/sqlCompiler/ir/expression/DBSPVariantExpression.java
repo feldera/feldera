@@ -101,8 +101,8 @@ public class DBSPVariantExpression extends DBSPExpression implements ISameValue,
     @Override
     public DBSPExpression deepCopy() {
         if (this.isSqlNull)
-            return this;
-        return new DBSPVariantExpression(this.value, this.getType().mayBeNull);
+            return new DBSPVariantExpression(this.getType().mayBeNull);
+        return new DBSPVariantExpression(nullableDeepCopy(this.value), this.getType().mayBeNull);
     }
 
     @Override

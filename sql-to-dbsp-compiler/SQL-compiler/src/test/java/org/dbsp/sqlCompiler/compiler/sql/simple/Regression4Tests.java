@@ -330,6 +330,20 @@ public class Regression4Tests extends SqlIoTest {
                  -128 | -128 | -128 |    |   |   | small | -128 | 1""");
     }
 
+    /** An expression with a NULL literal that is used twice; NULLIF uses its first argument twice */
+    @Test
+    public void issue8562() {
+        // p validated on Postgres; c follows our documentation, because DuckDB returns NULL
+        var ccs = this.getCCS("""
+                CREATE VIEW v AS SELECT
+                    NULLIF(ARRAY_POSITION(ARRAY[1], NULL), 0) AS p,
+                    NULLIF(ARRAY_CONTAINS(ARRAY[1], NULL), TRUE) AS c;""");
+        ccs.step("", """
+                 p | c     | weight
+                --------------------
+                   | false | 1""");
+    }
+
     /** SIGN of a DECIMAL type that cannot hold 1 */
     @Test
     public void issue8578() {
