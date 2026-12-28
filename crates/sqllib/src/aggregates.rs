@@ -3,7 +3,7 @@
 #![allow(clippy::let_and_return)]
 #![allow(clippy::unnecessary_cast)]
 
-use crate::{ByteArray, FromInteger, SqlDecimal, ToInteger, Weight};
+use crate::{FromInteger, SqlDecimal, ToInteger, Weight};
 use dbsp::algebra::{F32, F64, FirstLargeValue, HasOne, HasZero, SignedPrimInt, UnsignedPrimInt};
 use num::PrimInt;
 use num_traits::CheckedAdd;
@@ -1400,44 +1400,6 @@ where
     let right = right?;
     Some(right_xor_weigh(right, w))
 }
-
-#[doc(hidden)]
-pub fn agg_and_bytes(left: ByteArray, right: ByteArray) -> ByteArray {
-    left.and(&right)
-}
-
-some_aggregate!(agg_and_bytes, agg_and, bytes, ByteArray);
-
-#[doc(hidden)]
-pub fn agg_or_bytes(left: ByteArray, right: ByteArray) -> ByteArray {
-    left.or(&right)
-}
-
-some_aggregate!(agg_or_bytes, agg_or, bytes, ByteArray);
-
-#[doc(hidden)]
-pub fn agg_xor_bytes(left: ByteArray, right: ByteArray) -> ByteArray {
-    left.xor(&right)
-}
-
-#[doc(hidden)]
-#[inline]
-pub fn right_xor_weigh_bytes(right: ByteArray, w: Weight) -> ByteArray {
-    if ((w as i64) % 2) == 0 {
-        ByteArray::zero(right.length())
-    } else {
-        right
-    }
-}
-
-#[doc(hidden)]
-#[inline]
-pub fn right_xor_weigh_bytesN(right: Option<ByteArray>, w: Weight) -> Option<ByteArray> {
-    let right = right?;
-    Some(right_xor_weigh_bytes(right, w))
-}
-
-some_aggregate!(agg_xor_bytes, agg_xor, bytes, ByteArray);
 
 // In this aggregate the left value is the current value
 // while the right value is the accumulator
