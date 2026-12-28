@@ -1,4 +1,8 @@
 //! Dates and times of the proleptic Gregorian calendar, without a time zone.
+//!
+//! The conversions between dates and days are the `days_from_civil` and `civil_from_days` of
+//! Howard Hinnant, <https://howardhinnant.github.io/date_algorithms.html>. The range and the
+//! results are those of chrono 0.4.
 
 use std::fmt::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
