@@ -735,8 +735,9 @@ public class ConvertletTable extends ReflectiveConvertletTable {
         RelDataTypeFactory typeFactory = cx.getTypeFactory();
         final SqlValidator validator = cx.getValidator();
         final SqlKind kind = call.getKind();
-        checkArgument(kind == SqlKind.CAST || kind == SqlKind.SAFE_CAST, kind);
-        final boolean safe = kind == SqlKind.SAFE_CAST;
+        // Differs from Calcite: SqlSafeCastFunction is the only safe cast
+        final boolean safe = call.getOperator() == SqlSafeCastFunction.INSTANCE;
+        checkArgument(kind == SqlKind.CAST || safe, kind);
         final SqlNode left = call.operand(0);
         final SqlNode right = call.operand(1);
         final SqlLiteral format = call.getOperandList().size() > 2
@@ -795,7 +796,7 @@ public class ConvertletTable extends ReflectiveConvertletTable {
         }
         // Differs from Calcite: SqlSafeCastFunction derives the type of a safe cast
         RelDataType type;
-        if (kind == SqlKind.SAFE_CAST)
+        if (safe)
             type = SqlSafeCastFunction.deriveType(cx.getTypeFactory(), arg.getType(), dataType.deriveType(validator));
         else
             type = SqlCastFunction.deriveType(cx.getTypeFactory(), arg.getType(), dataType.deriveType(validator), false);
@@ -826,7 +827,7 @@ public class ConvertletTable extends ReflectiveConvertletTable {
                 type = typeFactory.createTypeWithNullability(type, isn);
             }
         }
-        return rexBuilder.makeCast(call.getParserPosition(), type, arg, safe, safe, formatArg);
+        return withSafeCast(rexBuilder, rexBuilder.makeCast(call.getParserPosition(), type, arg, safe, safe, formatArg));
     }
 
     protected RexNode convertFloorCeil(SqlRexContext cx, SqlCall call) {
@@ -1612,7 +1613,15 @@ public class ConvertletTable extends ReflectiveConvertletTable {
         if (e.getType() == type) {
             return e;
         }
-        return rexBuilder.makeCast(pos, type, e, safe, safe);
+        return withSafeCast(rexBuilder, rexBuilder.makeCast(pos, type, e, safe, safe));
+    }
+
+    /** Replaces the safe cast of Calcite with {@link SqlSafeCastFunction} */
+    static RexNode withSafeCast(RexBuilder rexBuilder, RexNode cast) {
+        if (cast instanceof RexCall call && call.getKind() == SqlKind.SAFE_CAST)
+            return rexBuilder.makeCall(call.getParserPosition(), call.getType(), SqlSafeCastFunction.INSTANCE,
+                    call.getOperands());
+        return cast;
     }
 
     /** Convertlet that handles {@code COVAR_POP}, {@code COVAR_SAMP},

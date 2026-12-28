@@ -18,6 +18,7 @@ import org.apache.calcite.util.DateString;
 import org.apache.calcite.util.NlsString;
 import org.apache.calcite.util.TimeString;
 import org.apache.calcite.util.TimestampString;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlSafeCastFunction;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 import java.math.BigDecimal;
@@ -55,7 +56,7 @@ public class RexOptimize extends RexShuttle {
         SqlTypeName type = call.getType().getSqlTypeName();
         if (SqlTypeName.INTERVAL_TYPES.contains(type))
             return this.optimizeInterval(call);
-        if (call.getKind() == SqlKind.CAST || call.getKind() == SqlKind.SAFE_CAST)
+        if (call.getKind() == SqlKind.CAST || call.getOperator() == SqlSafeCastFunction.INSTANCE)
             return this.optimizeCast(call);
         if (type == SqlTypeName.DATE || type == SqlTypeName.TIMESTAMP)
             return this.optimizeDatetimeArithmetic(call);

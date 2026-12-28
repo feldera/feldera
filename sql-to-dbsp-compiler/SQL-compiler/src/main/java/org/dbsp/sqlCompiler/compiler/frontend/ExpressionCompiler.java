@@ -1377,6 +1377,32 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         return this.rexBuilder.makeCall(pos, SqlStdOperatorTable.NOT, List.of(exists));
     }
 
+    DBSPExpression compileCast(CalciteObject node, DBSPType type, DBSPExpression operand, boolean safe) {
+        if (!validateCast(operand.getType(), type, safe)) {
+            throw new CompilationError((safe ? "SAFE_CAST" : "CAST") + " cannot be used to convert " +
+                    operand.getType().asSqlString() +
+                    " to " + type.asSqlString(), node);
+        }
+        // This probably cannot happen, because one cannot specify type
+        // nullability in SAFE_CAST expressions, but it's not harmful to check.
+        if (safe && !type.mayBeNull)
+            throw new CompilationError("SAFE_CAST function cannot convert to a non-nullable type " +
+                    operand.getType().asSqlString() +
+                    " to " + type.asSqlString(), node);
+        operand = operand.applyCloneIfNeeded();
+        if (operand.getType().is(DBSPTypeVariant.class)) {
+            // A cast from VARIANT is safe: a value, or a part of a value, that cannot convert gives NULL.
+            // A safe cast needs a nullable result type, so for a NOT NULL type the result is unwrapped.
+            DBSPExpression cast = operand.cast(
+                    node, type.withMayBeNull(true), DBSPCastExpression.CastType.SqlSafe);
+            if (type.mayBeNull)
+                return cast;
+            return cast.unwrap(node, "VARIANT value cannot be converted to " + type.asSqlString());
+        }
+        return operand.cast(node, type, safe ?
+                DBSPCastExpression.CastType.SqlSafe : DBSPCastExpression.CastType.SqlUnsafe);
+    }
+
     @Override
     public DBSPExpression visitCall(RexCall call) {
         if (call.getOperator() instanceof SqlQuantifyOperator quantified) {
@@ -1463,32 +1489,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
             case BIT_XOR:
                 return makeBinaryExpressions(node, type, DBSPOpcode.XOR, ops);
             case CAST:
-            case SAFE_CAST:
-                if (!validateCast(ops.get(0).getType(), type, call.op.kind == SqlKind.SAFE_CAST)) {
-                    throw new CompilationError(call.op.kind + " cannot be used to convert " +
-                            ops.get(0).getType().asSqlString() +
-                            " to " + type.asSqlString(), node);
-                }
-                if (call.op.kind == SqlKind.SAFE_CAST && !type.mayBeNull) {
-                    // This probably cannot happen, because one cannot specify type
-                    // nullability in SAFE_CAST expressions, but it's not harmful to check.
-                    throw new CompilationError("SAFE_CAST function cannot convert to a non-nullable type " +
-                            ops.get(0).getType().asSqlString() +
-                            " to " + type.asSqlString(), node);
-                }
-                DBSPCastExpression.CastType safe = call.op.kind == SqlKind.SAFE_CAST ?
-                        DBSPCastExpression.CastType.SqlSafe : DBSPCastExpression.CastType.SqlUnsafe;
-                DBSPExpression castOperand = ops.get(0).applyCloneIfNeeded();
-                if (castOperand.getType().is(DBSPTypeVariant.class)) {
-                    // A cast from VARIANT is safe: a value, or a part of a value, that cannot convert gives NULL.
-                    // A safe cast needs a nullable result type, so for a NOT NULL type the result is unwrapped.
-                    DBSPExpression cast = castOperand.cast(
-                            node, type.withMayBeNull(true), DBSPCastExpression.CastType.SqlSafe);
-                    if (type.mayBeNull)
-                        return cast;
-                    return cast.unwrap(node, "VARIANT value cannot be converted to " + type.asSqlString());
-                }
-                return castOperand.cast(node, type, safe);
+                return this.compileCast(node, type, ops.get(0), false);
             case IS_NULL:
             case IS_NOT_NULL: {
                 if (!type.sameType(new DBSPTypeBool(CalciteObject.EMPTY, false)))
@@ -1573,6 +1574,8 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
             case OTHER_FUNCTION: {
                 String opName = call.op.getName().toLowerCase();
                 switch (opName) {
+                    case "safe_cast":
+                        return this.compileCast(node, type, ops.get(0), true);
                     case "xxhash": {
                         String opName1 = getCallName(call);
                         validateArgCount(node, opName1, ops.size(), 2);
