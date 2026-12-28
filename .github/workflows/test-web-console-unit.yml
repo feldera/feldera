@@ -65,3 +65,7 @@ jobs:
         run: bun run test-unit
         working-directory: js-packages/profiler-layout
 
+      - name: Run virtual-flow vitest unit & component tests
+        if: ${{ vars.CI_DRY_RUN != 'true' }}
+        run: bun run test
+        working-directory: js-packages/virtual-flow

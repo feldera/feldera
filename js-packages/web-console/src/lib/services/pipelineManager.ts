@@ -45,6 +45,7 @@ import {
   type CheckpointResponse,
   type CheckpointStatus,
   type ControllerStatus,
+  type Dataflow,
   type ErrorResponse,
   type GetPipelineSupportBundleData,
   getConfigAuthentication,
@@ -810,8 +811,17 @@ export const deleteTenant = (tenantId: string, options?: FetchOptions) =>
 export const dismissDeploymentError = (pipeline_name: string) =>
   mapResponse(postPipelineDismissError({ path: { pipeline_name } }), (v) => v)
 
-export const getPipelineDataflowGraph = (pipelineName: string) =>
-  mapResponse(_getPipelineDataflowGraph({ path: { pipeline_name: pipelineName } }), (v) => v)
+/** The lineage of the pipeline program, or `null` for a program compiled before lineage support. */
+export const getPipelineLineage = (pipelineName: string, options?: FetchOptions) =>
+  mapResponse(
+    _getPipelineDataflowGraph({
+      path: { pipeline_name: pipelineName },
+      query: { lineage_only: true },
+      ...options
+    }),
+    // The generated response type is an untyped object.
+    (v) => (v as Pick<Dataflow, 'lineage'>).lineage ?? null
+  )
 
 export const getClusterEvents = () => mapResponse(listClusterEvents(), (v) => v)
 

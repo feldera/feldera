@@ -9,10 +9,12 @@
 </script>
 
 <script lang="ts">
-  import { fileTabClass } from 'common-ui'
+  import { SegmentedControl } from 'common-ui'
+  import type { LineageLocation, SourceSpan } from 'profiler-layout'
   import { nonNull } from 'common-lib/function'
   import PipelineActions from '#lib/components/pipelines/list/Actions.svelte'
   import {
+    compilerOutputKey,
     extractProgramErrors,
     programErrorReport,
     programErrorsPerFile,
@@ -32,7 +34,13 @@
   import type { WritablePipeline } from '#lib/compositions/useWritablePipeline.svelte.ts'
   import { untrack } from 'svelte'
   import { page } from '$app/state'
-  import UnsavedPipelineChanges from './UnsavedPipelineChanges.svelte'
+  import UnsavedPipelineChanges, { gotoWithoutUnsavedGuard } from './UnsavedPipelineChanges.svelte'
+  import PipelineLineage from '#lib/components/pipelines/editor/PipelineLineage.svelte'
+  import FileTabs from '#lib/components/pipelines/editor/FileTabs.svelte'
+  import { toolbarLayout } from '#lib/functions/pipelines/toolbarLayout.ts'
+  import { registerLineageCodeLens } from '#lib/functions/lineage/lineageCodeLens.ts'
+  import { lineageLocationOf, lineageUrl } from '#lib/functions/lineage/lineageLocation.ts'
+  import { spanToEditorHash } from '#lib/functions/lineage/sourceSpan.ts'
   import type { Snippet } from '#lib/types/svelte.ts'
   import { getRuntimeVersion } from '#lib/functions/pipelines/runtimeVersion.ts'
   import { isUpgradeRequired, isPipelineCodeEditable } from '#lib/functions/pipelines/status.ts'
@@ -72,7 +80,7 @@
     children,
     statusBarCenter,
     statusBarEnd,
-    toolBarStart,
+    toolBarStart: toolBarFirst,
     unsavedChanges = $bindable(false)
   }: {
     pipeline: WritablePipeline<true>
@@ -144,15 +152,30 @@
   // The active program, to compare the edited code with. A stopped pipeline ran it last.
   let comparedProgram = $derived(isEditingStaged ? pipeline.current : undefined)
 
-  const programErrors = $derived(
-    programErrorsPerFile(
-      extractProgramErrors(programErrorReport({ ...pipeline.current, ...program }))({
-        ...pipeline.current,
-        // Before the first edit is staged, the errors are those of the active program
-        compilerOutput: (pipeline.current.stagedProgram ?? pipeline.current).compilerOutput
-      })
+  // Extract the errors only when the compiler output of the active or the staged program changes
+  const programErrorsKey = $derived.by(() => {
+    const staged = pipeline.current.stagedProgramStatus
+    return [
+      compilerOutputKey(pipeline.current),
+      staged?.version,
+      staged?.statusSince,
+      // A list response has the staged status, and a later full response adds its output
+      pipeline.current.stagedProgram !== undefined,
+      isEditingStaged
+    ].join(':')
+  })
+  const programErrors = $derived.by(() => {
+    void programErrorsKey
+    return untrack(() =>
+      programErrorsPerFile(
+        extractProgramErrors(programErrorReport({ ...pipeline.current, ...program }))({
+          ...pipeline.current,
+          // Before the first edit is staged, the errors are those of the active program
+          compilerOutput: (pipeline.current.stagedProgram ?? pipeline.current).compilerOutput
+        })
+      )
     )
-  )
+  })
 
   // With Rust UDFs turned off, an empty UDF file is read-only and says why, while existing
   // UDF code stays editable so that its author can remove it.
@@ -479,9 +502,25 @@ example = "1.0"`,
         codeEditorRef?.revealLine(selection)
       }
 
-      window.location.hash = ''
+      // Replace the entry, so that the Back button does not reveal the position again.
+      void gotoWithoutUnsavedGuard(page.url.pathname + page.url.search, {
+        replace: true,
+        reset: false
+      })
     }, 50)
   })
+
+  // The code and the lineage show the same program. The URL says which one is open, so that a
+  // link and the Back button work.
+  const lineageLocation = $derived(lineageLocationOf(page.url))
+  const goToLineage = (location: LineageLocation | null, hash = '') => {
+    const { pathname, search } = lineageUrl(page.url, location)
+    void gotoWithoutUnsavedGuard(pathname + search + hash, { reset: false })
+  }
+  const revealSpan = (span: SourceSpan) => goToLineage(null, spanToEditorHash(span))
+  $effect(() =>
+    registerLineageCodeLens(`${pipelineId}/program.sql`, (at) => untrack(() => goToLineage({ at })))
+  )
 
   type CodePosition = { line: number; column: number }
 
@@ -585,10 +624,24 @@ example = "1.0"`,
   bind:saveFile
   {statusBarCenter}
   {statusBarEnd}
-  {toolBarStart}
   bind:isFocused={isEditorFocused}
   bind:changedFileNames
+  cover={lineageLocation ? lineageView : undefined}
 >
+  {#snippet toolBarStart()}
+    {@render toolBarFirst?.()}
+    <div class="flex shrink-0 items-center">
+      <SegmentedControl
+        size="sm"
+        value={lineageLocation ? 'lineage' : 'code'}
+        onValueChange={(view) => goToLineage(view === 'lineage' ? {} : null)}
+        items={[
+          { value: 'code', label: 'Code', testid: 'btn-view-code' },
+          { value: 'lineage', label: 'Lineage', testid: 'btn-view-lineage' }
+        ]}
+      />
+    </div>
+  {/snippet}
   {#snippet beforeTextArea()}
     {#if stagedBanner}
       <div transition:slide={editorBannerSlide}>
@@ -627,37 +680,14 @@ example = "1.0"`,
       {@render editor()}
     {/if}
   {/snippet}
-  {#snippet fileTab(text, onClick, isCurrent, isSaved, isChanged)}
-    <!-- An unsaved file gets a 10px ring after its name. A saved file that differs from the code
-         that runs gets a green dot at the same place. -->
-    <button class={fileTabClass(isCurrent)} onclick={onClick} data-testid="btn-file-tab">
-      {text}
-      {#if !isSaved || isChanged}
-        <!-- The 6px box of the dot, so that the larger ring does not move the tab text -->
-        <span class="relative size-1.5 shrink-0">
-          {#if !isSaved}
-            <span
-              class="absolute -inset-0.5 rounded-full border-2 border-current"
-              title="Unsaved changes"
-              data-testid="box-file-tab-unsaved"
-            ></span>
-          {:else}
-            <span
-              class="absolute inset-0 rounded-full bg-(--line-change-added)"
-              title="Differs from the code that runs"
-              data-testid="box-file-tab-changed"
-            ></span>
-          {/if}
-        </span>
-      {/if}
-    </button>
+  {#snippet fileTabs(tabs, toolBarWidth)}
+    <FileTabs {tabs} isMenu={!toolbarLayout(toolBarWidth).hasFileTabs}></FileTabs>
   {/snippet}
-  {#snippet toolBarEnd()}
-    <!-- As tall as the 40px file-tab row, so the buttons centre in it, also when they wrap
-         onto a row of their own. -->
-    <div class="flex min-h-10 items-center justify-end gap-4 pr-5">
+  {#snippet toolBarEnd({ toolBarWidth })}
+    <div class="ml-auto flex shrink-0 items-center pr-3 pl-2">
       <PipelineActions
         class=""
+        layout={toolbarLayout(toolBarWidth)}
         {pipeline}
         {deleted}
         onDeletePipeline={handleDeletePipeline}
@@ -678,6 +708,16 @@ example = "1.0"`,
   cancels the save, the page stays open.
 -->
 <UnsavedPipelineChanges unsavedChanges={downstreamChanged} save={() => saveFile()} />
+
+{#snippet lineageView()}
+  <PipelineLineage
+    {pipeline}
+    location={lineageLocation ?? {}}
+    onnavigate={goToLineage}
+    onrevealspan={revealSpan}
+    onopencode={() => goToLineage(null)}
+  ></PipelineLineage>
+{/snippet}
 
 {#snippet discardStagedDialog()}
   <GenericDialog

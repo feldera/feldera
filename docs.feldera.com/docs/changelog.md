@@ -10,6 +10,18 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Web Console: a pipeline now has a Lineage view, next to its code. It shows
+  which tables feed which output views. Click a table, a view or a column to
+  see what it is built from and what a change to it can affect. You can export
+  the lineage as CSV or JSON. The Data Lineage tab of the support bundle
+  viewer shows the lineage in a bundle
+  ([#8495](https://github.com/feldera/feldera/pull/8495)).
+
+- Web Console: the toolbar of the pipeline editor is now one row. When there is
+  little space, the file tabs become a menu, and Settings and Clear storage move
+  into the "..." menu
+  ([#8495](https://github.com/feldera/feldera/pull/8495)).
+
 - Behavior change (Kafka input connector): a fault-tolerant pipeline that
   resumes from a checkpoint whose Kafka offsets are no longer in the topic
   now fails to start, as

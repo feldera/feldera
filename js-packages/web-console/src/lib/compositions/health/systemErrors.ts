@@ -351,6 +351,15 @@ const extractRustStderrErrors = <Report>(
 }
 
 /**
+ * Changes when the compiler output can change: a new program version, or a new program status
+ * under the same version (the SQL output comes before the Rust output).
+ * The status poll replaces the pipeline every few seconds, so extract the errors again only when this key changes.
+ */
+export const compilerOutputKey = (
+  pipeline: Pick<ExtendedPipeline, 'name' | 'programVersion' | 'programStatusSince'>
+) => `${pipeline.name}:${pipeline.programVersion}:${pipeline.programStatusSince}`
+
+/**
  * @returns Errors associated with source files
  */
 export const extractProgramErrors =

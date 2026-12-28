@@ -39,12 +39,11 @@
     { id: 'btn-icon ghost on toolbar', class: 'btn-icon', surface: 'bg-toolbar' },
     // The close button of the pipelines sidebar.
     { id: 'btn-icon-sm ghost on page', class: 'btn-icon btn-icon-sm', surface: 'bg-page' },
-    // The code editor renders its file tabs as plain buttons with `fileTabClass`.
+    // A plain button with the classes of a `file` tab.
     { id: 'file tab button on toolbar', class: fileTabClass(false), surface: 'bg-toolbar' }
   ] as const
 
-  // The app renders `underline` tabs in a panel or on the page, and `file` tabs (through
-  // `fileTabClass`) in the code editor. `tab` is the default variant.
+  // The app renders `underline` tabs in a panel or on the page. `tab` is the default variant.
   export const tabVariants: { variant: TabLabelVariant; framed: boolean }[] = [
     { variant: 'underline', framed: true },
     { variant: 'underline', framed: false },

@@ -37,6 +37,7 @@
   import { usePipelineManager } from '#lib/compositions/usePipelineManager.svelte.ts'
   import { useToast } from '#lib/compositions/useToastNotification.ts'
   import type { WritablePipeline } from '#lib/compositions/useWritablePipeline.svelte.ts'
+  import { LINEAGE_SEARCH, lineageLocationOf } from '#lib/functions/lineage/lineageLocation.ts'
   import type { PipelineMetrics } from '#lib/functions/pipelineMetrics.ts'
   import { parsePipelineDiff } from '#lib/functions/pipelines/pipelineDiff.ts'
   import { isPipelineCodeEditable } from '#lib/functions/pipelines/status.ts'
@@ -194,13 +195,21 @@
     }
   })
 
+  // The lineage takes the space of the panels. They come back with the code.
+  const isLineage = $derived(lineageLocationOf(page.url) !== null)
+
   let layoutControls = $derived([
-    { icon: 'fd fd-panel-bottom', text: 'Monitoring', value: showMonitoringPanel },
+    {
+      icon: 'fd fd-panel-bottom',
+      text: 'Monitoring',
+      value: showMonitoringPanel,
+      show: !isLineage
+    },
     {
       icon: 'fd fd-panel-right',
       text: 'Inspect',
       value: showInteractionPanel,
-      show: isScreenLg.current
+      show: isScreenLg.current && !isLineage
     }
   ])
 
@@ -362,6 +371,7 @@
         <PipelineList
           {pipelineName}
           pipelines={pipelineList.pipelines}
+          linkSearch={isLineage ? LINEAGE_SEARCH : ''}
           onclose={() => {
             showPipelinesPanel.value = false
           }}
@@ -430,7 +440,7 @@
                 </div>
               {/if}
             </Pane>
-            {#if showInteractionPanel.value}
+            {#if showInteractionPanel.value && !isLineage}
               <PaneResizer class="pane-divider-vertical w-px! bg-panel-line"></PaneResizer>
               <Pane defaultSize={40} minSize={20} class="flex flex-col !overflow-visible">
                 {#if pipeline.current && metrics.current}
@@ -448,7 +458,7 @@
           </PaneGroup>
         </Pane>
 
-        {#if showMonitoringPanel.value}
+        {#if showMonitoringPanel.value && !isLineage}
           <PaneResizer class="pane-divider-horizontal h-px! bg-panel-line" />
           <Pane minSize={15} class="flex flex-col !overflow-visible">
             {#if pipeline.current && metrics.current}
@@ -491,9 +501,9 @@
     </div>
   {/if}
 {/snippet}
-<!-- Opens and collapses the pipelines list from its own cell at the start of the file tabs. -->
+<!-- Opens and collapses the pipelines list, at the start of the toolbar. -->
 {#snippet pipelinesPanelToggle()}
-  <div class="flex h-10 w-10 shrink-0 items-center justify-center border-r border-line">
+  <div class="flex w-10 shrink-0 items-center justify-center">
     <button
       class="fd fd-panel-left btn-icon btn-icon-sm text-[16px] {showPipelinesPanel.value
         ? 'text-surface-950-50'

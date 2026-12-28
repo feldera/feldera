@@ -1,13 +1,14 @@
 <script lang="ts">
   import triagePlugins, { createBundle, TriageResults } from 'virtual:feldera-triage-plugins'
   import { Progress } from '@skeletonlabs/skeleton-svelte'
-  import { enclosure, nonNull } from 'common-lib/function'
+  import { nonNull } from 'common-lib/function'
   import type { ConnectorMetrics, ConnectorStatus } from 'common-ui/connectorMetrics'
   import type { PipelineMonitorEvent } from 'common-ui/pipelineHealth'
   import {
     createLoadGuard,
     type GlobalMetrics,
     getSuitableProfiles,
+    type LineageGraph,
     processProfileFiles,
     type SourceFile,
     SupportBundleViewerLayout,
@@ -56,21 +57,23 @@
   let bundlePipelineName: string | undefined = $state(undefined)
   const displayPipelineName = $derived(pipelineName || bundlePipelineName || '')
 
-  let getProfileFiles: () => [Date, ZipItem[]][] = $state(() => [])
+  // Bundle contents are large and never mutated in place, so `$state.raw` keeps Svelte
+  // from wrapping them in deep proxies.
+  let profileFiles: [Date, ZipItem[]][] = $state.raw([])
   let selectedProfile: Date | null = $state(null)
-  let getProfileData:
-    | (() => {
-        profile: CircuitProfile | undefined
-        profileError: string | undefined
-        logText: string | undefined
-        globalMetrics: GlobalMetrics | undefined
-        connectorMetrics: ConnectorMetrics | undefined
-        connectorStatus: ConnectorStatus | undefined
-        runtimeConfig: unknown
-        pipelineEvents: PipelineMonitorEvent[] | undefined
-        sourceFiles: SourceFile[] | undefined
-      })
-    | null = $state(null)
+  let profileData: {
+    profile: CircuitProfile | undefined
+    profileError: string | undefined
+    logText: string | undefined
+    globalMetrics: GlobalMetrics | undefined
+    connectorMetrics: ConnectorMetrics | undefined
+    connectorStatus: ConnectorStatus | undefined
+    runtimeConfig: unknown
+    pipelineEvents: PipelineMonitorEvent[] | undefined
+    sourceFiles: SourceFile[] | undefined
+    lineage: LineageGraph | undefined
+    lineageError: string | undefined
+  } | null = $state.raw(null)
   let triageResults: TriageResults = $state(new TriageResults())
   // `true` while ELK is running the layout pass on the current profile. The flag flips back
   // to `false` once `layoutstop` fires inside profiler-lib.
@@ -95,7 +98,7 @@
   }
 
   async function loadProfile(timestamp: Date) {
-    const files = getProfileFiles().find(([d]) => d.getTime() === timestamp.getTime())
+    const files = profileFiles.find(([d]) => d.getTime() === timestamp.getTime())
     if (!files) {
       return
     }
@@ -122,7 +125,7 @@
     if (processed.pipelineName) {
       bundlePipelineName = processed.pipelineName
     }
-    getProfileData = enclosure({
+    profileData = {
       profile: processed.profile,
       profileError: processed.profileError,
       logText: processed.logText,
@@ -131,8 +134,10 @@
       connectorStatus: processed.connectorStatus,
       runtimeConfig: processed.runtimeConfig,
       pipelineEvents: processed.pipelineEvents,
-      sourceFiles: processed.sourceFiles
-    })
+      sourceFiles: processed.sourceFiles,
+      lineage: processed.lineage,
+      lineageError: processed.lineageError
+    }
   }
 
   const processZipBundle = async (zipData: Uint8Array, emptyMessage: string) => {
@@ -140,7 +145,7 @@
     if (suitableProfiles.length === 0) {
       throw new Error(emptyMessage)
     }
-    getProfileFiles = () => suitableProfiles
+    profileFiles = suitableProfiles
     await loadProfile(suitableProfiles.at(-1)![0])
   }
 
@@ -198,7 +203,7 @@
   }
 
   async function handleLoadRemote() {
-    getProfileData = null
+    profileData = null
     errorMessage = ''
     await withLoadGuard(async () => {
       downloadProgress.onProgress(0, 1)
@@ -226,7 +231,7 @@
    * its id goes into the URL, so that reloading the tab opens the same bundle again.
    */
   async function handlePickedBundle(bundle: PickedBundle) {
-    getProfileData = null
+    profileData = null
     errorMessage = ''
     pendingBundle = null
     if (bundle.bundleId !== undefined) {
@@ -284,7 +289,7 @@
    * The bookkeeping must not fail the load, so its failure is only logged.
    */
   async function loadStoredArchive(archive: Uint8Array, entryId: number) {
-    getProfileData = null
+    profileData = null
     downloadProgress.onProgress(0, 1)
     markBundleOpenedNow(entryId).catch((e) =>
       console.warn('Failed to record the support bundle as opened:', e)
@@ -388,7 +393,7 @@
     {@render progressBar(isRendering, null)}
   {/if}
 
-  {#if isLoading && !getProfileData}
+  {#if isLoading && !profileData}
     <div class="flex flex-1 flex-col items-center justify-center gap-4">
       {#if errorMessage}
         <div class="max-w-lg rounded preset-outlined-error-600-400 p-4 text-center">
@@ -406,7 +411,7 @@
         </div>
       {/if}
     </div>
-  {:else if getProfileData}
+  {:else if profileData}
     {@const {
       profile,
       profileError,
@@ -416,19 +421,23 @@
       connectorStatus,
       runtimeConfig,
       pipelineEvents,
-      sourceFiles
-    } = getProfileData()}
+      sourceFiles,
+      lineage,
+      lineageError
+    } = profileData}
     <!-- As on the pipeline page, the areas sit flush against each other, with no gaps, card
          corners or card borders: the 1px pane dividers are the only separators. `!` beats the
          layout's own corners, borders and divider spacing, which the standalone profiler keeps.
-         The graph's toolbar takes the panels' background instead of a grey band, and is
+         The overrides name the layout's own marker classes, so that they do not reach the
+         same classes inside the panels, such as the rounded lineage nodes and the lineage
+         sidebar's divider. The graph's toolbar takes the panels' background instead of a grey band, and is
          12px tall above and below its fields, with the same bottom line as the SQL panel's tabs. The SQL panel's layout icon is 16px, like the
          other icons. The SQL editor fills its panel, so no strip of the panel's grey frames it.
          In dark mode the dividers sit between two panels, where the translucent line
          colour vanishes, so they take the panels' own line colour, as the toolbar's bottom line does. The Metrics panel's second row of controls starts at
          the panel's edge, in line with the tabs and the stat cards above and below it. -->
     <div
-      class="min-h-0 flex-1 [&_.fd-layout-panel-left]:text-[16px]! [&_.fd-layout-panel-top]:text-[16px]! [&_.pane-divider-horizontal]:my-0! [&_.pane-divider-horizontal]:h-px! [&_.pane-divider-horizontal]:bg-panel-line [&_.pane-divider-vertical]:mx-0! [&_.pane-divider-vertical]:w-px! [&_.pane-divider-vertical]:bg-panel-line [&_.panel]:rounded-none! [&_.panel]:border-0! [&_.panel>.flex-wrap>.px-2]:px-0! [&_.panel>[role=tablist]]:border-line [&_.panel>[role=tablist]+div]:mx-0 [&_.panel[data-scope=tabs]]:px-0! [&_.panel[data-scope=tabs]]:pb-0! [&_.rounded-container]:rounded-none! [&_.rounded-container]:bg-panel! [&_.rounded-container>.flex-shrink-0]:border-b [&_.rounded-container>.flex-shrink-0]:border-line [&_.rounded-container>.flex-shrink-0]:py-3!"
+      class="min-h-0 flex-1 [&_.bundle-layout-divider.pane-divider-horizontal]:my-0! [&_.bundle-layout-divider.pane-divider-horizontal]:h-px! [&_.bundle-layout-divider.pane-divider-horizontal]:bg-panel-line [&_.bundle-layout-divider.pane-divider-vertical]:mx-0! [&_.bundle-layout-divider.pane-divider-vertical]:w-px! [&_.bundle-layout-divider.pane-divider-vertical]:bg-panel-line [&_.bundle-layout-graph-panel]:rounded-none! [&_.bundle-layout-graph-panel]:bg-panel! [&_.bundle-layout-graph-panel>.flex-shrink-0]:border-b [&_.bundle-layout-graph-panel>.flex-shrink-0]:border-line [&_.bundle-layout-graph-panel>.flex-shrink-0]:py-3! [&_.fd-layout-panel-left]:text-[16px]! [&_.fd-layout-panel-top]:text-[16px]! [&_.panel]:rounded-none! [&_.panel]:border-0! [&_.panel>.flex-wrap>.px-2]:px-0! [&_.panel>[role=tablist]]:border-line [&_.panel>[role=tablist]+div]:mx-0 [&_.panel[data-scope=tabs]]:px-0! [&_.panel[data-scope=tabs]]:pb-0!"
     >
       <SupportBundleViewerLayout
         {profile}
@@ -440,9 +449,11 @@
         {runtimeConfig}
         {pipelineEvents}
         {sourceFiles}
+        {lineage}
+        {lineageError}
         {triageResults}
         theme={darkMode.current}
-        profileFiles={getProfileFiles()}
+        {profileFiles}
         selectedTimestamp={selectedProfile}
         onSelectTimestamp={handleSelectTimestamp}
         bind:sqlPanelFullHeight={layoutSettings.sqlPanelFullHeight.value}

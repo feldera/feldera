@@ -8,6 +8,7 @@
   import { useDarkMode } from '#lib/compositions/useDarkMode.svelte.ts'
   import { useSkeletonTheme } from '#lib/compositions/useSkeletonTheme.svelte.ts'
   import type { ExtendedPipeline } from '#lib/services/pipelineManager.ts'
+  import { Virtualizer } from 'virtua/svelte'
 
   const { hideWarnings, verbatimErrors } = useLayoutSettings()
 
@@ -18,6 +19,11 @@
     pipeline: { current: ExtendedPipeline }
     errors: SystemError<any, any>[]
   } = $props()
+
+  const shownErrors = $derived(hideWarnings.value ? errors.filter((e) => !e.cause.warning) : errors)
+
+  // The list can have thousands of warnings, so the Virtualizer renders only the errors in the viewport
+  let scrollContainer = $state<HTMLElement>()
 
   const theme = useSkeletonTheme()
   const darkMode = useDarkMode()
@@ -37,7 +43,7 @@
 
 <!-- Errors can quote the pipeline code, which can contain connector credentials. PostHog session
      replays show the text under `ph-mask` as asterisks. -->
-<div class="ph-mask scrollbar h-full w-full overflow-y-auto">
+<div class="ph-mask scrollbar h-full w-full overflow-y-auto" bind:this={scrollContainer}>
   <div
     class="flex min-h-full w-fit min-w-full flex-col gap-4 rounded pt-2"
     use:selectScope
@@ -56,32 +62,38 @@
       {:else}
         {@render noErrors('No errors')}
       {/if}
-    {:else}
-      {#each hideWarnings.value ? errors.filter((e) => !e.cause.warning) : errors as systemError}
-        <div class="bg-white-dark rounded p-4 break-all whitespace-nowrap">
-          <a
-            href={systemError.cause.source}
-            aria-label={systemError.cause.warning ? 'Warning location' : 'Error location'}
-          >
-            <span
-              class="pr-2 text-[16px] {systemError.cause.warning
-                ? 'fd fd-triangle-alert text-warning-500'
-                : `fd fd-circle-x ${errorTextClass}`}"
-            >
-            </span></a
-          >
-          <span
-            class="text-start align-text-top leading-none wrap-break-word whitespace-pre-wrap"
-            style="font-family: {theme.config.monospaceFontFamily}"
-          >
-            {systemError.message}
-          </span>
-        </div>
-      {:else}
-        {@render noErrors(
-          hideWarnings.value && errors.length ? 'No errors, warnings hidden' : 'No errors'
-        )}
-      {/each}
+    {:else if shownErrors.length && scrollContainer}
+      <!-- startMargin is the pt-2 padding above the list -->
+      <Virtualizer data={shownErrors} scrollRef={scrollContainer} startMargin={8}>
+        {#snippet children(systemError, index)}
+          <!-- Absolutely placed items ignore the flex gap, so the item adds the gap-4 space -->
+          <div class={index ? 'pt-4' : ''}>
+            <div class="bg-white-dark rounded p-4 break-all whitespace-nowrap">
+              <a
+                href={systemError.cause.source}
+                aria-label={systemError.cause.warning ? 'Warning location' : 'Error location'}
+              >
+                <span
+                  class="pr-2 text-[16px] {systemError.cause.warning
+                    ? 'fd fd-triangle-alert text-warning-500'
+                    : `fd fd-circle-x ${errorTextClass}`}"
+                >
+                </span></a
+              >
+              <span
+                class="text-start align-text-top leading-none wrap-break-word whitespace-pre-wrap"
+                style="font-family: {theme.config.monospaceFontFamily}"
+              >
+                {systemError.message}
+              </span>
+            </div>
+          </div>
+        {/snippet}
+      </Virtualizer>
+    {:else if !shownErrors.length}
+      {@render noErrors(
+        hideWarnings.value && errors.length ? 'No errors, warnings hidden' : 'No errors'
+      )}
     {/if}
   </div>
 </div>

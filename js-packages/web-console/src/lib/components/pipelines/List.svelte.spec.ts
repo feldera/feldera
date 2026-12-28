@@ -38,6 +38,16 @@ describe('pipeline list search', () => {
     expect(visibleNames()).toHaveLength(3)
   })
 
+  it('keeps the view of the page in each link', async () => {
+    await render(List, { pipelineName: '', pipelines, linkSearch: '?view=lineage' })
+    const links = page.getByRole('link').elements() as HTMLAnchorElement[]
+    expect(links.map((link) => link.getAttribute('href')?.split('/pipelines/')[1])).toEqual([
+      'orders/?view=lineage',
+      'payments/?view=lineage',
+      'fraud-detection/?view=lineage'
+    ])
+  })
+
   it('filters to pipelines whose name contains the search term', async () => {
     await render(List, { pipelineName: '', pipelines })
 

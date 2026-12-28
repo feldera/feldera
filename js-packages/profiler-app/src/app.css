@@ -5,7 +5,7 @@
 @import "tailwindcss";
 
 /* Scan profiler packages for Tailwind classes */
-@source "../node_modules/profiler-layout/**/*.{svelte}";
+@source "../node_modules/profiler-layout/src/**/*.{svelte,ts}";
 @source "../node_modules/common-ui/src/**/*.{svelte,ts}";
 
 @import "@skeletonlabs/skeleton";

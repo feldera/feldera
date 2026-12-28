@@ -1,0 +1,36 @@
+{
+    "version": [1, 0],
+    "kinds": ["D:I", "D:T", "D:A", "I:C", "I:F", "I:J", "I:G", "I:S", "I:W"],
+    "relations": [
+      {"name": "t", "kind": "table", "columns": ["a", "b", "arr"], "span": [1, 14, 0, 14], "column_spans": [[0, 16, 0, 16], [0, 23, 0, 23], [0, 30, 0, 32]]},
+      {"name": "u", "kind": "table", "columns": ["x", "y"], "span": [2, 14, 0, 14], "column_spans": [[0, 16, 0, 16], [0, 23, 0, 23]]},
+      {"name": "lambda_view", "kind": "view", "columns": ["a", "shifted"], "span": [4, 13, 0, 23], "column_spans": [[0, 35, 0, 35], [0, 38, 0, 74]]},
+      {"name": "errors", "kind": "view", "columns": ["table_or_view_name", "message"], "span": [6, 13, 0, 18], "column_spans": [[0, 30, 0, 47], [0, 50, 0, 56]]},
+      {"name": "subquery_view", "kind": "view", "columns": ["a", "m", "n"], "span": [8, 13, 0, 25], "column_spans": [[0, 37, 0, 37], [1, 3, 0, 45], [1, 3, 0, 45]]},
+      {"name": "error_view", "kind": "system", "columns": ["table_or_view_name", "message", "metadata"]}
+    ],
+    "columns": [
+      [[], [], []],
+      [[], []],
+      [[[0,0]], [[0,1,1],[0,2,1]]],
+      [[[5,0]], [[5,1]]],
+      [[[0,0]], [[0,1,5],[1,0,2],[1,1,6]], [[1,1,4]]],
+      [[], [], []]
+    ],
+    "rows": [
+      [],
+      [],
+      [],
+      [[5,1,4]],
+      [[0,0,5],[1,0,4],[1,0,5]],
+      []
+    ],
+    "connectors": [
+      [],
+      [],
+      [],
+      [],
+      [],
+      []
+    ]
+  }

@@ -33,7 +33,7 @@
 
   /** Classes of a file tab: a 40px cell of a grey `bg-toolbar` tab bar with a 1px bottom line.
    *  The current tab is white and 1px taller, so it covers the line and joins the content below.
-   *  Used by the `'file'` variant. The pipeline code editor can use it for its own file tabs. */
+   *  Used by the `'file'` variant. */
   export const fileTabClass = (isCurrent: boolean) =>
     `flex h-10 items-center gap-2 rounded-none border-r border-line px-4 text-base font-normal whitespace-nowrap ${
       isCurrent

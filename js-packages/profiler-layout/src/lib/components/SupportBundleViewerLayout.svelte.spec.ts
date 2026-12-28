@@ -26,7 +26,7 @@ import { formatDateTime } from 'common-lib/format'
 import { aggregateConnectorMetrics, type ConnectorStatus } from 'common-ui/connectorMetrics'
 import type { SourcePositionRange } from 'profiler-lib'
 import { TriageResults } from 'triage-types'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
 
@@ -52,8 +52,10 @@ vi.mock('./tabs/SourceTab.svelte', async () => ({
   default: (await import('../test-support/LayoutPanelStub.svelte')).default
 }))
 
+import { parseLineage } from '../functions/lineage/graph'
 // Imported after vi.mock so the stubs take effect.
 import { capture } from '../test-support/LayoutPanelStub.svelte'
+import { LINEAGE_V1 } from '../test-support/lineage'
 import SupportBundleViewerLayout from './SupportBundleViewerLayout.svelte'
 
 const baseProps = () => ({
@@ -353,8 +355,11 @@ describe('SupportBundleViewerLayout code panel', () => {
       (tab) => tab.textContent?.trim() === name
     )
   const openTab = (name: string) => fileTab(name)?.click()
+  // The selected file tab. The graph panel also has tabs.
   const selectedTab = () =>
-    document.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim()
+    document
+      .querySelector('[role="tab"][aria-selected="true"]:not([data-testid="graph-tabs"] *)')
+      ?.textContent?.trim()
 
   beforeEach(() => {
     capture.callbacks = undefined
@@ -552,8 +557,9 @@ describe('SupportBundleViewerLayout without parts of the bundle', () => {
   // `stats.json` with one known global metric.
   const someGlobalMetrics = { state: 'Running' }
 
-  // Only the code panel has `role="tab"`. The analysis tabs are radios.
-  const fileTabCount = () => document.querySelectorAll('[role="tab"]').length
+  // The code panel and the graph panel have `role="tab"`. The analysis tabs are radios.
+  const fileTabCount = () =>
+    document.querySelectorAll('[role="tab"]:not([data-testid="graph-tabs"] *)').length
   const codePaneResizer = (container: HTMLElement) =>
     container.querySelector('.pane-divider-vertical[data-pane-resizer]')
   const analysisTab = (container: HTMLElement, id: string) => {
@@ -754,5 +760,89 @@ describe('SupportBundleViewerLayout without parts of the bundle', () => {
       await expect.poll(fileTabCount).toBe(1)
       expect(noticeCount()).toBe(0)
     })
+  })
+})
+
+describe('SupportBundleViewerLayout Data Lineage tab', () => {
+  // The default Step mode shows no nodes before a search.
+  beforeEach(() => localStorage.setItem('profiler/lineageMode', '"simple"'))
+  afterEach(() => localStorage.removeItem('profiler/lineageMode'))
+
+  it('shows the lineage diagram of the bundle', async () => {
+    // The lineage diagram renders no nodes in a container with no height.
+    await import('../../../test/tailwind.css')
+    const lineage = parseLineage({
+      ...LINEAGE_V1,
+      relations: [{ name: 'orders', kind: 'table', columns: ['id'] }],
+      columns: [[[]]],
+      rows: [[]]
+    })
+    // The panes size themselves in percent of the parent.
+    const target = document.body.appendChild(document.createElement('div'))
+    target.style.height = '800px'
+    render(SupportBundleViewerLayout, {
+      target,
+      props: { ...baseProps(), profile: someProfile, lineage }
+    })
+    await page.getByRole('tab', { name: 'Data Lineage' }).click()
+    await expect.element(page.getByTestId('lineage-diagram')).toBeVisible()
+    await expect.element(page.getByText('orders', { exact: true })).toBeVisible()
+  })
+})
+
+describe('SupportBundleViewerLayout Data Lineage tab states', () => {
+  const graphTab = (name: string) =>
+    page.getByTestId('graph-tabs').getByRole('tab', { name, exact: true })
+  const renderLayout = (props: Record<string, unknown>) => {
+    const target = document.body.appendChild(document.createElement('div'))
+    target.style.height = '800px'
+    return render(SupportBundleViewerLayout, { target, props: { ...baseProps(), ...props } })
+  }
+
+  it('disables the Data Lineage tab of a bundle with a profile and no lineage', async () => {
+    renderLayout({ profile: someProfile })
+    await expect.element(graphTab('Data Lineage')).toBeDisabled()
+    await expect
+      .element(graphTab('Data Lineage'))
+      .toHaveAttribute('title', 'This bundle has no data lineage')
+    await expect.element(graphTab('Dataflow')).toHaveAttribute('aria-selected', 'true')
+  })
+
+  it('opens the Data Lineage tab of a bundle with only a lineage error, and shows the error', async () => {
+    renderLayout({ lineageError: 'Failed to read the lineage: bad JSON' })
+    await expect.element(graphTab('Dataflow')).toBeDisabled()
+    await expect.element(graphTab('Data Lineage')).toHaveAttribute('aria-selected', 'true')
+    await expect.element(page.getByText('Failed to read the lineage: bad JSON')).toBeVisible()
+    expect(document.querySelector('[data-testid="lineage-diagram"]')).toBeNull()
+  })
+
+  it('shows no graph panel for a bundle with no profile and no lineage', async () => {
+    renderLayout({})
+    expect(document.querySelector('[data-testid="graph-tabs"]')).toBeNull()
+  })
+
+  it('does not mount the lineage diagram for a program with no relations', async () => {
+    renderLayout({ lineage: parseLineage({ ...LINEAGE_V1, relations: [], columns: [], rows: [] }) })
+    await expect.element(graphTab('Data Lineage')).toHaveAttribute('aria-selected', 'true')
+    await expect.element(page.getByText('The program has no tables or views.')).toBeVisible()
+    expect(document.querySelector('[data-testid="lineage-diagram"]')).toBeNull()
+  })
+
+  it('does not mount the lineage diagram before its tab opens', async () => {
+    await import('../../../test/tailwind.css')
+    const lineage = parseLineage({
+      ...LINEAGE_V1,
+      relations: [{ name: 'orders', kind: 'table', columns: ['id'] }],
+      columns: [[[]]],
+      rows: [[]]
+    })
+    renderLayout({ profile: someProfile, lineage })
+    await expect.element(graphTab('Data Lineage')).toBeEnabled()
+    expect(document.querySelector('[data-testid="lineage-diagram"]')).toBeNull()
+    await graphTab('Data Lineage').click()
+    await expect.element(page.getByTestId('lineage-diagram')).toBeVisible()
+    // The diagram stays mounted on the Dataflow tab, to keep its layout and selection.
+    await graphTab('Dataflow').click()
+    expect(document.querySelector('[data-testid="lineage-diagram"]')).not.toBeNull()
   })
 })

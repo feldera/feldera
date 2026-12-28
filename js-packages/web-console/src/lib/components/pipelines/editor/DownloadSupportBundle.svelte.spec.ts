@@ -177,6 +177,28 @@ describe('DownloadSupportBundle.svelte', () => {
     }
   })
 
+  it('has no lineage option: the lineage goes with the source code', async () => {
+    const container = renderControls()
+    await openDropdown(container)
+    click(find(container, 'btn-download-support-bundle'))
+    const modal = render(GlobalModal, { dialog: useGlobalDialog().dialog })
+    const checkbox = (id: string) => modal.container.querySelector<HTMLInputElement>(`input#${id}`)
+    await expect.poll(() => checkbox('source_code')).toBeTruthy()
+    expect(checkbox('source_code')!.checked).toBe(true)
+    expect(checkbox('lineage')).toBe(null)
+
+    click(
+      [...modal.container.querySelectorAll('button')].find(
+        (b) => b.textContent?.trim() === 'Download'
+      )
+    )
+    await expect.poll(() => downloadPipelineSupportBundle.mock.calls.length).toBe(1)
+    const options = (downloadPipelineSupportBundle.mock.calls[0] as unknown[])[1]
+    expect(options).toMatchObject({ pipeline_config: true, source_code: true })
+    expect(options).not.toHaveProperty('lineage')
+    await modal.unmount()
+  })
+
   it('remembers a bundle picked here and links the viewer to it', async () => {
     // The bundle goes into the history, so that the viewer tab can read the file from
     // disk itself.

@@ -30,6 +30,7 @@
   import { ClipboardCopyButton, Tooltip } from 'common-ui'
   import DownloadSupportBundle from '#lib/components/pipelines/editor/DownloadSupportBundle.svelte'
   import {
+    compilerOutputKey,
     extractProgramErrors,
     numConnectorsWithProblems
   } from '#lib/compositions/health/systemErrors.ts'
@@ -139,7 +140,11 @@
     }
   })
 
-  let programErrors = $derived(extractProgramErrors(() => pipeline.current)(pipeline.current))
+  const programErrorsKey = $derived(compilerOutputKey(pipeline.current))
+  let programErrors = $derived.by(() => {
+    void programErrorsKey
+    return untrack(() => extractProgramErrors(() => pipeline.current)(pipeline.current))
+  })
   let errors = $derived(
     programErrors.sort((a, b) =>
       a.cause.warning === b.cause.warning ? 0 : a.cause.warning ? 1 : -1
