@@ -692,4 +692,37 @@ public class Regression4Tests extends SqlIoTest {
                       | 3000000000 |      |      |    |   | 300 | 1
                  1    |NULL        | 1    | 1    |    |   | 300 | 1""");
     }
+
+    /** SAFE_CAST of a NOT NULL MAP; n and m have the same values, and only m can be NULL */
+    @Test
+    public void issue8591() {
+        // Validated on DuckDB, using TRY_CAST, except that a value which does not convert
+        // makes only that value NULL in DuckDB, and the whole MAP in Feldera
+        var ccs = this.getCCS("""
+                CREATE TABLE t (id INT, n MAP<VARCHAR, VARCHAR> NOT NULL, m MAP<VARCHAR, VARCHAR>);
+                CREATE VIEW v AS SELECT id,
+                SAFE_CAST(n AS MAP<VARCHAR, INT>) AS nv,
+                SAFE_CAST(m AS MAP<VARCHAR, INT>) AS mv,
+                SAFE_CAST(n AS MAP<INT, VARCHAR>) AS nk,
+                SAFE_CAST(m AS MAP<INT, VARCHAR>) AS mk,
+                SAFE_CAST(ARRAY[n] AS MAP<VARCHAR, INT> ARRAY)[1] AS a,
+                SAFE_CAST(MAP['q', n] AS MAP<VARCHAR, MAP<VARCHAR, INT>>)['q'] AS q,
+                SAFE_CAST(MAP['x', '1'] AS MAP<VARCHAR, INT>) AS l,
+                SAFE_CAST(MAP['x', 'y'] AS MAP<VARCHAR, INT>) AS e
+                FROM t;""").withStringTrim();
+        ccs.step("""
+                INSERT INTO t VALUES
+                (1, MAP['1', '5', '2', '-7'], MAP['1', '5', '2', '-7']),
+                (2, MAP['x', '5'], MAP['x', '5']),
+                (3, MAP['1', 'z', '2', '6'], MAP['1', 'z', '2', '6']),
+                (4, MAP['1', CAST(NULL AS VARCHAR)], MAP['1', CAST(NULL AS VARCHAR)]),
+                (5, MAP['1', '5'], NULL);""", """
+                 id | nv             | mv             | nk             | mk             | a              | q              | l       | e    | weight
+                -----------------------------------------------------------------------------------------------------------------------------------
+                 1  | { 1: 5, 2: -7} | { 1: 5, 2: -7} | { 1: 5, 2: -7} | { 1: 5, 2: -7} | { 1: 5, 2: -7} | { 1: 5, 2: -7} | { x: 1} |NULL  | 1
+                 2  | { x: 5}        | { x: 5}        |NULL            |NULL            | { x: 5}        | { x: 5}        | { x: 1} |NULL  | 1
+                 3  |NULL            |NULL            | { 1: z, 2: 6}  | { 1: z, 2: 6}  |NULL            |NULL            | { x: 1} |NULL  | 1
+                 4  | { 1:NULL}      | { 1:NULL}      | { 1:NULL}      | { 1:NULL}      | { 1:NULL}      | { 1:NULL}      | { x: 1} |NULL  | 1
+                 5  | { 1: 5}        |NULL            | { 1: 5}        |NULL            | { 1: 5}        | { 1: 5}        | { x: 1} |NULL  | 1""");
+    }
 }

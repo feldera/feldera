@@ -191,7 +191,8 @@ public class ExpandSafeCasts extends ExpressionTranslator {
         DBSPTypeMap sourceMap = sourceType.to(DBSPTypeMap.class);
         DBSPClosureExpression convertKey = this.converterFunction(node, sourceMap.getKeyType(), type.getKeyType());
         DBSPClosureExpression convertValue = this.converterFunction(node, sourceMap.getValueType(), type.getValueType());
-        DBSPType convertedType = new DBSPTypeMap(type.getKeyType(), type.getValueType(), sourceType.mayBeNull);
+        // Nullable: a safe cast must produce a nullable type, also from a NOT NULL MAP
+        DBSPType convertedType = new DBSPTypeMap(type.getKeyType(), type.getValueType(), true);
         source = new DBSPBinaryExpression(node,
                 new DBSPTypeSqlResult(convertedType), DBSPOpcode.MAP_CONVERT_SAFE,
                 source, new DBSPRawTupleExpression(convertKey, convertValue));
