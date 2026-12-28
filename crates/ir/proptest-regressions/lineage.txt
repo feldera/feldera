@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 0207d997ed33309f4b8df9f1e5f42696560c3be419f9e5f3011dfb258b0c2d4b # shrinks to edge = LineageEdge { relation: 0, column: 0, kind: 0 }
+cc 0a740972d57a188154ab8d2a06d67902c270afc4a71634c7627249c31a83cb1b # shrinks to lineage = Lineage { version: LineageVersion { major: 1, minor: 0 }, kinds: ["D:I"], relations: [], columns: [[[LineageEdge { relation: 0, column: 0, kind: 0 }]]], rows: [], connectors: [], row_only_reads: [] }

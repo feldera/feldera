@@ -1275,6 +1275,7 @@ export type Dataflow = {
   calcite_plan: {
     [key: string]: CalcitePlan
   }
+  lineage?: Lineage | null
   mir: {
     [key: string]: MirNode
   }
@@ -4070,6 +4071,130 @@ export type LicenseValidity =
        */
       DoesNotExistOrNotConfirmed: string
     }
+
+/**
+ * Lineage of all relations (tables, views and system relations) of a program.
+ */
+export type Lineage = {
+  /**
+   * Parallel to `relations`, and inside each item parallel to `LineageRelation::columns`:
+   * the upstream columns of the value of each column.
+   */
+  columns: Array<Array<Array<LineageEdge>>>
+  /**
+   * Parallel to `relations`: the connectors of each relation, in declaration order.
+   * The connectors of a table are inputs, the connectors of a view are outputs.
+   */
+  connectors?: Array<Array<LineageConnector>>
+  /**
+   * The kind code table: an edge refers to its kind code by index into this list.
+   * Item 0 is always `"D:I"`. The codes of version 1.0 are `D:I` (identity),
+   * `D:T` (transformation), `D:A` (aggregation), `I:C` (CASE or IF condition),
+   * `I:F` (filter), `I:J` (join), `I:G` (group by), `I:S` (sort) and `I:W` (window).
+   */
+  kinds: Array<string>
+  /**
+   * Every relation of the program, in declaration order.
+   */
+  relations: Array<LineageRelation>
+  /**
+   * The view reads the source relation, but no item of `columns` or `rows` of the
+   * view comes from it, for example `SELECT COUNT(*) FROM source`.
+   * Absent when there are none.
+   */
+  row_only_reads?: Array<LineageRowOnlyRead>
+  /**
+   * Parallel to `relations`: the upstream columns that decide which rows a relation
+   * contains, but do not flow into a column value (filter and join conditions,
+   * grouping and window keys).
+   */
+  rows: Array<Array<LineageEdge>>
+  version: LineageVersion
+}
+
+/**
+ * A connector of a relation. The compiler writes no credentials in this object.
+ */
+export type LineageConnector = {
+  /**
+   * A display URI `scheme://host:port/path` of the external data, with no password, query
+   * or fragment. The user part is kept only for the container name of an Azure URI.
+   * A secret or environment variable reference is shown as written.
+   * Absent when the transport has no endpoint or the compiler cannot make a safe value.
+   */
+  endpoint?: string | null
+  /**
+   * False for the transports that make the data inside the pipeline, such as `datagen`.
+   */
+  external: boolean
+  /**
+   * The format name, for example `json`. Absent when the connector has no format.
+   */
+  format?: string | null
+  labels?: Array<string>
+  /**
+   * The connector name, or `unnamed-<position>` when the connector has no name.
+   */
+  name: string
+  /**
+   * The external system that the connector reads or writes, such as a Kafka cluster
+   * (`kafka://<hosts>`), a bucket (`s3://<bucket>`) or a database server
+   * (`postgres://host:port`). It has no default port. Connectors with the same origin can
+   * be shown as one group. `api:pipeline` is the HTTP API of the pipeline, and
+   * `internal:<transport>` is a transport that makes the data inside the pipeline.
+   * Made from the same sanitized values as `endpoint`.
+   * Absent when the compiler does not know the system.
+   */
+  origin?: string | null
+  span?: LineageSpan | null
+  /**
+   * The transport name, for example `kafka_input`.
+   */
+  transport: string
+}
+
+/**
+ * An upstream column: `[relation index, column index, kind index?, ...]`. The kind index points into `kinds`. When it is absent, it is 0.
+ */
+export type LineageEdge = Array<number>
+
+/**
+ * A table or view.
+ */
+export type LineageRelation = {
+  /**
+   * Parallel to `columns`: the source range of each column, or `null` when it is unknown.
+   * The start line is relative to the start line of the previous non-null column span.
+   * For the first one, it is relative to the start line of `span`, or to 0 when the
+   * relation has no span.
+   * Empty when the compiler gives no source positions.
+   */
+  column_spans?: Array<LineageSpan | null>
+  columns: Array<string>
+  kind: LineageRelationKind
+  name: string
+  span?: LineageSpan | null
+}
+
+/**
+ * The kind of a relation: `table`, `view`, `local_view` or `system`. Other values can come in a later minor version: show them as a view.
+ */
+export type LineageRelationKind = string
+
+/**
+ * Relation indexes `[view, source, ...]`: the view reads the source relation, but no edge of the view comes from it.
+ */
+export type LineageRowOnlyRead = Array<number>
+
+/**
+ * A source range: `[start line, start column, end line minus start line, end column, ...]`. Columns start at 1 and the end column is inclusive. The start line of a column span is relative to the previous column span.
+ */
+export type LineageSpan = Array<number>
+
+/**
+ * The version of the lineage format: `[major, minor, ...]`.
+ */
+export type LineageVersion = Array<number>
 
 /**
  * A role assignable to a tenant member: `read`, `write`, or `admin`. `owner`
@@ -9179,7 +9304,14 @@ export type GetPipelineDataflowGraphData = {
      */
     pipeline_name: string
   }
-  query?: never
+  query?: {
+    /**
+     * Return only the lineage, as `{"lineage": <lineage or null>}`.
+     * The lineage is a small part of the dataflow graph: for a large program
+     * the full dataflow graph is more than 100 MB.
+     */
+    lineage_only?: boolean
+  }
   url: '/v0/pipelines/{pipeline_name}/dataflow_graph'
 }
 
@@ -10250,6 +10382,11 @@ export type GetPipelineSupportBundleData = {
      * configuration the SQL program, the UDF code, the generated Rust code,
      * and the code excerpts in the compiler messages. The dataflow graph is a
      * separate item, controlled by `dataflow_graph`.
+     *
+     * When the bundle includes the source code (`pipeline_config` and
+     * `source_code` are both true), it also includes the lineage of the
+     * program as `lineage.json`. The file holds `null` for a program compiled
+     * before the compiler computed lineage.
      */
     source_code?: boolean
     /**

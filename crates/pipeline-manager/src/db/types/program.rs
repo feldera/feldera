@@ -1031,6 +1031,42 @@ mod tests {
     use feldera_types::transport::datagen::DatagenInputConfig;
     use std::collections::BTreeMap;
 
+    /// The program information for the runtime and for the program diff does not depend on
+    /// the lineage, also when this version cannot read the lineage.
+    #[test]
+    fn runtime_program_info_ignores_lineage() {
+        use super::ProgramInfo;
+        use feldera_types::pipeline_diff::compute_pipeline_diff;
+
+        let program_info = |lineage: Option<serde_json::Value>| {
+            let mut dataflow: feldera_ir::Dataflow =
+                serde_json::from_str(include_str!("../../../../ir/test/sample_a.json")).unwrap();
+            assert!(!dataflow.mir.is_empty());
+            dataflow.lineage = lineage;
+            ProgramInfo {
+                schema: serde_json::json!({"inputs": [], "outputs": []}),
+                main_rust: String::new(),
+                udf_stubs: String::new(),
+                dataflow: Some(dataflow),
+                circuit_ir: None,
+                input_connectors: BTreeMap::new(),
+                output_connectors: BTreeMap::new(),
+            }
+            .into_pipeline_config_program_info()
+        };
+        let without = program_info(None);
+        for lineage in [
+            serde_json::json!({"version": [1, 0], "kinds": ["D:I"], "relations": [],
+                               "columns": [], "rows": []}),
+            serde_json::json!({"version": [2, 0], "relations": "a new shape"}),
+            serde_json::json!(5),
+        ] {
+            let with = program_info(Some(lineage.clone()));
+            assert_eq!(with, without, "{lineage}");
+            assert!(compute_pipeline_diff(&without, &with).unwrap().is_empty());
+        }
+    }
+
     #[test]
     fn test_runtime_version_validation() {
         assert!(RuntimeSelector::try_from("invalid".to_string()).is_err());

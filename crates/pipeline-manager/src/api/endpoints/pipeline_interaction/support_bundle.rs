@@ -511,13 +511,18 @@ pub(crate) async fn get_pipeline_support_bundle(
             reason: "limit must be at least 1 when provided; omit it to return all retained collections".to_string(),
         }));
     }
+    // With `collect`, the new collection counts toward `limit`. Read only the
+    // stored collections that fit in the bundle.
+    let retention = state.config.support_data_retention;
+    let stored_count = match support_bundle_params.limit {
+        Some(limit) => limit
+            .saturating_sub(u64::from(support_bundle_params.collect))
+            .min(retention),
+        None => retention,
+    };
     let (pipeline, bundles) = state
         .db
-        .get_support_bundle_data(
-            *tenant_id,
-            &pipeline_name,
-            state.config.support_data_retention,
-        )
+        .get_support_bundle_data(*tenant_id, &pipeline_name, stored_count)
         .await?;
 
     // Only collect all requested data from the running pipeline if collect=true
@@ -1466,6 +1471,7 @@ mod tests {
                 data.pipeline_config = Err(error.clone());
                 data.system_config = Err(error.clone());
                 data.dataflow_graph = Err(error.clone());
+                data.lineage = Err(error.clone());
                 data.pipeline_events = Err(error);
                 if version == SupportBundleData::current_version() {
                     data = data.redact_diagnostics();
@@ -1495,6 +1501,7 @@ mod tests {
                     assert!(!text.contains("metadata-secret-2136"), "{text}");
                     assert!(text.contains("[REDACTED]"), "{text}");
                     assert!(text.contains("stats.json"), "{text}");
+                    assert!(text.contains("lineage.json"), "{text}");
                 }
             }
         }

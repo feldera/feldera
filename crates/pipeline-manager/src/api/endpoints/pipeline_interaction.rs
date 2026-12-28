@@ -24,8 +24,11 @@ use feldera_types::query_params::{
 };
 use feldera_types::runtime_status::BootstrapConfig;
 use feldera_types::{program_schema::SqlIdentifier, query_params::ActivateParams};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::time::Duration;
 use tracing::{debug, info};
+use utoipa::IntoParams;
 
 pub mod support_bundle;
 
@@ -962,6 +965,32 @@ pub(crate) async fn get_pipeline_circuit_json_profile(
         .await
 }
 
+/// Reads the program information of a pipeline and deserializes it as `T`.
+/// Declare in `T` only the fields that the caller needs. The deserializer skips
+/// the other fields, so they take no memory.
+async fn read_program_info<T: serde::de::DeserializeOwned>(
+    state: &ServerState,
+    tenant_id: TenantId,
+    pipeline_name: &str,
+) -> Result<T, ManagerError> {
+    let Some(program_info) = state
+        .db
+        .get_pipeline_program_info_text(tenant_id, pipeline_name)
+        .await?
+    else {
+        return Err(ApiError::ProgramNotCompiled {
+            pipeline_name: pipeline_name.to_string(),
+        }
+        .into());
+    };
+    serde_json::from_str::<T>(&program_info).map_err(|e| {
+        ApiError::InvalidProgramInfo {
+            error: e.to_string(),
+        }
+        .into()
+    })
+}
+
 /// Shared helper function to extract dataflow graph from a pipeline's program_info.
 ///
 /// This function encapsulates the common logic for retrieving and validating
@@ -971,36 +1000,65 @@ pub(crate) async fn extract_pipeline_dataflow_graph(
     tenant_id: TenantId,
     pipeline_name: &str,
 ) -> Result<feldera_ir::Dataflow, ManagerError> {
-    // Get pipeline from database
-    let pipeline = state.db.get_pipeline(tenant_id, pipeline_name).await?;
+    /// The `dataflow` field of the program information.
+    #[derive(Deserialize)]
+    struct ProgramInfoDataflow {
+        #[serde(default)]
+        dataflow: Option<feldera_ir::Dataflow>,
+    }
 
-    // Extract dataflow from program_info
-    if let Some(program_info_value) = &pipeline.program_info {
-        // Parse program_info JSON to extract dataflow field
-        match serde_json::from_value::<crate::db::types::program::ProgramInfo>(
-            program_info_value.clone(),
-        ) {
-            Ok(program_info) => {
-                if let Some(dataflow) = program_info.dataflow {
-                    Ok(dataflow)
-                } else {
-                    Err(ApiError::ProgramInfoMissesDataflow {
-                        pipeline_name: pipeline_name.to_string(),
-                    }
-                    .into())
-                }
-            }
-            Err(e) => Err(ApiError::InvalidProgramInfo {
-                error: e.to_string(),
-            }
-            .into()),
-        }
-    } else {
-        Err(ApiError::ProgramNotCompiled {
+    let program_info =
+        read_program_info::<ProgramInfoDataflow>(state, tenant_id, pipeline_name).await?;
+    program_info.dataflow.ok_or_else(|| {
+        ApiError::ProgramInfoMissesDataflow {
             pipeline_name: pipeline_name.to_string(),
         }
-        .into())
+        .into()
+    })
+}
+
+/// Extracts only the lineage from the dataflow graph in the `program_info` of
+/// a pipeline. The deserializer skips the Calcite plan and the MIR, because for
+/// a large program they can be more than 100 MB. The lineage is a few MB.
+///
+/// Returns the JSON text as the compiler wrote it. The manager checked it once at
+/// compile time (see `drop_invalid_lineage` in `sql_compiler.rs`), and the readers
+/// check its version.
+/// Returns `None` when the program has no lineage.
+pub(crate) async fn extract_pipeline_lineage(
+    state: &ServerState,
+    tenant_id: TenantId,
+    pipeline_name: &str,
+) -> Result<Option<Box<RawValue>>, ManagerError> {
+    #[derive(Deserialize)]
+    struct DataflowLineage {
+        #[serde(default)]
+        lineage: Option<Box<RawValue>>,
     }
+    #[derive(Deserialize)]
+    struct ProgramInfoLineage {
+        #[serde(default)]
+        dataflow: Option<DataflowLineage>,
+    }
+
+    let program_info =
+        read_program_info::<ProgramInfoLineage>(state, tenant_id, pipeline_name).await?;
+    let dataflow = program_info.dataflow.ok_or_else(|| {
+        ManagerError::from(ApiError::ProgramInfoMissesDataflow {
+            pipeline_name: pipeline_name.to_string(),
+        })
+    })?;
+    Ok(dataflow.lineage)
+}
+
+/// Query parameters to GET the dataflow graph of a pipeline.
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct GetDataflowGraphParameters {
+    /// Return only the lineage, as `{"lineage": <lineage or null>}`.
+    /// The lineage is a small part of the dataflow graph: for a large program
+    /// the full dataflow graph is more than 100 MB.
+    #[serde(default)]
+    lineage_only: bool,
 }
 
 /// Get Dataflow Graph
@@ -1013,6 +1071,7 @@ pub(crate) async fn extract_pipeline_dataflow_graph(
     security(("JSON web token (JWT) or API key" = [])),
     params(
         ("pipeline_name" = String, Path, description = "Unique pipeline name"),
+        GetDataflowGraphParameters,
     ),
     responses(
         (status = OK
@@ -1032,8 +1091,17 @@ pub(crate) async fn get_pipeline_dataflow_graph(
     state: WebData<ServerState>,
     tenant_id: ReqData<TenantId>,
     path: web::Path<String>,
+    query: web::Query<GetDataflowGraphParameters>,
 ) -> Result<HttpResponse, ManagerError> {
     let pipeline_name = path.into_inner();
+    if query.lineage_only {
+        #[derive(Serialize)]
+        struct LineageOnly {
+            lineage: Option<Box<RawValue>>,
+        }
+        let lineage = extract_pipeline_lineage(&state, *tenant_id, &pipeline_name).await?;
+        return Ok(HttpResponse::Ok().json(LineageOnly { lineage }));
+    }
     let dataflow = extract_pipeline_dataflow_graph(&state, *tenant_id, &pipeline_name).await?;
     Ok(HttpResponse::Ok().json(dataflow))
 }
@@ -2463,4 +2531,281 @@ pub(crate) async fn clock_advance(
             StreamLength::Bounded,
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_pipeline_lineage, get_pipeline_dataflow_graph};
+    use crate::api::main::ServerState;
+    use crate::db::storage::Storage;
+    use crate::db::storage_postgres::StoragePostgres;
+    use crate::db::test::setup_pg;
+    use crate::db::types::pipeline::PipelineDescr;
+    use crate::db::types::tenant::TenantId;
+    use actix_web::{App, HttpMessage, test, web};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    const TENANT: TenantId = TenantId(Uuid::nil());
+
+    fn lineage() -> Value {
+        json!({
+            "version": [1, 0],
+            "kinds": ["D:I", "D:T", "D:A", "I:C", "I:F", "I:J", "I:G", "I:S", "I:W"],
+            "relations": [
+                {"name": "t", "kind": "table", "columns": ["id"]},
+                {"name": "v", "kind": "view", "columns": ["id"]}
+            ],
+            "columns": [[[]], [[[0, 0]]]],
+            "rows": [[], [[0, 0, 4]]],
+            "connectors": [
+                [{"name": "in", "transport": "kafka_input", "external": true,
+                  "endpoint": "kafka://b1.example.com:9092/orders"}],
+                []
+            ]
+        })
+    }
+
+    /// Creates the pipeline `name` and writes `program_info` as is in its column, so that a test
+    /// can store text that the manager would not write. `None` leaves the column NULL.
+    async fn pipeline_with_program_info(
+        db: &Arc<StoragePostgres>,
+        name: &str,
+        program_info: Option<&str>,
+    ) {
+        let mut descr = PipelineDescr::test_descr();
+        descr.name = name.to_string();
+        db.new_pipeline(TENANT, Uuid::now_v7(), "v0", descr)
+            .await
+            .unwrap();
+        let client = db.pool.get().await.unwrap();
+        client
+            .execute(
+                "UPDATE pipeline SET program_info = $1 WHERE tenant_id = $2 AND name = $3",
+                &[&program_info, &TENANT.0, &name],
+            )
+            .await
+            .unwrap();
+    }
+
+    /// `GET /pipelines/{name}/dataflow_graph<query>`: the status and the JSON body.
+    async fn get_dataflow_graph(db: &Arc<StoragePostgres>, uri: &str) -> (u16, Value) {
+        let state = ServerState::test_state(db.clone()).await;
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(state))
+                .service(get_pipeline_dataflow_graph),
+        )
+        .await;
+        let req = test::TestRequest::get().uri(uri).to_request();
+        req.extensions_mut().insert(TENANT);
+        let resp = test::call_service(&app, req).await;
+        let status = resp.status().as_u16();
+        let body = test::read_body(resp).await;
+        let body = serde_json::from_slice(&body)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).to_string()));
+        (status, body)
+    }
+
+    /// Each kind of stored program information, with and without `lineage_only`.
+    #[actix_web::test]
+    async fn dataflow_graph_lineage_only() {
+        crate::ensure_default_crypto_provider();
+        let (db, _temp) = setup_pg().await;
+        let db = Arc::new(db);
+        let dataflow = |extra: Value| {
+            let mut dataflow = json!({"calcite_plan": {}, "mir": {}});
+            dataflow
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            json!({"schema": {"inputs": [], "outputs": []}, "dataflow": dataflow}).to_string()
+        };
+        /// (pipeline, program_info, lineage_only status, lineage_only body (or error code),
+        /// full status, full body (or error code))
+        type Case = (&'static str, Option<String>, u16, Value, u16, Value);
+        let cases: Vec<Case> = vec![
+            (
+                "not_compiled",
+                None,
+                404,
+                json!("ProgramNotCompiled"),
+                404,
+                json!("ProgramNotCompiled"),
+            ),
+            (
+                "no_dataflow",
+                Some(json!({"schema": {}}).to_string()),
+                404,
+                json!("ProgramInfoMissesDataflow"),
+                404,
+                json!("ProgramInfoMissesDataflow"),
+            ),
+            (
+                "null_dataflow",
+                Some(json!({"dataflow": null}).to_string()),
+                404,
+                json!("ProgramInfoMissesDataflow"),
+                404,
+                json!("ProgramInfoMissesDataflow"),
+            ),
+            // A program compiled before the compiler computed lineage.
+            (
+                "no_lineage",
+                Some(dataflow(json!({}))),
+                200,
+                json!({"lineage": null}),
+                200,
+                json!({"calcite_plan": {}, "mir": {}}),
+            ),
+            (
+                "null_lineage",
+                Some(dataflow(json!({"lineage": null}))),
+                200,
+                json!({"lineage": null}),
+                200,
+                json!({"calcite_plan": {}, "mir": {}}),
+            ),
+            (
+                "with_lineage",
+                Some(dataflow(json!({"lineage": lineage()}))),
+                200,
+                json!({"lineage": lineage()}),
+                200,
+                json!({"calcite_plan": {}, "mir": {}, "lineage": lineage()}),
+            ),
+            // `lineage_only` reads only the lineage: a malformed MIR does not stop it.
+            (
+                "bad_mir",
+                Some(dataflow(json!({"mir": 5, "lineage": lineage()}))),
+                200,
+                json!({"lineage": lineage()}),
+                500,
+                json!("InvalidProgramInfo"),
+            ),
+            // The stored lineage is served as it is. A lineage that this version cannot
+            // read does not fail the endpoint: the reader refuses it.
+            (
+                "unreadable_lineage",
+                Some(dataflow(
+                    json!({"lineage": {"version": [2, 0], "relations": 5}}),
+                )),
+                200,
+                json!({"lineage": {"version": [2, 0], "relations": 5}}),
+                200,
+                json!({"calcite_plan": {}, "mir": {}, "lineage": {"version": [2, 0], "relations": 5}}),
+            ),
+            (
+                "bad_dataflow",
+                Some(json!({"dataflow": [1, 2]}).to_string()),
+                500,
+                json!("InvalidProgramInfo"),
+                500,
+                json!("InvalidProgramInfo"),
+            ),
+            (
+                "not_json",
+                Some(r#"{"dataflow": {"lineage": "#.to_string()),
+                500,
+                json!("InvalidProgramInfo"),
+                500,
+                json!("InvalidProgramInfo"),
+            ),
+            (
+                "empty_text",
+                Some(String::new()),
+                500,
+                json!("InvalidProgramInfo"),
+                500,
+                json!("InvalidProgramInfo"),
+            ),
+        ];
+        for (name, program_info, _, _, _, _) in &cases {
+            pipeline_with_program_info(&db, name, program_info.as_deref()).await;
+        }
+        let check = |uri: String, status: u16, body: u16, expected: &Value, actual: &Value| {
+            assert_eq!(status, body, "{uri}: {actual}");
+            if status == 200 {
+                assert_eq!(actual, expected, "{uri}");
+            } else {
+                assert_eq!(&actual["error_code"], expected, "{uri}: {actual}");
+            }
+        };
+        for (name, _, lineage_status, lineage_body, full_status, full_body) in &cases {
+            let uri = format!("/pipelines/{name}/dataflow_graph?lineage_only=true");
+            let (status, body) = get_dataflow_graph(&db, &uri).await;
+            check(uri, *lineage_status, status, lineage_body, &body);
+            for query in ["", "?lineage_only=false"] {
+                let uri = format!("/pipelines/{name}/dataflow_graph{query}");
+                let (status, body) = get_dataflow_graph(&db, &uri).await;
+                check(uri, *full_status, status, full_body, &body);
+            }
+        }
+
+        let (status, body) =
+            get_dataflow_graph(&db, "/pipelines/missing/dataflow_graph?lineage_only=true").await;
+        assert_eq!(
+            (status, &body["error_code"]),
+            (404, &json!("UnknownPipelineName"))
+        );
+    }
+
+    /// `lineage_only` is a boolean. Another value is a bad request.
+    #[actix_web::test]
+    async fn dataflow_graph_lineage_only_must_be_a_boolean() {
+        crate::ensure_default_crypto_provider();
+        let (db, _temp) = setup_pg().await;
+        let db = Arc::new(db);
+        let program_info =
+            json!({"dataflow": {"calcite_plan": {}, "mir": {}, "lineage": lineage()}});
+        pipeline_with_program_info(&db, "p", Some(&program_info.to_string())).await;
+        for value in ["1", "yes", "", "TRUE"] {
+            let uri = format!("/pipelines/p/dataflow_graph?lineage_only={value}");
+            let (status, body) = get_dataflow_graph(&db, &uri).await;
+            assert_eq!(status, 400, "{uri}: {body}");
+        }
+    }
+
+    /// For a large program, `lineage_only` returns the lineage without a parsed copy of the rest
+    /// of the dataflow graph. The heap grows by at most a few copies of the JSON text. A parsed
+    /// copy of the MIR is several times larger than its text.
+    #[actix_web::test]
+    async fn lineage_of_large_program_takes_little_memory() {
+        use crate::test_alloc::peak_growth;
+
+        const MIB: usize = 1024 * 1024;
+        crate::ensure_default_crypto_provider();
+        let (db, _temp) = setup_pg().await;
+        let db = Arc::new(db);
+        let mir: serde_json::Map<String, Value> = (0..200_000)
+            .map(|i| {
+                (
+                    format!("s{i}"),
+                    json!({"operation": "map", "inputs": [{"node": format!("s{}", i + 1)}]}),
+                )
+            })
+            .collect();
+        let program_info = json!({
+            "main_rust": "x".repeat(MIB),
+            "dataflow": {"calcite_plan": {}, "mir": mir, "lineage": lineage()}
+        })
+        .to_string();
+        assert!(program_info.len() > 10 * MIB);
+        pipeline_with_program_info(&db, "large", Some(&program_info)).await;
+        let state = ServerState::test_state(db.clone()).await;
+
+        let (lineage_result, growth) =
+            peak_growth(extract_pipeline_lineage(&state, TENANT, "large")).await;
+        assert_eq!(
+            serde_json::to_value(lineage_result.unwrap()).unwrap(),
+            lineage()
+        );
+        assert!(
+            growth < 3 * program_info.len(),
+            "the lineage of a program of {} MiB used {} MiB of heap",
+            program_info.len() / MIB,
+            growth / MIB
+        );
+    }
 }

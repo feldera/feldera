@@ -3861,6 +3861,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "lineage_only",
+            "in": "query",
+            "description": "Return only the lineage, as `{\"lineage\": <lineage or null>}`.\nThe lineage is a small part of the dataflow graph: for a large program\nthe full dataflow graph is more than 100 MB.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -6753,7 +6762,7 @@
           {
             "name": "source_code",
             "in": "query",
-            "description": "Whether the pipeline configuration includes the program source code\n(default: true). When false, the bundle removes from the pipeline\nconfiguration the SQL program, the UDF code, the generated Rust code,\nand the code excerpts in the compiler messages. The dataflow graph is a\nseparate item, controlled by `dataflow_graph`.",
+            "description": "Whether the pipeline configuration includes the program source code\n(default: true). When false, the bundle removes from the pipeline\nconfiguration the SQL program, the UDF code, the generated Rust code,\nand the code excerpts in the compiler messages. The dataflow graph is a\nseparate item, controlled by `dataflow_graph`.\n\nWhen the bundle includes the source code (`pipeline_config` and\n`source_code` are both true), it also includes the lineage of the\nprogram as `lineage.json`. The file holds `null` for a program compiled\nbefore the compiler computed lineage.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -10576,6 +10585,14 @@
               "$ref": "#/components/schemas/CalcitePlan"
             }
           },
+          "lineage": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Lineage"
+              }
+            ],
+            "nullable": true
+          },
           "mir": {
             "type": "object",
             "additionalProperties": {
@@ -13245,6 +13262,210 @@
             }
           }
         ]
+      },
+      "Lineage": {
+        "type": "object",
+        "description": "Lineage of all relations (tables, views and system relations) of a program.",
+        "required": [
+          "version",
+          "kinds",
+          "relations",
+          "columns",
+          "rows"
+        ],
+        "properties": {
+          "columns": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/LineageEdge"
+                }
+              }
+            },
+            "description": "Parallel to `relations`, and inside each item parallel to `LineageRelation::columns`:\nthe upstream columns of the value of each column."
+          },
+          "connectors": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/LineageConnector"
+              }
+            },
+            "description": "Parallel to `relations`: the connectors of each relation, in declaration order.\nThe connectors of a table are inputs, the connectors of a view are outputs."
+          },
+          "kinds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The kind code table: an edge refers to its kind code by index into this list.\nItem 0 is always `\"D:I\"`. The codes of version 1.0 are `D:I` (identity),\n`D:T` (transformation), `D:A` (aggregation), `I:C` (CASE or IF condition),\n`I:F` (filter), `I:J` (join), `I:G` (group by), `I:S` (sort) and `I:W` (window)."
+          },
+          "relations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LineageRelation"
+            },
+            "description": "Every relation of the program, in declaration order."
+          },
+          "row_only_reads": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LineageRowOnlyRead"
+            },
+            "description": "The view reads the source relation, but no item of `columns` or `rows` of the\nview comes from it, for example `SELECT COUNT(*) FROM source`.\nAbsent when there are none."
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/LineageEdge"
+              }
+            },
+            "description": "Parallel to `relations`: the upstream columns that decide which rows a relation\ncontains, but do not flow into a column value (filter and join conditions,\ngrouping and window keys)."
+          },
+          "version": {
+            "$ref": "#/components/schemas/LineageVersion"
+          }
+        }
+      },
+      "LineageConnector": {
+        "type": "object",
+        "description": "A connector of a relation. The compiler writes no credentials in this object.",
+        "required": [
+          "name",
+          "transport",
+          "external"
+        ],
+        "properties": {
+          "endpoint": {
+            "type": "string",
+            "description": "A display URI `scheme://host:port/path` of the external data, with no password, query\nor fragment. The user part is kept only for the container name of an Azure URI.\nA secret or environment variable reference is shown as written.\nAbsent when the transport has no endpoint or the compiler cannot make a safe value.",
+            "nullable": true
+          },
+          "external": {
+            "type": "boolean",
+            "description": "False for the transports that make the data inside the pipeline, such as `datagen`."
+          },
+          "format": {
+            "type": "string",
+            "description": "The format name, for example `json`. Absent when the connector has no format.",
+            "nullable": true
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string",
+            "description": "The connector name, or `unnamed-<position>` when the connector has no name."
+          },
+          "origin": {
+            "type": "string",
+            "description": "The external system that the connector reads or writes, such as a Kafka cluster\n(`kafka://<hosts>`), a bucket (`s3://<bucket>`) or a database server\n(`postgres://host:port`). It has no default port. Connectors with the same origin can\nbe shown as one group. `api:pipeline` is the HTTP API of the pipeline, and\n`internal:<transport>` is a transport that makes the data inside the pipeline.\nMade from the same sanitized values as `endpoint`.\nAbsent when the compiler does not know the system.",
+            "nullable": true
+          },
+          "span": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/LineageSpan"
+              }
+            ],
+            "nullable": true
+          },
+          "transport": {
+            "type": "string",
+            "description": "The transport name, for example `kafka_input`."
+          }
+        }
+      },
+      "LineageEdge": {
+        "type": "array",
+        "items": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "description": "An upstream column: `[relation index, column index, kind index?, ...]`. The kind index points into `kinds`. When it is absent, it is 0.",
+        "minItems": 2
+      },
+      "LineageRelation": {
+        "type": "object",
+        "description": "A table or view.",
+        "required": [
+          "name",
+          "kind",
+          "columns"
+        ],
+        "properties": {
+          "column_spans": {
+            "type": "array",
+            "items": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/LineageSpan"
+                }
+              ],
+              "nullable": true
+            },
+            "description": "Parallel to `columns`: the source range of each column, or `null` when it is unknown.\nThe start line is relative to the start line of the previous non-null column span.\nFor the first one, it is relative to the start line of `span`, or to 0 when the\nrelation has no span.\nEmpty when the compiler gives no source positions."
+          },
+          "columns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "kind": {
+            "$ref": "#/components/schemas/LineageRelationKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "span": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/LineageSpan"
+              }
+            ],
+            "nullable": true
+          }
+        }
+      },
+      "LineageRelationKind": {
+        "type": "string",
+        "description": "The kind of a relation: `table`, `view`, `local_view` or `system`. Other values can come in a later minor version: show them as a view."
+      },
+      "LineageRowOnlyRead": {
+        "type": "array",
+        "items": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "description": "Relation indexes `[view, source, ...]`: the view reads the source relation, but no edge of the view comes from it.",
+        "minItems": 2
+      },
+      "LineageSpan": {
+        "type": "array",
+        "items": {
+          "type": "integer"
+        },
+        "description": "A source range: `[start line, start column, end line minus start line, end column, ...]`. Columns start at 1 and the end column is inclusive. The start line of a column span is relative to the previous column span.",
+        "minItems": 4
+      },
+      "LineageVersion": {
+        "type": "array",
+        "items": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "description": "The version of the lineage format: `[major, minor, ...]`.",
+        "minItems": 2
       },
       "MemberRole": {
         "type": "string",

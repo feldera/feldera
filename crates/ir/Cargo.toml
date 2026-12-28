@@ -23,6 +23,9 @@ utoipa = { workspace = true }
 proptest = { workspace = true, optional = true }
 proptest-derive = { workspace = true, optional = true }
 
+[dev-dependencies]
+proptest = { workspace = true }
+
 [package.metadata.cargo-machete]
 # proptest-derive generated code references proptest.
 ignored = ["proptest"]
