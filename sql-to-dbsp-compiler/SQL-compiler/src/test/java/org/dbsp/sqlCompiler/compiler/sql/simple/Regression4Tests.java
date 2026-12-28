@@ -671,4 +671,25 @@ public class Regression4Tests extends SqlIoTest {
                     |            |    |    |            |            |        1 |    |            | 1
                   3 |            |  3 |    |            |            |        1 |  1 |            | 1""");
     }
+
+    /** SAFE_CAST inside the argument of a SAFE_CAST */
+    @Test
+    public void issue8549() {
+        // Validated on DuckDB, using TRY_CAST
+        var ccs = this.getCCS("""
+                CREATE TABLE t (x INT, s VARCHAR);
+                CREATE VIEW v AS SELECT x, s, SAFE_CAST(SAFE_CAST(x AS BIGINT) AS TINYINT) AS b,
+                SAFE_CAST(SAFE_CAST(x AS VARCHAR) AS TINYINT) AS c,
+                SAFE_CAST(SAFE_CAST(SAFE_CAST(s AS BIGINT) AS INT) AS TINYINT) AS d,
+                SAFE_CAST(ABS(SAFE_CAST(s AS INT)) AS TINYINT) AS e,
+                SAFE_CAST((SELECT MAX(SAFE_CAST(s AS INT)) FROM t) AS SMALLINT) AS m FROM t;""").withStringTrim();
+        ccs.step("INSERT INTO t VALUES (5, '-7'), (300, '300'), (-128, 'abc'), (NULL, '3000000000'), (1, NULL);", """
+                 x    | s          | b    | c    | d  | e | m   | weight
+                ---------------------------------------------------------
+                 5    | -7         | 5    | 5    | -7 | 7 | 300 | 1
+                 300  | 300        |      |      |    |   | 300 | 1
+                 -128 | abc        | -128 | -128 |    |   | 300 | 1
+                      | 3000000000 |      |      |    |   | 300 | 1
+                 1    |NULL        | 1    | 1    |    |   | 300 | 1""");
+    }
 }
