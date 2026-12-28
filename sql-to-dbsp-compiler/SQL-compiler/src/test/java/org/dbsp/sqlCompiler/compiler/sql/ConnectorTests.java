@@ -3,9 +3,11 @@ package org.dbsp.sqlCompiler.compiler.sql;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.TestUtil;
 import org.dbsp.sqlCompiler.compiler.sql.tools.BaseSQLTests;
+import org.dbsp.util.Utilities;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Arrays;
 import java.util.stream.Collectors;
 
 /** Tests for validation of connector format and transport configs. */
@@ -2119,7 +2121,7 @@ public class ConnectorTests extends BaseSQLTests {
     public void clockInputZeroResolution() {
         tableConnectorTest("""
                 "transport": {
-                  "name": "clock",
+                  "name": "clock_input",
                   "config": {
                     "clock_resolution_usecs": 0
                   }
@@ -2131,7 +2133,7 @@ public class ConnectorTests extends BaseSQLTests {
     public void clockInputUnknownField() {
         tableConnectorTest("""
                 "transport": {
-                  "name": "clock",
+                  "name": "clock_input",
                   "config": {
                     "clock_resolution_usecs": 1000,
                     "tick_rate": 60
@@ -2144,7 +2146,7 @@ public class ConnectorTests extends BaseSQLTests {
     public void clockInputValidConfig() {
         tableConnectorTest("""
                 "transport": {
-                  "name": "clock",
+                  "name": "clock_input",
                   "config": {
                     "clock_resolution_usecs": 1000,
                     "http_driven": true
@@ -2613,7 +2615,7 @@ public class ConnectorTests extends BaseSQLTests {
     public void clockInputDurationField() {
         cleanTableConnectorTest("""
                 "transport": {
-                  "name": "clock",
+                  "name": "clock_input",
                   "config": {
                     "clock_resolution": "1s"
                   }
@@ -2624,7 +2626,7 @@ public class ConnectorTests extends BaseSQLTests {
     public void clockInputNoResolution() {
         cleanTableConnectorTest("""
                 "transport": {
-                  "name": "clock",
+                  "name": "clock_input",
                   "config": {
                     "http_driven": true
                   }
@@ -2635,7 +2637,7 @@ public class ConnectorTests extends BaseSQLTests {
     public void clockInputZeroDuration() {
         tableConnectorTest("""
                 "transport": {
-                  "name": "clock",
+                  "name": "clock_input",
                   "config": {
                     "clock_resolution": "0"
                   }
@@ -2647,7 +2649,7 @@ public class ConnectorTests extends BaseSQLTests {
     public void clockInputMalformedDuration() {
         tableConnectorTest("""
                 "transport": {
-                  "name": "clock",
+                  "name": "clock_input",
                   "config": {
                     "clock_resolution": "1000"
                   }
@@ -2815,7 +2817,7 @@ public class ConnectorTests extends BaseSQLTests {
                 "\"clock_resolution\": \"1s\", \"clock_resolution_usecs\": null" })
             tableConnectorTest("""
                     "transport": {
-                      "name": "clock",
+                      "name": "clock_input",
                       "config": { %s }
                     }""".formatted(pair),
                     "\"clock_resolution_usecs\" is another spelling of \"clock_resolution\"");
@@ -2983,5 +2985,297 @@ public class ConnectorTests extends BaseSQLTests {
                 }""",
                 "\"inactivity_timeout_secs\" is another spelling of \"inactivity_timeout\"; "
                 + "write one of the two");
+    }
+
+    // ---- NATS output transport config ----
+
+    /** A nats_output connector. {@code fields} are more members of the config object. */
+    private static String natsOutputBody(String fields) {
+        return """
+                "transport": {
+                  "name": "nats_output",
+                  "config": {
+                    "connection_config": {"server_url": "nats://localhost:4222"},
+                    "subject": "orders.created"%s
+                  }
+                }""".formatted(fields.isEmpty() ? "" : ",\n" + fields);
+    }
+
+    @Test
+    public void natsOutputValidConfig() {
+        cleanViewConnectorTest("""
+                "transport": {
+                  "name": "nats_output",
+                  "config": {
+                    "connection_config": {
+                      "server_url": "nats://localhost:4222"
+                    },
+                    "subject": "orders.created",
+                    "headers": [{"key": "source", "value": "feldera"}],
+                    "message_id": "none",
+                    "publish_timeout": "5s",
+                    "max_message_size": 65536
+                  }
+                },
+                "format": {"name": "json"}""");
+    }
+
+    /** Optional fields of nats_output with a valid value, as {label, config fields}. */
+    private static final String[][] NATS_OUTPUT_ACCEPTED = {
+            {"no optional field", ""},
+            {"message_id content_hash", "\"message_id\": \"content_hash\""},
+            {"empty header list", "\"headers\": []"},
+            {"max_message_size zero", "\"max_message_size\": 0"},
+            {"publish_timeout_secs, the old spelling", "\"publish_timeout_secs\": 30"},
+    };
+
+    @Test
+    public void natsOutputAcceptsValidOptionalFields() {
+        for (String[] item: NATS_OUTPUT_ACCEPTED) {
+            try {
+                cleanViewConnectorTest(natsOutputBody(item[1]));
+            } catch (AssertionError e) {
+                throw new AssertionError(item[0] + ": " + item[1], e);
+            }
+        }
+    }
+
+    /** Invalid fields of nats_output, as {label, config fields, expected messages...}. */
+    private static final String[][] NATS_OUTPUT_REJECTED = {
+            {"publish_timeout below 1 second", "\"publish_timeout\": \"500ms\"", "at least 1 second"},
+            {"message_id that is not known", "\"message_id\": \"random\"", "\"random\""},
+            {"message_id with the wrong case", "\"message_id\": \"None\"", "\"None\""},
+            {"field that is not known", "\"stream_name\": \"orders\"", "unknown field \"stream_name\""},
+            {"headers that are not a list", "\"headers\": {\"key\": \"a\", \"value\": \"b\"}",
+                    "warning: Invalid configuration", "headers"},
+            {"header that is not an object", "\"headers\": [\"source=feldera\"]",
+                    "warning: Invalid configuration", "headers"},
+            {"header with a field that is not known",
+                    "\"headers\": [{\"key\": \"a\", \"value\": \"b\", \"name\": \"c\"}]",
+                    "unknown field \"name\""},
+            {"header value that is not a string", "\"headers\": [{\"key\": \"a\", \"value\": {\"x\": 1}}]",
+                    "warning: Invalid configuration", "value"},
+            // The runtime reads max_message_size as a usize.
+            {"negative max_message_size", "\"max_message_size\": -1", "\"max_message_size\" cannot be negative"},
+            {"max_message_size that is not a number", "\"max_message_size\": \"1MiB\"",
+                    "warning: Invalid configuration", "max_message_size"},
+            {"publish_timeout_secs below 1 second", "\"publish_timeout_secs\": 0",
+                    "\"publish_timeout_secs\" is '0'; it must be at least 1 second"},
+            {"both spellings of publish_timeout", "\"publish_timeout\": \"5s\", \"publish_timeout_secs\": 5",
+                    "\"publish_timeout_secs\" is another spelling of \"publish_timeout\"; write one of the two"},
+            {"publish_timeout with a unit that is not known", "\"publish_timeout\": \"5 s\"",
+                    "\"publish_timeout\": unknown unit ' s'"},
+    };
+
+    @Test
+    public void natsOutputRejectsInvalidOptionalFields() {
+        for (String[] item: NATS_OUTPUT_REJECTED) {
+            try {
+                viewConnectorTest(natsOutputBody(item[1]), Arrays.copyOfRange(item, 2, item.length));
+            } catch (AssertionError e) {
+                throw new AssertionError(item[0] + ": " + item[1], e);
+            }
+        }
+    }
+
+    @Test
+    public void natsOutputMissingSubject() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "nats_output",
+                  "config": {
+                    "connection_config": {
+                      "server_url": "nats://localhost:4222"
+                    }
+                  }
+                }""",
+                "required field \"subject\" is missing or empty");
+    }
+
+    @Test
+    public void natsOutputMissingConnectionConfig() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "nats_output",
+                  "config": {
+                    "subject": "orders.created"
+                  }
+                }""",
+                "required field \"connection_config\" is missing");
+    }
+
+    // ---- Transport names ----
+
+    @Test
+    public void unknownInputTransport() {
+        tableConnectorTest("""
+                "transport": {"name": "clock", "config": {}}""",
+                "warning: Unknown transport", "\"clock\" is not known");
+    }
+
+    @Test
+    public void unknownOutputTransport() {
+        viewConnectorTest("""
+                "transport": {"name": "null", "config": {}}""",
+                "warning: Unknown transport", "\"null\" is not known");
+    }
+
+    @Test
+    public void natsOutputMissingServerUrl() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "nats_output",
+                  "config": {
+                    "connection_config": {"server_url": " "},
+                    "subject": "orders.created"
+                  }
+                }""",
+                "required field \"connection_config.server_url\" is missing or empty");
+    }
+
+    @Test
+    public void natsOutputBlankSubject() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "nats_output",
+                  "config": {
+                    "connection_config": {"server_url": "nats://localhost:4222"},
+                    "subject": "  "
+                  }
+                }""",
+                "required field \"subject\" is missing or empty");
+    }
+
+    @Test
+    public void natsOutputConnectionConfigWithAuthAndTimeouts() {
+        cleanViewConnectorTest("""
+                "transport": {
+                  "name": "nats_output",
+                  "config": {
+                    "connection_config": {
+                      "server_url": "nats://localhost:4222",
+                      "auth": {"user_and_password": {"user": "u", "password": "${env:NATS_PASSWORD}"}},
+                      "connection_timeout": "30s",
+                      "request_timeout_secs": 10
+                    },
+                    "subject": "orders.created"
+                  }
+                }""");
+    }
+
+    @Test
+    public void natsOutputMalformedConnectionTimeout() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "nats_output",
+                  "config": {
+                    "connection_config": {
+                      "server_url": "nats://localhost:4222",
+                      "connection_timeout": "30 s"
+                    },
+                    "subject": "orders.created"
+                  }
+                }""",
+                "\"connection_config.connection_timeout\": unknown unit ' s'");
+    }
+
+    @Test
+    public void natsOutputRequestTimeoutBothSpellings() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "nats_output",
+                  "config": {
+                    "connection_config": {
+                      "server_url": "nats://localhost:4222",
+                      "request_timeout": "10s",
+                      "request_timeout_secs": 10
+                    },
+                    "subject": "orders.created"
+                  }
+                }""",
+                "is another spelling of");
+    }
+
+    @Test
+    public void natsOutputUnknownFieldInConnectionConfig() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "nats_output",
+                  "config": {
+                    "connection_config": {
+                      "server_url": "nats://localhost:4222",
+                      "tls_enabled": true
+                    },
+                    "subject": "orders.created"
+                  }
+                }""",
+                "unknown field \"tls_enabled\"");
+    }
+
+    @Test
+    public void natsOutputUnknownFieldInAuth() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "nats_output",
+                  "config": {
+                    "connection_config": {
+                      "server_url": "nats://localhost:4222",
+                      "auth": {"password": "p"}
+                    },
+                    "subject": "orders.created"
+                  }
+                }""",
+                "unknown field \"password\"");
+    }
+
+    @Test
+    public void natsOutputConfigNotAnObject() {
+        viewConnectorTest("""
+                "transport": {"name": "nats_output", "config": "nats://localhost:4222"}""",
+                "\"transport.config\" must be a JSON object");
+    }
+
+    @Test
+    public void natsOutputOnATable() {
+        // A table cannot use nats_output, because it is an output transport.
+        tableConnectorTest(natsOutputBody(""), "warning: Unknown transport", "\"nats_output\" is not known");
+    }
+
+    @Test
+    public void natsInputOnAView() {
+        viewConnectorTest("""
+                "transport": {"name": "nats_input", "config": {}}""",
+                "warning: Unknown transport", "\"nats_input\" is not known");
+    }
+
+    @Test
+    public void internalTransportNames() {
+        cleanTableConnectorTest("""
+                "transport": {"name": "empty_input", "config": {}}""");
+        cleanTableConnectorTest("""
+                "transport": {"name": "ad_hoc_input", "config": {}}""");
+        cleanTableConnectorTest("""
+                "transport": {"name": "clock_input", "config": {"clock_resolution": "1s"}}""");
+        cleanViewConnectorTest("""
+                "transport": {"name": "null_output", "config": {}}""");
+    }
+
+    @Test
+    public void oldInternalTransportNames() {
+        for (String name: new String[] { "empty", "adhoc" })
+            tableConnectorTest("""
+                    "transport": {"name": "%s", "config": {}}""".formatted(name),
+                    "warning: Unknown transport", Utilities.doubleQuote(name, true) + " is not known");
+    }
+
+    @Test
+    public void unknownTransportIsNotCalledAFormat() {
+        DBSPCompiler compiler = this.chattyCompiler();
+        compiler.submitStatementsForCompilation("""
+                CREATE TABLE T (x INT) WITH ('connectors' = '[{"transport": {"name": "kafka", "config": {}}}]');""");
+        compiler.getFinalCircuit(true);
+        String messages = compiler.messages.toString();
+        Assert.assertTrue(messages, messages.contains("warning: Unknown transport"));
+        Assert.assertFalse(messages, messages.contains("Unknown format"));
     }
 }

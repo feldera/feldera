@@ -193,5 +193,25 @@
   "sources": [
     "CREATE TABLE T (COL1 INT NOT NULL, COL2 DOUBLE NOT NULL);",
     "CREATE VIEW V AS SELECT SUM(COL1) FROM T;"
-  ]
+  ],
+  "lineage": {
+    "version": [1, 0],
+    "kinds": ["D:I", "D:T", "D:A", "I:C", "I:F", "I:J", "I:G", "I:S", "I:W"],
+    "relations": [
+      {"name": "t", "kind": "table", "columns": ["col1", "col2"], "span": [1, 14, 0, 14], "column_spans": [[0, 17, 0, 20], [0, 36, 0, 39]]},
+      {"name": "v", "kind": "view", "columns": ["EXPR$0"], "span": [2, 13, 0, 13], "column_spans": [[0, 25, 0, 33]]}
+    ],
+    "columns": [
+      [[], []],
+      [[[0,0,2]]]
+    ],
+    "rows": [
+      [],
+      []
+    ],
+    "connectors": [
+      [],
+      []
+    ]
+  }
 }

@@ -31,6 +31,7 @@ import org.dbsp.sqlCompiler.compiler.backend.rust.RustWriter;
 import org.dbsp.sqlCompiler.compiler.backend.rust.StubsWriter;
 import org.dbsp.sqlCompiler.compiler.backend.rust.multi.MultiCrates;
 import org.dbsp.sqlCompiler.compiler.backend.rust.multi.MultiCratesWriter;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.LineageSoundness;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.SqlToRelCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer.CalciteOptimizer;
 import org.dbsp.sqlCompiler.compiler.sql.MultiCrateTests;
@@ -487,12 +488,19 @@ public class BaseSQLTests {
         return new DBSPCompiler(options);
     }
 
+    /** Set the system property "lineage.soundness" to false to skip the lineage check in {@link #getCircuit}. */
+    static final boolean CHECK_LINEAGE = !"false".equals(System.getProperty("lineage.soundness"));
+
+    /** Compile the program. If the compilation has no errors, also check that its data lineage
+     * is sound (see {@link LineageSoundness}). */
     public static DBSPCircuit getCircuit(DBSPCompiler compiler) {
         DBSPCircuit circuit = Gen2Runner.getFinalCircuit(compiler);
         if (circuit == null) {
             compiler.showErrors(System.err);
             throw new RuntimeException("No circuit produced");
         }
+        if (CHECK_LINEAGE && compiler.messages.exitCode == 0)
+            LineageSoundness.assertSound(compiler);
         return circuit;
     }
 

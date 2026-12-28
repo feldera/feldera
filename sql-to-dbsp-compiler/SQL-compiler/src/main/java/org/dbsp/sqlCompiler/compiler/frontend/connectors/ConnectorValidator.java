@@ -252,7 +252,7 @@ public final class ConnectorValidator {
                     validateConfig(transportConfig, outerJson, configPointer,
                             outerStart, S2InputConfig.class, reporter);
                     break;
-                case "clock":
+                case "clock_input":
                     validateConfig(transportConfig, outerJson, configPointer,
                             outerStart, ClockConfig.class, reporter);
                     break;
@@ -270,12 +270,12 @@ public final class ConnectorValidator {
                     break;
                 case "datagen":
                 case "nexmark":
-                case "empty":
-                case "adhoc":
+                case "empty_input":
+                case "ad_hoc_input":
                     break;
                 default:
                     warnAt(outerJson, connectorPath + "/transport/name", outerStart, reporter,
-                            "Unknown format", "\"transport.name\" " + Utilities.doubleQuote(transportName, true) + " is not known");
+                            "Unknown transport", "\"transport.name\" " + Utilities.doubleQuote(transportName, true) + " is not known");
                     break;
             }
         } else {
@@ -316,11 +316,15 @@ public final class ConnectorValidator {
                     validateConfig(transportConfig, outerJson, configPointer,
                             outerStart, S2OutputConfig.class, reporter);
                     break;
-                case "null":
+                case "nats_output":
+                    validateConfig(transportConfig, outerJson, configPointer,
+                            outerStart, NatsOutputConfig.class, reporter);
+                    break;
+                case "null_output":
                     break;
                 default:
                     warnAt(outerJson, connectorPath + "/transport/name", outerStart, reporter,
-                            "Unknown format", "\"transport.name\" " + Utilities.doubleQuote(transportName, true) + " is not known");
+                            "Unknown transport", "\"transport.name\" " + Utilities.doubleQuote(transportName, true) + " is not known");
                     break;
             }
         }
