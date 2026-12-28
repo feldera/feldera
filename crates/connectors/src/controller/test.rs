@@ -3743,37 +3743,51 @@ fn idle_pipeline_config() -> PipelineConfig {
     .unwrap()
 }
 
+/// Returns the factory of a circuit with one input and one output, whose commits outlast steps
+/// of the driver.
+///
+/// # Arguments
+///
+/// * `engine` - The engine that builds the circuit.
+/// * `unfinished_steps` - The number of next steps that return while the commit goes on.
+///
+/// # Returns
+///
+/// The factory.
+fn long_commit_factory(
+    engine: &dyn PipelineTestEngine,
+    unfinished_steps: Arc<AtomicUsize>,
+) -> CircuitFactory {
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    Box::new(move |params| {
+        let EngineCircuit {
+            driver,
+            runtime,
+            catalog,
+        } = factory(params)?;
+        Ok(EngineCircuit {
+            driver: Box::new(RecordingDriver {
+                engine: driver,
+                calls: Arc::default(),
+                takes_state: false,
+                refuses: false,
+                open: None,
+                unfinished_steps,
+            }),
+            runtime,
+            catalog,
+        })
+    })
+}
+
 /// A pipeline starts when its first transaction has committed, also when the commit outlasts
 /// a step of the driver.
 #[engine_test]
 pub fn a_pipeline_starts_after_its_first_commit(engine: &dyn PipelineTestEngine) {
     init_test_logger();
     let unfinished_steps = Arc::new(AtomicUsize::new(3));
-    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
-    let slow: CircuitFactory = Box::new({
-        let unfinished_steps = unfinished_steps.clone();
-        move |params| {
-            let EngineCircuit {
-                driver,
-                runtime,
-                catalog,
-            } = factory(params)?;
-            Ok(EngineCircuit {
-                driver: Box::new(RecordingDriver {
-                    engine: driver,
-                    calls: Arc::default(),
-                    takes_state: false,
-                    refuses: false,
-                    open: None,
-                    unfinished_steps,
-                }),
-                runtime,
-                catalog,
-            })
-        }
-    });
     let controller = Controller::with_test_config(
-        slow,
+        long_commit_factory(engine, unfinished_steps.clone()),
         &engine.open_storage(),
         &idle_pipeline_config(),
         Box::new(|e, _| panic!("error: {e}")),
@@ -3789,6 +3803,39 @@ pub fn a_pipeline_starts_after_its_first_commit(engine: &dyn PipelineTestEngine)
         (0, false),
         "the pipeline started while its first transaction was committing"
     );
+}
+
+/// After a commit that outlasts steps of the driver, an ad hoc query reads the rows of the
+/// transaction from the table as well as from the view over it.
+#[engine_test]
+pub fn an_adhoc_query_reads_tables_and_views_after_a_long_commit(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let unfinished_steps = Arc::new(AtomicUsize::new(0));
+    let controller = Controller::with_test_config(
+        long_commit_factory(engine, unfinished_steps.clone()),
+        &engine.open_storage(),
+        &idle_pipeline_config(),
+        Box::new(|e, _| panic!("error: {e}")),
+    )
+    .unwrap();
+    controller.start();
+    for rows in 1..=3 {
+        controller.start_transaction().unwrap();
+        insert_row(&controller, rows).unwrap();
+        // The steps from here on are those of the commit.
+        unfinished_steps.store(3, Ordering::SeqCst);
+        controller
+            .start_commit_transaction(TransactionToCommit::Open)
+            .unwrap();
+        wait(
+            || count_rows(&controller, "test_output1") == i64::from(rows),
+            default_timeout_ms(),
+        )
+        .expect("the view never held the row");
+        assert_eq!(unfinished_steps.load(Ordering::SeqCst), 0);
+        assert_eq!(count_rows(&controller, "test_input1"), i64::from(rows));
+    }
+    controller.stop().unwrap();
 }
 
 /// An error that an engine reports between the calls of its driver reaches the error
