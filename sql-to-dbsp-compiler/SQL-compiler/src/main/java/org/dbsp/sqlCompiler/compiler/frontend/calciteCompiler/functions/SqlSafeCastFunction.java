@@ -54,9 +54,16 @@ public class SqlSafeCastFunction extends CustomFunctions.NonOptimizedFunction {
     public static final SqlSafeCastFunction INSTANCE = new SqlSafeCastFunction();
 
     private SqlSafeCastFunction() {
-        super("SAFE_CAST", SqlKind.SAFE_CAST, returnTypeInference(),
+        // Not the kind SAFE_CAST: Calcite's RexSimplify rewrites SAFE_CAST(CAST(x)) to CAST(x)
+        super("SAFE_CAST", SqlKind.OTHER_FUNCTION, returnTypeInference(),
                 null, SqlFunctionCategory.SYSTEM, "casts#safe-casts",
                 "runtime_aggtest/illarg_tests/test_cast.py");
+    }
+
+    @Override
+    public boolean isDeterministic() {
+        // Calcite does not push a filter that is not deterministic
+        return true;
     }
 
     @Override

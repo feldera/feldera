@@ -309,6 +309,27 @@ public class Regression4Tests extends SqlIoTest {
                   5 | -1 | 2000-01-01 | 10:20:30 | 2000-01-01 00:00:00 | 1""");
     }
 
+    /** SAFE_CAST of a CAST or of a DECIMAL expression */
+    @Test
+    public void issue8588() {
+        // Validated on DuckDB, using TRY_CAST
+        var ccs = this.getCCS("""
+                CREATE TABLE t (x INT, d DECIMAL(12, 0));
+                CREATE VIEW v AS SELECT x, SAFE_CAST(CAST(x AS BIGINT) AS TINYINT) AS b,
+                SAFE_CAST(CAST(x AS VARCHAR) AS TINYINT) AS c, SAFE_CAST(d + 1 AS INT) AS p, SAFE_CAST(ABS(d) AS INT) AS a,
+                SAFE_CAST(IF(FALSE, 'a', 'ab') AS INT) AS i,
+                CASE WHEN SAFE_CAST(CAST(x AS BIGINT) AS TINYINT) IS NULL THEN 'large' ELSE 'small' END AS s,
+                CAST(CAST(x AS BIGINT) AS VARCHAR) AS u
+                FROM t WHERE SAFE_CAST(CAST(x AS BIGINT) AS SMALLINT) IS NOT NULL;""").withStringTrim();
+        ccs.step("INSERT INTO t VALUES (3, 5), (300, 3000000000), (-129, -7), (40000, 1), (NULL, 2), (-128, NULL);", """
+                 x    | b    | c    | p  | a | i | s     | u    | weight
+                ---------------------------------------------------------
+                    3 |    3 |    3 |  6 | 5 |   | small | 3    | 1
+                  300 |      |      |    |   |   | large | 300  | 1
+                 -129 |      |      | -6 | 7 |   | large | -129 | 1
+                 -128 | -128 | -128 |    |   |   | small | -128 | 1""");
+    }
+
     /** SIGN of a DECIMAL type that cannot hold 1 */
     @Test
     public void issue8578() {

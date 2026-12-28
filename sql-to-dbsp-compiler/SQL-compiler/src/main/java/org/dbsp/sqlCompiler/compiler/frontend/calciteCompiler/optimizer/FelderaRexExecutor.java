@@ -13,6 +13,7 @@ import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.fun.SqlLibraryOperators;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlSafeCastFunction;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -68,7 +69,7 @@ public class FelderaRexExecutor extends RexExecutorImpl {
      *       DECIMAL(5, 2) 1.23, where Feldera rounds to 1.24</li>
      * </ul> */
     static boolean castNotEvaluated(RexCall call) {
-        if (call.getKind() != SqlKind.CAST && call.getKind() != SqlKind.SAFE_CAST)
+        if (call.getKind() != SqlKind.CAST)
             return false;
         SqlTypeName from = call.getOperands().get(0).getType().getSqlTypeName();
         SqlTypeName to = call.getType().getSqlTypeName();
@@ -83,6 +84,9 @@ public class FelderaRexExecutor extends RexExecutorImpl {
         if (notEvaluated(call.getType().getSqlTypeName()))
             return true;
         SqlOperator operator = call.getOperator();
+        // Calcite has no implementation of this function
+        if (operator == SqlSafeCastFunction.INSTANCE)
+            return true;
         // Calcite ignores the case only for ASCII letters, and Feldera for all letters:
         // e.g., Calcite evaluates 'É' ILIKE 'é' to FALSE, and Feldera to TRUE
         if (operator == SqlLibraryOperators.ILIKE)
