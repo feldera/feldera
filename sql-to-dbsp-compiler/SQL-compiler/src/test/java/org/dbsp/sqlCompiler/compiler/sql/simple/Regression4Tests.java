@@ -725,4 +725,93 @@ public class Regression4Tests extends SqlIoTest {
                  4  | { 1:NULL}      | { 1:NULL}      | { 1:NULL}      | { 1:NULL}      | { 1:NULL}      | { 1:NULL}      | { x: 1} |NULL  | 1
                  5  | { 1: 5}        |NULL            | { 1: 5}        |NULL            | { 1: 5}        | { 1: 5}        | { x: 1} |NULL  | 1""");
     }
+
+    /** Read a field of a VARIANT column converted to a ROW or a user-defined type */
+    @Test
+    public void issue8593() {
+        // Validated on DuckDB, using TRY_CAST from JSON to STRUCT
+        var ccs = this.getCCS("""
+                CREATE TYPE s AS (i INT, j INT);
+                CREATE TYPE o AS (k VARCHAR, x s);
+                CREATE TABLE t (id INT, v VARIANT, w VARIANT NOT NULL);
+                CREATE LOCAL VIEW l AS SELECT id, CAST(v AS s) AS c FROM t;
+                CREATE VIEW one AS SELECT id, CAST(v AS s).j AS j FROM t;
+                CREATE VIEW many AS SELECT id, CAST(v AS ROW(i INT, j INT)).i AS i, CAST(v AS s).j AS j,
+                SAFE_CAST(v AS s).i AS si, CAST(w AS o).x.j AS xj FROM t;
+                CREATE VIEW filtered AS SELECT id, l.c.i AS i FROM l WHERE l.c.j > 2;
+                CREATE VIEW grouped AS SELECT CAST(v AS s).i AS i, SUM(CAST(v AS s).j) AS j
+                FROM t GROUP BY CAST(v AS s).i;
+                CREATE VIEW joined AS SELECT a.id, CAST(b.v AS s).j AS j
+                FROM t a JOIN t b ON CAST(a.v AS s).i = CAST(b.v AS s).i;""");
+        ccs.stepMultiView("""
+                INSERT INTO t VALUES
+                (1, PARSE_JSON('{"i": 1, "j": 2}'), PARSE_JSON('{"k": "a", "x": {"i": 1, "j": 8}}')),
+                (2, PARSE_JSON('{"i": 1, "j": 5}'), PARSE_JSON('{"k": "a", "x": {"i": 1}}')),
+                (3, PARSE_JSON('{"j": 7}'), PARSE_JSON('{"k": "a"}')),
+                (4, PARSE_JSON('{"i": 4, "j": null}'), PARSE_JSON('{"x": {"j": 9}}')),
+                (5, NULL, PARSE_JSON('3')),
+                (6, PARSE_JSON('[1, 2]'), PARSE_JSON('{"x": 3}'));""", Map.of("one", """
+                 id | j | weight
+                -----------------
+                  1 | 2 | 1
+                  2 | 5 | 1
+                  3 | 7 | 1
+                  4 |   | 1
+                  5 |   | 1
+                  6 |   | 1""", "many", """
+                 id | i | j | si | xj | weight
+                -------------------------------
+                  1 | 1 | 2 |  1 |  8 | 1
+                  2 | 1 | 5 |  1 |    | 1
+                  3 |   | 7 |    |    | 1
+                  4 | 4 |   |  4 |  9 | 1
+                  5 |   |   |    |    | 1
+                  6 |   |   |    |    | 1""", "filtered", """
+                 id | i | weight
+                -----------------
+                  2 | 1 | 1
+                  3 |   | 1""", "grouped", """
+                  i | j | weight
+                -----------------
+                  1 | 7 | 1
+                  4 |   | 1
+                    | 7 | 1""", "joined", """
+                 id | j | weight
+                -----------------
+                  1 | 2 | 1
+                  1 | 5 | 1
+                  2 | 2 | 1
+                  2 | 5 | 1
+                  4 |   | 1"""));
+    }
+
+    /** Read a field of a VARIANT inside a ROW, where a cast converts the VARIANT to a ROW */
+    @Test
+    public void issue8593Nested() {
+        // Validated on DuckDB, using TRY_CAST from JSON to STRUCT
+        var ccs = this.getCCS("""
+                CREATE TYPE s AS (i INT, j INT);
+                CREATE TYPE a AS (p VARIANT, q INT);
+                CREATE TYPE b AS (p s, q INT);
+                CREATE TABLE t (id INT, r a, n a NOT NULL, d ROW(x a, y INT));
+                CREATE VIEW one AS SELECT CAST(t.r AS b).p.i AS i FROM t;
+                CREATE VIEW many AS SELECT id, CAST(t.r AS ROW(p ROW(i INT, j INT), q INT)).p.j AS j, CAST(t.r AS b).q AS q,
+                CAST(t.n AS b).p.j AS n, CAST(t.d AS ROW(x b, y INT)).x.p.i AS d,
+                CAST(CAST(t.d AS ROW(x VARIANT, y INT)) AS ROW(x ROW(q INT, z INT, p s), y INT)).x.p.j AS dd FROM t;""");
+        ccs.stepMultiView("""
+                INSERT INTO t VALUES
+                (1, a(PARSE_JSON('{"i": 1, "j": 2}'), 3), a(PARSE_JSON('{"i": 4, "j": 5}'), 6),
+                    ROW(a(PARSE_JSON('{"i": 7, "j": 8}'), 9), 10)),
+                (2, a(PARSE_JSON('{"i": null, "j": 11}'), NULL), a(NULL, 12), ROW(a(NULL, 13), 14)),
+                (3, NULL, a(PARSE_JSON('{"i": 15, "j": null}'), 16), NULL);""", Map.of("one", """
+                 i | weight
+                ------------
+                 1 | 1
+                   | 2""", "many", """
+                 id | j  | q | n | d | dd | weight
+                -----------------------------------
+                  1 |  2 | 3 | 5 | 7 |  8 | 1
+                  2 | 11 |   |   |   |    | 1
+                  3 |    |   |   |   |    | 1"""));
+    }
 }

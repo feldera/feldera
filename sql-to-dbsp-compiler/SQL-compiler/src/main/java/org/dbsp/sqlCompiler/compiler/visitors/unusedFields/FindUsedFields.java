@@ -55,6 +55,7 @@ import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeRawTuple;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeRef;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
+import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTupleBase;
 import org.dbsp.util.Utilities;
 
 import java.util.ArrayList;
@@ -144,9 +145,28 @@ public class FindUsedFields extends SymbolicInterpreter<IUsedFields> {
         this.set(destination, used);
     }
 
+    /** True if a conversion from {@code source} to {@code dest} creates a ROW, at any depth,
+     * from a value of another type, e.g., a VARIANT */
+    static boolean createsRow(DBSPType source, DBSPType dest) {
+        if (!dest.is(DBSPTypeTupleBase.class))
+            return false;
+        if (!source.is(DBSPTypeTupleBase.class))
+            return true;
+        DBSPTypeTupleBase from = source.to(DBSPTypeTupleBase.class);
+        DBSPTypeTupleBase to = dest.to(DBSPTypeTupleBase.class);
+        for (int i = 0; i < to.size(); i++)
+            if (createsRow(from.getFieldType(i), to.getFieldType(i)))
+                return true;
+        return false;
+    }
+
     @Override
     public void postorder(DBSPCastExpression expression) {
-        this.copy(expression, expression.source);
+        IUsedFields used = this.get(expression.source);
+        // The fields of the created ROW are not fields of the source, so each of them needs the whole source
+        if (createsRow(expression.source.getType(), expression.getType()))
+            used = FieldSet.union(Set.of(used));
+        this.set(expression, used);
     }
 
     @Override
