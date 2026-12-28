@@ -344,6 +344,40 @@ public class Regression4Tests extends SqlIoTest {
                    | false | 1""");
     }
 
+    /** UNNEST of an array or a map that names a column but is constant */
+    @Test
+    public void issue8606() {
+        // Validated on Postgres, except the MAP, which Postgres does not have
+        var ccs = this.getCCS("""
+                CREATE TABLE t (id INT, arr INT ARRAY, m MAP<VARCHAR, INT>);
+                CREATE VIEW v AS
+                SELECT 'coalesce' AS k, id, e, 0 AS o FROM t, UNNEST(COALESCE(ARRAY[1, 2], t.arr)) AS u(e)
+                UNION ALL
+                SELECT 'ordinality', id, e, o FROM t, UNNEST(COALESCE(ARRAY[1, 2], t.arr)) WITH ORDINALITY AS u(e, o)
+                UNION ALL
+                SELECT 'case', id, e, 0 FROM t, UNNEST(CASE WHEN TRUE THEN ARRAY[3, 4] ELSE t.arr END) AS u(e)
+                UNION ALL
+                SELECT 'map', id, e, 0 FROM t, UNNEST(COALESCE(MAP['a', 5], t.m)) AS u(name, e);""")
+                .withStringTrim();
+        ccs.step("INSERT INTO t VALUES (1, ARRAY[9], NULL), (2, NULL, NULL);", """
+                 k          | id | e | o | weight
+                ----------------------------------
+                 coalesce   |  1 | 1 | 0 | 1
+                 coalesce   |  1 | 2 | 0 | 1
+                 coalesce   |  2 | 1 | 0 | 1
+                 coalesce   |  2 | 2 | 0 | 1
+                 ordinality |  1 | 1 | 1 | 1
+                 ordinality |  1 | 2 | 2 | 1
+                 ordinality |  2 | 1 | 1 | 1
+                 ordinality |  2 | 2 | 2 | 1
+                 case       |  1 | 3 | 0 | 1
+                 case       |  1 | 4 | 0 | 1
+                 case       |  2 | 3 | 0 | 1
+                 case       |  2 | 4 | 0 | 1
+                 map        |  1 | 5 | 0 | 1
+                 map        |  2 | 5 | 0 | 1""");
+    }
+
     /** SIGN of a DECIMAL type that cannot hold 1 */
     @Test
     public void issue8578() {

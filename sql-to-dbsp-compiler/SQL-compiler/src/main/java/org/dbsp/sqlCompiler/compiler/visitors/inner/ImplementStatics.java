@@ -29,6 +29,7 @@ import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeFunction;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeRef;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTupleBase;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeAny;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeLazy;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
@@ -175,9 +176,11 @@ public class ImplementStatics extends ExpressionTranslator {
     }
 
     /** True if a static can hold values of this type.
-     * A static cannot hold a reference to a temporary value, a closure, or a lazy cell. */
+     * A static cannot hold a reference to a temporary value, a closure, or a lazy cell.
+     * The declaration of a static needs a type with a name in Rust, and ANY has none. */
     static boolean isValidStaticType(DBSPType type) {
-        if (type.is(DBSPTypeRef.class) || type.is(DBSPTypeFunction.class) || type.is(DBSPTypeLazy.class))
+        if (type.is(DBSPTypeRef.class) || type.is(DBSPTypeFunction.class) || type.is(DBSPTypeLazy.class) ||
+                type.is(DBSPTypeAny.class))
             return false;
         DBSPTypeTupleBase tuple = type.as(DBSPTypeTupleBase.class);
         return tuple == null || Linq.all(tuple.tupFields, ImplementStatics::isValidStaticType);
@@ -312,7 +315,9 @@ public class ImplementStatics extends ExpressionTranslator {
     @Nullable
     DBSPExpression staticValue(DBSPDerefExpression expression) {
         DBSPVariablePath var = expression.expression.as(DBSPVariablePath.class);
-        DBSPExpression stat = var == null ? null : this.getStatic(var);
+        if (var == null || !var.getType().is(DBSPTypeLazy.class))
+            return null;
+        DBSPExpression stat = this.getStatic(var);
         return stat == null ? null : this.useStatic(stat.deepCopy());
     }
 
