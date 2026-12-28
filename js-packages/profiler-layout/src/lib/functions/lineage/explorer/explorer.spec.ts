@@ -196,24 +196,69 @@ describe('traceColumn', () => {
 })
 
 describe('scenes', () => {
-  it('keeps every relation in place when the graph grows', () => {
-    const { lineage } = randomLineage(3, 40, { edgeRate: 0.3 })
-    const model = modelOf(lineage)
-    for (let focus = 0; focus < 40; focus++) {
-      const placement = new Map()
-      const before = focusScene(model, focusOptions(focus, { placement }))
-      const expanded = new Set(
-        before.nodes.flatMap((n) =>
-          n.type === 'relation' && n.expand ? [`${n.relation}:${n.expand.direction}`] : []
+  it('grows with the focus in place, and moves another relation only away from it', () => {
+    for (const isAcyclic of [true, false]) {
+      const { lineage } = randomLineage(3, 40, { edgeRate: 0.3, isAcyclic })
+      const model = modelOf(lineage)
+      for (let focus = 0; focus < 40; focus++) {
+        const placement = new Map()
+        const before = focusScene(model, focusOptions(focus, { placement }))
+        const expanded = new Set(
+          before.nodes.flatMap((n) =>
+            n.type === 'relation' && n.expand ? [`${n.relation}:${n.expand.direction}`] : []
+          )
         )
-      )
-      const after = focusScene(model, focusOptions(focus, { placement, expanded }))
-      const at = new Map(after.nodes.map((n) => [n.id, [n.x, n.y]]))
-      for (const node of before.nodes.filter((n) => n.type === 'relation')) {
-        expect(at.get(node.id)).toEqual([node.x, node.y])
+        const after = focusScene(model, focusOptions(focus, { placement, expanded }))
+        const at = new Map(after.nodes.map((n) => [n.id, n]))
+        const home = at.get(`r${focus}`)!
+        for (const node of before.nodes.filter((n) => n.type === 'relation')) {
+          const { x, y } = at.get(node.id)!
+          if (x === node.x) {
+            expect(y).toBe(node.y)
+          } else {
+            expect(node.id).not.toBe(home.id)
+            expect(Math.abs(x - home.x)).toBeGreaterThan(Math.abs(node.x - home.x))
+          }
+        }
+        expect(overlaps(after)).toEqual([])
+        if (isAcyclic) {
+          expect(after.edges.filter((e) => e.x1 >= e.x2)).toEqual([])
+        }
       }
-      expect(overlaps(after)).toEqual([])
     }
+  })
+
+  it('puts a table left of all views that it feeds, and lights every way to the focus', () => {
+    // products feeds risk through stock, and through enriched and confirmed.
+    const [products, enriched, confirmed, stock, risk] = [0, 1, 2, 3, 4]
+    const relation = (name: string, kind: RelationSpec['kind'], from: number[]): RelationSpec => ({
+      name,
+      kind,
+      columns: [['c', from.map((r) => [r, 0])]]
+    })
+    const model = modelOf(
+      lineageOf([
+        relation('products', 'table', []),
+        relation('enriched', 'local_view', [products]),
+        relation('confirmed', 'local_view', [enriched]),
+        relation('stock', 'local_view', [products]),
+        relation('risk', 'view', [stock, confirmed])
+      ])
+    )
+    const placement = new Map()
+    const x = (scene: Scene, r: number) => scene.nodes.find((n) => n.id === `r${r}`)!.x
+    // The order of the clicks does not matter.
+    focusScene(model, focusOptions(risk, { placement, expanded: new Set([`${stock}:up`]) }))
+    const expanded = new Set([`${stock}:up`, `${confirmed}:up`])
+    const scene = focusScene(model, focusOptions(risk, { placement, expanded, selected: products }))
+    expect(x(scene, products)).toBeLessThan(x(scene, enriched))
+    expect(x(scene, enriched)).toBeLessThan(x(scene, confirmed))
+    expect(scene.edges).toHaveLength(5)
+    expect(scene.edges.every((e) => e.tone === 'lit')).toBe(true)
+    // `enriched` has only one way to the focus.
+    const other = focusScene(model, focusOptions(risk, { placement, expanded, selected: enriched }))
+    const lit = other.edges.filter((e) => e.tone === 'lit').map((e) => e.id)
+    expect(lit.sort()).toEqual(['r1>r2', 'r2>r4'])
   })
 
   it('shows eight relations on a side, and says how many there are', () => {

@@ -5,7 +5,7 @@ export { createLayoutClient, type LayoutClient } from './layout/layoutClient.js'
 export type { LayoutRequest, LayoutResponse } from './layout/layout.worker.js'
 export { createTextMeasurer, type TextMeasurer } from './measureText.js'
 
-export { computeMinZoom } from './zoom.js'
+export { computeMinZoom, wheelZoomFactor } from './zoom.js'
 export { edgePathFromPoints } from './edgePath.js'
 export { createLayoutIndex, type LayoutIndex } from './spatialIndex.js'
 export { default as VirtualFlow } from './VirtualFlow.svelte'

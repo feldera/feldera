@@ -80,6 +80,45 @@ describe('LineageExplorer', () => {
     expect(title()).toBe('0 of 1 intermediate view')
     await hover(all('box-lineage-hub-title')[0])
     expect(title()).toBe('1 intermediate view')
+    // The marks only show the state of the cards.
+    await hover(document.querySelector('.lin-marks rect')!)
+    expect(title()).toBe('1 intermediate view')
+  })
+
+  it('zooms with the wheel and with a pinch, and moves sideways with Ctrl or Cmd', async () => {
+    setup()
+    const canvas = all('box-lineage-canvas')[0]
+    const world = document.querySelector<HTMLElement>('.lin-world')!
+    await vi.waitFor(() => expect(world.style.visibility).toBe('visible'))
+    const view = () => {
+      const [x, y, zoom] = world.style.transform.match(/-?[\d.]+(e-?\d+)?/g)!.map(Number)
+      return { x, y, zoom }
+    }
+    const wheel = async (options: WheelEventInit) => {
+      const before = view()
+      const event = new WheelEvent('wheel', { bubbles: true, cancelable: true, ...options })
+      canvas.dispatchEvent(event)
+      await tick()
+      const after = view()
+      return {
+        x: Math.round(after.x - before.x),
+        y: Math.round(after.y - before.y),
+        zoom: Math.sign(after.zoom - before.zoom)
+      }
+    }
+    expect((await wheel({ deltaY: 50 })).zoom).toBe(-1)
+    expect((await wheel({ deltaY: -50 })).zoom).toBe(1)
+    // A pinch sends `ctrlKey` with no key down.
+    expect((await wheel({ deltaY: 5, ctrlKey: true })).zoom).toBe(-1)
+    const sideways = { x: -50, y: 0, zoom: 0 }
+    expect(await wheel({ deltaY: 50, metaKey: true })).toEqual(sideways)
+    expect(await wheel({ deltaX: 50 })).toEqual(sideways)
+    document.body.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Control', ctrlKey: true, bubbles: true })
+    )
+    expect(await wheel({ deltaY: 50, ctrlKey: true })).toEqual(sideways)
+    document.body.dispatchEvent(new KeyboardEvent('keyup', { key: 'Control', bubbles: true }))
+    expect((await wheel({ deltaY: 5, ctrlKey: true })).zoom).toBe(-1)
   })
 
   it('selects in place with a click, and shows the lineage of the item with a double click', async () => {

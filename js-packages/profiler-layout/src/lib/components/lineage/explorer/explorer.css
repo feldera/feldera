@@ -64,7 +64,9 @@
   fill: none;
   stroke: var(--lin-edge);
   stroke-width: 1.25;
-  transition: opacity 0.15s;
+  transition:
+    opacity 0.15s,
+    d 0.38s cubic-bezier(0.2, 0.7, 0.2, 1);
 }
 .lin-edges path.is-lit {
   stroke: var(--lin-lit);

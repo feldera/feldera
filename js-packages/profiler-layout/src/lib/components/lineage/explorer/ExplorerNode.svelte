@@ -173,7 +173,7 @@
         'intermediate view'
       )}
     </span>
-    <!-- One mark for each view, in flow order. A hover lights the marks on the way. -->
+    <!-- One mark for each view, in flow order. A hover on a card lights the marks on the way. -->
     <svg
       class="lin-marks shrink-0"
       width={node.marks.width}
@@ -183,15 +183,12 @@
       {#each node.marks.marks as mark (mark.relation)}
         <rect
           class={lit?.has(mark.relation) ? 'is-lit' : ''}
-          data-relation-mark={mark.relation}
           x={mark.x}
           y={mark.y}
           width={mark.width}
           height={mark.height}
           rx={node.marks.radius}
-        >
-          <title>{graph.names[mark.relation]}</title>
-        </rect>
+        />
       {/each}
     </svg>
     <button

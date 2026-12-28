@@ -356,8 +356,8 @@ export const allScene = (model: LineageModel, selected: number | null): Scene =>
 }
 
 /**
- * The place of each relation on the graph of one focus. `focusScene` adds places and never moves one,
- * so the graph does not jump when it grows.
+ * The place of each relation on the graph of one focus. When the graph grows, the focus stays, and
+ * another relation moves only if a line would go backwards without the move.
  */
 export type Placement = Map<number, { level: number; y: number }>
 
@@ -392,6 +392,74 @@ const focusColumns = (model: LineageModel, options: FocusOptions): FocusColumns 
   }
 }
 
+/** What `start` reaches along the pairs, with `start`. */
+const walk = (pairs: [number, number][], start: number, direction: Direction) => {
+  const next = new Map<number, number[]>()
+  for (const [from, to] of pairs) {
+    const [key, value] = direction === 'down' ? [from, to] : [to, from]
+    if (!next.has(key)) {
+      next.set(key, [])
+    }
+    next.get(key)!.push(value)
+  }
+  const seen = new Set([start])
+  for (const relation of seen) {
+    for (const other of next.get(relation) ?? []) {
+      seen.add(other)
+    }
+  }
+  return seen
+}
+
+/** The relations on all ways along the pairs from one relation to another. */
+const between = (pairs: [number, number][], from: number, to: number) => {
+  const up = walk(pairs, to, 'up')
+  return new Set([...walk(pairs, from, 'down')].filter((relation) => up.has(relation)))
+}
+
+/**
+ * The relations that must move away from the focus, with their new level, so that each line goes from
+ * left to right. The line that closes a cycle still goes back.
+ */
+const forwardLevels = (
+  pairs: [number, number][],
+  visible: ReadonlySet<number>,
+  focus: number,
+  placement: Placement
+) => {
+  const ids = [...visible]
+  const indexOf = new Map(ids.map((id, i) => [id, i]))
+  const up: number[][] = ids.map(() => [])
+  for (const [from, to] of pairs) {
+    up[indexOf.get(to)!].push(indexOf.get(from)!)
+  }
+  const depths = flowDepth(ids.length, (i) => up[i])
+  const depth = (id: number) => depths[indexOf.get(id)!]
+  const forward = pairs.filter(([from, to]) => depth(from) < depth(to))
+  // A relation in a cycle with the focus is a source and a result, and stays on its side.
+  const results = walk(pairs, focus, 'down')
+  const home = placement.get(focus)!.level
+  const sources = new Set(
+    [...walk(pairs, focus, 'up')].filter(
+      (id) => id === focus || !results.has(id) || placement.get(id)!.level < home
+    )
+  )
+  const levels = new Map(ids.map((id) => [id, placement.get(id)!.level]))
+  // What the focus is built from moves left, nearest to the focus first.
+  for (const [from, to] of forward.toSorted((a, b) => depth(b[0]) - depth(a[0]))) {
+    if (sources.has(to) && sources.has(from) && from !== focus) {
+      levels.set(from, Math.min(levels.get(from)!, levels.get(to)! - 1))
+    }
+  }
+  // Everything else moves right.
+  for (const [from, to] of forward.toSorted((a, b) => depth(a[1]) - depth(b[1]))) {
+    if (!sources.has(to)) {
+      levels.set(to, Math.max(levels.get(to)!, levels.get(from)! + 1))
+    }
+  }
+  return [...levels].filter(([id, level]) => level !== placement.get(id)!.level)
+}
+
 /** One table or view with its columns, what it reads on the left, and what reads it on the right. */
 export const focusScene = (model: LineageModel, options: FocusOptions): Scene => {
   const { graph } = model
@@ -402,14 +470,11 @@ export const focusScene = (model: LineageModel, options: FocusOptions): Scene =>
   const visible = new Set([focus])
   const overflow = new Map<
     string,
-    { relation: number; direction: Direction; level: number; shown: number; total: number }
+    { relation: number; direction: Direction; shown: number; total: number }
   >()
 
-  // A new relation takes the free place nearest to its neighbor.
-  const place = (relation: number, level: number, wanted: number) => {
-    if (placement.has(relation)) {
-      return
-    }
+  /** Puts the relation in the free place of the level nearest to `wanted`. */
+  const put = (relation: number, level: number, wanted: number) => {
     const used = [...placement.values()].filter((p) => p.level === level).map((p) => p.y)
     for (let k = 0; ; k++) {
       const y = wanted + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * SIZE.pitch
@@ -417,6 +482,11 @@ export const focusScene = (model: LineageModel, options: FocusOptions): Scene =>
         placement.set(relation, { level, y })
         return
       }
+    }
+  }
+  const place = (relation: number, level: number, wanted: number) => {
+    if (!placement.has(relation)) {
+      put(relation, level, wanted)
     }
   }
   const nextLevel = (relation: number, direction: Direction) =>
@@ -434,7 +504,7 @@ export const focusScene = (model: LineageModel, options: FocusOptions): Scene =>
       visible.add(other)
     })
     if (shown.length < all.length) {
-      overflow.set(key, { relation, direction, level, shown: shown.length, total: all.length })
+      overflow.set(key, { relation, direction, shown: shown.length, total: all.length })
     }
   }
   expand(focus, 'up')
@@ -456,6 +526,11 @@ export const focusScene = (model: LineageModel, options: FocusOptions): Scene =>
     }
   }
 
+  const pairs = pairsAmong(model, [...visible])
+  for (const [relation, level] of forwardLevels(pairs, visible, focus, placement)) {
+    put(relation, level, placement.get(relation)!.y)
+  }
+
   const home = placement.get(focus)!
   const columns = focusColumns(model, options)
   const extraRows = (columns.hasFilter ? 1 : 0) + (columns.hiddenCount ? 1 : 0)
@@ -463,12 +538,12 @@ export const focusScene = (model: LineageModel, options: FocusOptions): Scene =>
   const xOf = (level: number) => level * (SIZE.cardWidth + SIZE.layerGap)
   const route =
     selected === null ? null : routeBetween(graph, focus, selected, (r) => visible.has(r))
-  const onRoute = new Set(
-    route?.path.slice(1).map((relation, k) => {
-      const before = route.path[k]
-      return route.direction === 'up' ? `${relation}:${before}` : `${before}:${relation}`
-    })
-  )
+  // Every way between the two, not only the shortest one.
+  const onRoute = !route
+    ? new Set<number>()
+    : route.direction === 'up'
+      ? between(pairs, selected!, focus)
+      : between(pairs, focus, selected!)
   const cards = new Map<number, RelationNode>()
   for (const relation of visible) {
     const { level, y } = placement.get(relation)!
@@ -488,7 +563,7 @@ export const focusScene = (model: LineageModel, options: FocusOptions): Scene =>
         xOf(level),
         // Relations under the focus move down to make room for its columns.
         y + (level === home.level && y > home.y ? columnsHeight : 0),
-        relation === selected ? 'selected' : route?.path.includes(relation) ? 'lit' : 'base'
+        relation === selected ? 'selected' : onRoute.has(relation) ? 'lit' : 'base'
       ),
       ...(direction && (isOpen || hiddenCount)
         ? { expand: { direction, isOpen, hiddenCount } }
@@ -497,13 +572,17 @@ export const focusScene = (model: LineageModel, options: FocusOptions): Scene =>
     })
   }
   const nodes: SceneNode[] = [...cards.values()]
-  for (const [key, { relation, direction, level, shown, total }] of overflow) {
-    const x = xOf(level)
-    const bottom = Math.max(...nodes.filter((n) => n.x === x).map((n) => n.y + n.height))
+  for (const [key, { relation, direction, shown, total }] of overflow) {
+    const x = xOf(nextLevel(relation, direction))
+    const column = nodes.filter((n) => n.x === x)
+    const bottom = column.length
+      ? Math.max(...column.map((n) => n.y + n.height))
+      : cards.get(relation)!.y - 12
     nodes.push(...moreNode(key, x, bottom + 12, shown, total, { relation, direction }))
   }
-  const edges = pairsAmong(model, [...visible]).map(([from, to]) => {
-    const isLit = selected === null ? from === focus || to === focus : onRoute.has(`${from}:${to}`)
+  const edges = pairs.map(([from, to]) => {
+    const isLit =
+      selected === null ? from === focus || to === focus : onRoute.has(from) && onRoute.has(to)
     return edgeBetween(cards.get(from)!, cards.get(to)!, isLit ? 'lit' : 'base')
   })
   return { nodes, edges, hasHover: false }

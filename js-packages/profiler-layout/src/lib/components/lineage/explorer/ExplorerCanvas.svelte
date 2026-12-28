@@ -11,6 +11,7 @@
 <script lang="ts">
   import { type Snippet, untrack } from 'svelte'
   import { prefersReducedMotion } from 'svelte/motion'
+  import { wheelZoomFactor } from 'virtual-flow'
   import { connected } from '../../../functions/lineage/explorer/model'
   import {
     READABLE_ZOOM,
@@ -293,6 +294,12 @@
     }
   }
 
+  // A pinch on a trackpad is a wheel event with `ctrlKey`, but with no key down.
+  let isControlDown = false
+  const onkey = (e: KeyboardEvent) => {
+    isControlDown = e.ctrlKey
+  }
+
   // Svelte cannot promise a listener that may stop the scroll of the page.
   $effect(() => {
     const element = canvas
@@ -301,13 +308,13 @@
     }
     const onwheel = (e: WheelEvent) => {
       e.preventDefault()
-      const pixels = e.deltaMode === 1 ? 33 : 1
-      if (e.ctrlKey || e.metaKey) {
-        const box = element.getBoundingClientRect()
-        const step = Math.max(-40, Math.min(40, e.deltaY * pixels))
-        zoomAt(2 ** (-step * 0.01), e.clientX - box.left, e.clientY - box.top, false)
+      const isSideways = Math.abs(e.deltaX) > Math.abs(e.deltaY)
+      if (isSideways || e.metaKey || (e.ctrlKey && isControlDown)) {
+        const pixels = (isSideways ? e.deltaX : e.deltaY) * (e.deltaMode === 1 ? 33 : 1)
+        moveTo({ ...view, x: view.x - pixels }, false)
       } else {
-        moveTo({ ...view, x: view.x - e.deltaX * pixels, y: view.y - e.deltaY * pixels }, false)
+        const box = element.getBoundingClientRect()
+        zoomAt(wheelZoomFactor(e), e.clientX - box.left, e.clientY - box.top, false)
       }
     }
     element.addEventListener('wheel', onwheel, { passive: false })
@@ -315,15 +322,20 @@
   })
 
   const onpointerover = (e: PointerEvent) => {
-    const target = e.target as Element
-    const mark = target.closest('[data-relation-mark]')?.getAttribute('data-relation-mark')
-    const node = target.closest('[data-node-relation]')?.getAttribute('data-node-relation')
-    const relation = mark ?? node
-    hovered = relation == null || relation === '' ? null : Number(relation)
+    const node = (e.target as Element).closest('[data-node-relation]')
+    const relation = node?.getAttribute('data-node-relation')
+    hovered = relation ? Number(relation) : null
   }
 </script>
 
-<svelte:window {onpointermove} {onpointerup} onpointercancel={onpointerup} />
+<svelte:window
+  {onpointermove}
+  {onpointerup}
+  onpointercancel={onpointerup}
+  onkeydown={onkey}
+  onkeyup={onkey}
+  onblur={() => (isControlDown = false)}
+/>
 
 <!-- The nodes are buttons, so the keyboard does not need the handlers of the canvas. -->
 <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
