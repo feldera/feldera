@@ -992,6 +992,33 @@ public class WindowTests extends ScottBaseTests {
         }
     }
 
+    /** A window frame with EXCLUDE is rejected for all window functions */
+    @Test
+    public void issue8538() {
+        for (String call : List.of(
+                "FIRST_VALUE(x) OVER (ORDER BY x ROWS UNBOUNDED PRECEDING EXCLUDE CURRENT ROW)",
+                "LAST_VALUE(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES)",
+                "SUM(x) OVER (PARTITION BY g ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)",
+                "SUM(x) OVER (ORDER BY x RANGE UNBOUNDED PRECEDING EXCLUDE GROUP)"))
+            this.statementsFailingInCompilation(
+                    "CREATE TABLE t (g INT, x INT); CREATE VIEW v AS SELECT " + call + " FROM t;",
+                    "Not yet implemented: EXCLUDE in OVER");
+
+        // EXCLUDE NO OTHERS is the default.  Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (g INT, x INT);
+                CREATE VIEW v AS SELECT g, x,
+                    FIRST_VALUE(x) OVER (PARTITION BY g ORDER BY x ROWS UNBOUNDED PRECEDING EXCLUDE NO OTHERS) AS f,
+                    SUM(x) OVER (PARTITION BY g ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE NO OTHERS) AS s
+                FROM t;""");
+        ccs.step("INSERT INTO t VALUES (1, 10), (1, 20), (2, 5);", """
+                 g | x  | f  | s  | weight
+                --------------------------
+                 1 | 10 | 10 | 30 | 1
+                 1 | 20 | 10 | 30 | 1
+                 2 | 5  | 5  | 5  | 1""");
+    }
+
     /** RANK and DENSE_RANK are 1 for each row when their ORDER BY keys are constant in each partition. */
     @Test
     public void issue7677() {

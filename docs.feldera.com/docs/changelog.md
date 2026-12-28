@@ -35,6 +35,10 @@ Source edition can be found on github.
 - Behavior change (SQL): `BROUND` of a `REAL` or `DOUBLE` value is an error;
   it ignored the fraction of the value. Cast the value to `DECIMAL` first.
 
+- Behavior change (SQL): a window frame with `EXCLUDE` is an error for all
+  window functions. `FIRST_VALUE`, `LAST_VALUE`, and aggregates over a whole
+  partition ignored the clause. `EXCLUDE NO OTHERS`, the default, is accepted.
+
 ## v0.401.0
 
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and

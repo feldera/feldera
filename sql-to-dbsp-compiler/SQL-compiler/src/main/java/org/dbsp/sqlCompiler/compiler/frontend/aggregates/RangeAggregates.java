@@ -4,7 +4,6 @@ import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.Window;
 import org.apache.calcite.rex.RexWindowBound;
-import org.apache.calcite.rex.RexWindowExclusion;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.util.ImmutableBitSet;
 import org.dbsp.sqlCompiler.circuit.annotation.NoChain;
@@ -88,8 +87,6 @@ public class RangeAggregates extends WindowAggregates {
             throw new CompilationError("Missing ORDER BY in OVER", object);
         if (orderKeys.size() > 1)
             throw new UnimplementedException("ORDER BY in OVER requires exactly 1 column", 457, object);
-        if (group.exclude != RexWindowExclusion.EXCLUDE_NO_OTHER)
-            throw new UnimplementedException("EXCLUDE BY in OVER", 457, object);
 
         this.collation = orderKeys.get(0);
         this.orderColumnIndex = this.collation.getFieldIndex();

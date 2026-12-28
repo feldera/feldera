@@ -6,7 +6,6 @@ import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexUtil;
-import org.apache.calcite.rex.RexWindowExclusion;
 import org.apache.calcite.sql.SqlKind;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDeindexOperator;
@@ -47,8 +46,6 @@ public class LeadLagAggregates extends WindowAggregates {
     protected LeadLagAggregates(CalciteToDBSPCompiler compiler, Window window,
                                 Window.Group group, int windowFieldIndex) {
         super(compiler, window, group, windowFieldIndex);
-        if (group.exclude != RexWindowExclusion.EXCLUDE_NO_OTHER)
-            throw new UnimplementedException("EXCLUDE in OVER", 457, node);
     }
 
     /** The constant expression that a window argument refers to, or null.
