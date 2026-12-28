@@ -50,13 +50,18 @@
     pipeline,
     metrics,
     deleted = false,
-    unsavedChanges = false
+    unsavedChanges = false,
+    revealConnectors,
+    onConnectorsRevealed
   }: {
     pipeline: { current: ExtendedPipeline }
     metrics: { current: PipelineMetrics }
     deleted?: boolean
     /** Unsaved code changes; the Start button below waits for them to be saved. */
     unsavedChanges?: boolean
+    /** Connectors to bring into view, by endpoint name. */
+    revealConnectors?: string[]
+    onConnectorsRevealed?: () => void
   } = $props()
 
   const global = $derived(metrics.current.global)
@@ -416,7 +421,12 @@
           </div>
           {#if metrics.current.views.size || metrics.current.tables.size}
             <div class="flex flex-wrap gap-4">
-              <ConnectorMetricsTables {metrics} onConnectorSelect={handleConnectorSelect} />
+              <ConnectorMetricsTables
+                {metrics}
+                onConnectorSelect={handleConnectorSelect}
+                reveal={revealConnectors}
+                onRevealed={onConnectorsRevealed}
+              />
             </div>
           {/if}
         </div>

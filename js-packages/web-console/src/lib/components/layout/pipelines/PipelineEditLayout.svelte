@@ -22,6 +22,7 @@
   import ReviewPipelineChanges from '#lib/components/pipelines/editor/ReviewPipelineChangesDialog.svelte'
   import * as TabPerformance from '#lib/components/pipelines/editor/TabPerformance.svelte'
   import PipelineList from '#lib/components/pipelines/List.svelte'
+  import ConnectorProblemsChip from '#lib/components/pipelines/list/ConnectorProblemsChip.svelte'
   import PipelineStatus from '#lib/components/pipelines/list/PipelineStatus.svelte'
   import PipelineTransactionStatus from '#lib/components/pipelines/list/PipelineTransactionStatus.svelte'
   import { useAdaptiveDrawer } from '#lib/compositions/layout/useAdaptiveDrawer.svelte.ts'
@@ -181,6 +182,21 @@
   let unsavedChanges = $state(false)
   let currentInteractionTab: string | null = $state(null)
 
+  // Connectors that the Runtime tab brings into view. The request waits until the tab has the
+  // connector statistics, and ends early if the user leaves the pipeline or the tab.
+  let connectorsToReveal = $state<{ pipelineId: string; connectors: string[] } | null>(null)
+  $effect(() => {
+    if (
+      connectorsToReveal &&
+      (deleted ||
+        connectorsToReveal.pipelineId !== pipelineThumb?.id ||
+        !showMonitoringPanel.value ||
+        currentMonitoringTab !== TabPerformance.id)
+    ) {
+      connectorsToReveal = null
+    }
+  })
+
   const monitoringTabSwitchTo = async () => {
     if (currentMonitoringTab === 'Errors') {
       currentMonitoringTab = 'Performance'
@@ -298,6 +314,16 @@
             status={pipelineThumb.status}
             {deleted}
           ></PipelineStatus>
+          {#if !deleted}
+            <ConnectorProblemsChip
+              pipeline={pipelineThumb}
+              onSelect={(connectors) => {
+                showMonitoringPanel.value = true
+                currentMonitoringTab = TabPerformance.id
+                connectorsToReveal = { pipelineId: pipelineThumb.id, connectors }
+              }}
+            ></ConnectorProblemsChip>
+          {/if}
         {/if}
         {#if metrics.current}
           <PipelineTransactionStatus
@@ -461,6 +487,10 @@
                   hiddenTabs={singleton(currentInteractionTab)}
                   bind:currentTab={currentMonitoringTab}
                   {unsavedChanges}
+                  revealConnectors={connectorsToReveal?.pipelineId === pipeline.current.id
+                    ? connectorsToReveal.connectors
+                    : undefined}
+                  onConnectorsRevealed={() => (connectorsToReveal = null)}
                 ></MonitoringPanel>
               {/key}
             {:else}
