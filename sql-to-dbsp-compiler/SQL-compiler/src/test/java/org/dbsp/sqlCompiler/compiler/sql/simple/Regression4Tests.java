@@ -814,4 +814,45 @@ public class Regression4Tests extends SqlIoTest {
                   2 | 11 |   |   |   |    | 1
                   3 |    |   |   |   |    | 1"""));
     }
+
+    /** Read a field of a ROW built by the query */
+    @Test
+    public void issue8567() {
+        // Validated on DuckDB
+        var ccs = this.getCCS("""
+                CREATE TYPE s AS (a INT, b INT);
+                CREATE TABLE t (id INT, i INT, j INT NOT NULL, k VARCHAR);
+                CREATE LOCAL VIEW l AS SELECT id, CAST(ROW(i, j) AS ROW(a INT, b INT)) AS r FROM t;
+                CREATE VIEW one AS SELECT ROW(i, j)[1] AS a FROM t;
+                CREATE VIEW many AS SELECT id, l.r.b AS b FROM l;
+                CREATE VIEW udt AS SELECT id, CAST(ROW(k, i) AS s).b AS b,
+                CAST(ROW(ROW(i, j), k) AS ROW(p ROW(a INT, b INT), q VARCHAR)).p.b AS n FROM t;
+                CREATE VIEW filtered AS SELECT id FROM t WHERE ROW(i, j)[2] > 5;
+                CREATE VIEW joined AS SELECT x.id, ROW(x.j, y.k)[2] AS k
+                FROM t x JOIN t y ON ROW(x.i, x.k)[1] = ROW(y.j, y.k)[1];""");
+        ccs.stepMultiView("INSERT INTO t VALUES (1, 6, 2, '3'), (2, NULL, 6, '4'), (3, 2, 7, NULL);", Map.of("one", """
+                 a | weight
+                ------------
+                 6 | 1
+                   | 1
+                 2 | 1""", "many", """
+                 id | b | weight
+                -----------------
+                  1 | 2 | 1
+                  2 | 6 | 1
+                  3 | 7 | 1""", "udt", """
+                 id | b | n | weight
+                ---------------------
+                  1 | 6 | 2 | 1
+                  2 |   | 6 | 1
+                  3 | 2 | 7 | 1""", "filtered", """
+                 id | weight
+                -------------
+                  2 | 1
+                  3 | 1""", "joined", """
+                 id | k | weight
+                -----------------
+                  1 | 4| 1
+                  3 | 3| 1"""));
+    }
 }

@@ -58,7 +58,6 @@ import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTupleBase;
 import org.dbsp.util.Utilities;
 
-import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -332,15 +331,12 @@ public class FindUsedFields extends SymbolicInterpreter<IUsedFields> {
 
     @Override
     public void postorder(DBSPBaseTupleExpression expression) {
-        List<IUsedFields> fields = new ArrayList<>();
-        if (expression.fields != null) {
+        // A tuple uses the fields used by all its components
+        Set<IUsedFields> all = new HashSet<>();
+        if (expression.fields != null)
             for (DBSPExpression e : expression.fields)
-                fields.add(this.get(e));
-            IUsedFields tuple = new TupleOfFields(fields);
-            this.set(expression, tuple);
-        } else {
-            this.set(expression, FieldSet.EMPTY);
-        }
+                all.add(this.get(e));
+        this.set(expression, FieldSet.union(all));
     }
 
     @Override
