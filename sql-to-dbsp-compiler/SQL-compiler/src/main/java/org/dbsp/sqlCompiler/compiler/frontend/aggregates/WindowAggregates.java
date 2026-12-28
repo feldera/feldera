@@ -3,6 +3,7 @@ package org.dbsp.sqlCompiler.compiler.frontend.aggregates;
 import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.Window;
 import org.apache.calcite.rex.RexLiteral;
+import org.apache.calcite.rex.RexWindowExclusion;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDeindexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
@@ -167,6 +168,8 @@ public abstract class WindowAggregates implements ICastable {
 
     public static WindowAggregates newGroup(CalciteToDBSPCompiler compiler, Window window, Window.Group group,
                                             int windowFieldIndex, AggregateCall call) {
+        if (group.exclude != RexWindowExclusion.EXCLUDE_NO_OTHER)
+            throw new UnimplementedException("EXCLUDE in OVER", 457, CalciteObject.create(call.getParserPosition()));
         WindowAggregates result = switch (call.getAggregation().getKind()) {
             case RANK, DENSE_RANK, ROW_NUMBER -> new RankAggregate(
                 compiler, window, group, windowFieldIndex, call);
