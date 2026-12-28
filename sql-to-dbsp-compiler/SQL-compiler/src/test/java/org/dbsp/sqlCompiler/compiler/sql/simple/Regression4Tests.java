@@ -286,6 +286,29 @@ public class Regression4Tests extends SqlIoTest {
                 NULL                       | 2024-05-17 UTC |NULL        | 1""");
     }
 
+    /** SAFE_CAST and CAST of the same text */
+    @Test
+    public void issue8581Guard() {
+        // Validated on DuckDB, using TRY_CAST
+        var ccs = this.getCCS("""
+                CREATE TABLE t (id INT, a VARCHAR);
+                CREATE VIEW v AS SELECT id,
+                CASE WHEN SAFE_CAST(a AS INT) IS NULL THEN -1 ELSE CAST(a AS INT) END AS i,
+                CASE WHEN SAFE_CAST(a AS DATE) IS NULL THEN DATE '2000-01-01' ELSE CAST(a AS DATE) END AS d,
+                CASE WHEN SAFE_CAST(a AS TIME) IS NULL THEN TIME '00:00:00' ELSE CAST(a AS TIME) END AS t,
+                CASE WHEN SAFE_CAST(a AS TIMESTAMP) IS NULL THEN TIMESTAMP '2000-01-01 00:00:00'
+                ELSE CAST(a AS TIMESTAMP) END AS s FROM t;""");
+        ccs.step("""
+                INSERT INTO t VALUES (1, '12'), (2, 'x'), (3, NULL), (4, '2024-05-06'), (5, '10:20:30');""", """
+                 id | i  | d          | t        | s                   | weight
+                ---------------------------------------------------------------
+                  1 | 12 | 2000-01-01 | 00:00:00 | 2000-01-01 00:00:00 | 1
+                  2 | -1 | 2000-01-01 | 00:00:00 | 2000-01-01 00:00:00 | 1
+                  3 | -1 | 2000-01-01 | 00:00:00 | 2000-01-01 00:00:00 | 1
+                  4 | -1 | 2024-05-06 | 00:00:00 | 2024-05-06 00:00:00 | 1
+                  5 | -1 | 2000-01-01 | 10:20:30 | 2000-01-01 00:00:00 | 1""");
+    }
+
     /** SIGN of a DECIMAL type that cannot hold 1 */
     @Test
     public void issue8578() {
