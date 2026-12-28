@@ -117,6 +117,40 @@ const TIME_FORMATS: &[&str] = &[
 ];
 const OFFSET_FORMATS: &[&str] = &["", "%z", " %:z", "%#z", " %z"];
 
+/// The specifiers of 2015-06-30 23:59:59 UTC, the second before a leap second. The first text of
+/// each is right, and the others conflict with it or are out of range.
+const FIELDS: &[(&str, &[&str])] = &[
+    ("%Y", &["2015", "2016", "-5", "+262143", "+99999999999"]),
+    ("%C", &["20", "19"]),
+    ("%y", &["15", "70", "95"]),
+    ("%G", &["2015", "2014", "-5"]),
+    ("%g", &["15", "14", "95"]),
+    ("%q", &["2", "3", "5"]),
+    ("%m", &["06", "02", "13"]),
+    ("%d", &["30", "31", "32"]),
+    ("%j", &["181", "366", "000"]),
+    ("%U", &["26", "00", "53", "54"]),
+    ("%W", &["26", "00", "53"]),
+    ("%V", &["27", "53", "00"]),
+    ("%a", &["Tue", "Sun"]),
+    ("%H", &["23", "00", "24"]),
+    ("%I", &["11", "12", "13"]),
+    ("%p", &["PM", "AM"]),
+    ("%M", &["59", "00", "60"]),
+    ("%S", &["59", "60", "00", "61"]),
+    ("%f", &["5", "999999999"]),
+    (
+        "%s",
+        &[
+            "1435708799",
+            "1435708800",
+            "1435708798",
+            "9223372036854775807",
+        ],
+    ),
+    ("%z", &["+0000", "-0930", "+9900", "+0060"]),
+];
+
 fn our_date(date: NaiveDate) -> Date {
     Date::new(date.year(), date.month(), date.day()).unwrap()
 }
@@ -242,6 +276,33 @@ fn edits() -> impl Strategy<Value = Vec<Edit>> {
         character,
     });
     prop::collection::vec(edit, 1..=2)
+}
+
+/// A text and its format: a part of a date and time, and some more [`FIELDS`]. Half of the texts
+/// are right, so that some of them parse.
+fn fields_and_format() -> impl Strategy<Value = (String, String)> {
+    let part = select(vec![
+        "",
+        "%Y %m %d",
+        "%Y %j",
+        "%G %V %a",
+        "%H %M",
+        "%H %M %S",
+        "%Y %m %d %H %M %S",
+    ]);
+    (part, prop::sample::subsequence(FIELDS, 1..=4)).prop_flat_map(|(part, others)| {
+        FIELDS
+            .iter()
+            .filter(|field| part.contains(field.0) || others.contains(field))
+            .map(|&(specifier, texts)| {
+                (prop_oneof![Just(texts[0]), select(texts)], Just(specifier))
+            })
+            .collect::<Vec<_>>()
+            .prop_map(|fields| {
+                let (texts, specifiers): (Vec<_>, Vec<_>) = fields.into_iter().unzip();
+                (texts.join(" "), specifiers.join(" "))
+            })
+    })
 }
 
 fn edited(text: &str, edits: &[Edit]) -> String {
@@ -480,6 +541,17 @@ proptest! {
     }
 }
 
+proptest! {
+    // A case is cheap, and only some of them have two fields that conflict.
+    #![proptest_config(ProptestConfig { cases: config().cases * 8, ..config() })]
+
+    /// Fields that agree, conflict, are missing or are out of range.
+    #[test]
+    fn fields_match_chrono((text, format) in fields_and_format()) {
+        parses_like_chrono(&text, &format)?;
+    }
+}
+
 #[test]
 fn dates_that_do_not_exist() {
     assert_eq!(our_date(NaiveDate::MIN), Date::MIN);
@@ -625,10 +697,17 @@ struct Chrono {
 #[test]
 fn leap_seconds_with_an_epoch_match_chrono() -> Result<(), TestCaseError> {
     for epoch_seconds in 1_435_708_798..=1_435_708_801 {
-        let text = format!("2015-06-30 23:59:60 {epoch_seconds}");
-        parses_like_chrono(&text, "%F %T %s")?;
+        parses_like_chrono(&format!("2015-06-30 23:59:60 {epoch_seconds}"), "%F %T %s")?;
+        parses_like_chrono(&format!("60 {epoch_seconds}"), "%S %s")?;
     }
     Ok(())
+}
+
+/// The year -5 is not a year 95 of any century.
+#[test]
+fn two_digits_of_a_year_before_0_match_chrono() -> Result<(), TestCaseError> {
+    parses_like_chrono("-5 27 Tue 95", "%G %V %a %y")?;
+    parses_like_chrono("-5 06 30 95", "%Y %m %d %g")
 }
 
 #[test]
