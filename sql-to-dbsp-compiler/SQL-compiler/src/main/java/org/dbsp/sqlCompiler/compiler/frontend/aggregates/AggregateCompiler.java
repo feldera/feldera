@@ -232,7 +232,48 @@ public class AggregateCompiler implements ICompilerComponent {
         return this.v.deref().field(this.filterArgument);
     }
 
+    /** BIT_AND, BIT_OR, and BIT_XOR of binary values: folds the values into {@code BinaryBits}.
+     * Values of different lengths are an error only in the post-processing, because the semigroup
+     * can also combine rows that no window frame contains together. */
+    IAggregate doBinaryBitOp(SqlKind kind) {
+        DBSPTypeUser bitsType = new DBSPTypeUser(this.node, USER, "BinaryBits", false);
+        DBSPExpression zero = defaultOf(bitsType);
+
+        // increment = |b, v, w| if filter(v) && !v.is_null() { b.and(v.field) } else { b }
+        DBSPVariablePath bits = bitsType.var();
+        DBSPExpression value = this.getAggregatedValue()
+                .unwrapIfNullable(this.node, "Aggregated value should not be NULL")
+                .applyCloneIfNeeded();
+        DBSPExpression add = switch (kind) {
+            case BIT_AND -> new DBSPApplyMethodExpression(this.node, "and", bitsType, bits, value);
+            case BIT_OR -> new DBSPApplyMethodExpression(this.node, "or", bitsType, bits, value);
+            case BIT_XOR -> new DBSPApplyMethodExpression(this.node, "xor", bitsType, bits, value, this.compiler.weightVar);
+            default -> throw new UnimplementedException("Aggregation function not yet implemented", this.node);
+        };
+        DBSPExpression increment = new DBSPIfExpression(
+                this.node, this.combinedFilter(), add, bits.applyCloneIfNeeded());
+
+        // post = |b| b.result()
+        DBSPVariablePath postVar = bitsType.var();
+        DBSPClosureExpression post = new DBSPApplyMethodExpression(
+                this.node, "result", this.nullableResultType, postVar).closure(postVar);
+        DBSPExpression postZero = DBSPLiteral.none(this.nullableResultType);
+
+        String semigroupName = switch (kind) {
+            case BIT_AND -> "BinaryAndSemigroup";
+            case BIT_OR -> "BinaryOrSemigroup";
+            default -> "BinaryXorSemigroup";
+        };
+        DBSPTypeUser semigroup = new DBSPTypeUser(this.node, SEMIGROUP, semigroupName, false);
+        return new NonLinearAggregate(
+                this.node, zero, this.makeRowClosure(increment, bits), post, postZero, semigroup);
+    }
+
     void processBitOp(SqlBitOpAggFunction function) {
+        if (this.getAggregatedValueType().is(DBSPTypeBinary.class)) {
+            this.setResult(this.doBinaryBitOp(function.getKind()));
+            return;
+        }
         DBSPExpression zero = DBSPLiteral.none(this.nullableResultType);
         DBSPExpression increment;
         DBSPExpression aggregatedValue = this.getAggregatedValue();
@@ -253,9 +294,7 @@ public class AggregateCompiler implements ICompilerComponent {
 
         if (opcode == DBSPOpcode.AGG_XOR) {
             // This function returns if (w % 2 == 0) { 0 } else { aggregateValue }
-            String helper = aggregatedValue.getType().is(DBSPTypeBinary.class) ?
-                    "right_xor_weigh_bytes" : "right_xor_weigh";
-            helper += aggregatedValue.getType().nullableSuffix();
+            String helper = "right_xor_weigh" + aggregatedValue.getType().nullableSuffix();
             aggregatedValue = new DBSPApplyExpression(this.node, helper,
                     aggregatedValue.getType(), aggregatedValue.applyCloneIfNeeded(), this.compiler.weightVar);
         }

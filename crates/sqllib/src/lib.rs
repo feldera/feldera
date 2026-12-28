@@ -9,6 +9,9 @@ pub use array::*;
 pub mod binary;
 pub use binary::*;
 #[doc(hidden)]
+pub mod binary_bits;
+pub use binary_bits::*;
+#[doc(hidden)]
 pub mod boolean;
 pub use boolean::*;
 #[doc(hidden)]
@@ -1366,19 +1369,6 @@ impl<T: PrimInt> BitAggregate for T {
     }
     fn bit_xor(&self, other: &Self) -> Self {
         *self ^ *other
-    }
-}
-
-#[doc(hidden)]
-impl BitAggregate for ByteArray {
-    fn bit_and(&self, other: &Self) -> Self {
-        self.and(other)
-    }
-    fn bit_or(&self, other: &Self) -> Self {
-        self.or(other)
-    }
-    fn bit_xor(&self, other: &Self) -> Self {
-        self.xor(other)
     }
 }
 

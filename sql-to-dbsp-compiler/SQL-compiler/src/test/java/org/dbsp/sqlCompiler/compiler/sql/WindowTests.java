@@ -9,6 +9,7 @@ import org.junit.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 public class WindowTests extends ScottBaseTests {
     record PermutationTest(
@@ -938,6 +939,57 @@ public class WindowTests extends ScottBaseTests {
                  2 | 12 | 12 | 12
                  3 | 00 | 33 | 33
                  4 | 20 | 31 | 11""");
+    }
+
+    /** Bitwise aggregates of binary values whose lengths differ only between frames */
+    @Test
+    public void issue8580() {
+        // Validated on Postgres, using bit strings
+        var ccs = this.getCCS("""
+                CREATE TABLE t (g INT, x VARBINARY, n INT NOT NULL);
+                CREATE VIEW with_current AS
+                SELECT g, n, TO_HEX(BIT_AND(x) OVER w) AS a, TO_HEX(BIT_OR(x) OVER w) AS o, TO_HEX(BIT_XOR(x) OVER w) AS x
+                FROM t WHERE g = 1
+                WINDOW w AS (PARTITION BY g ORDER BY n RANGE BETWEEN 1 PRECEDING AND CURRENT ROW);
+                -- No frame contains the rows of g = 2, which have the same n
+                CREATE VIEW before_current AS
+                SELECT g, n, TO_HEX(BIT_AND(x) OVER w) AS a, TO_HEX(BIT_OR(x) OVER w) AS o, TO_HEX(BIT_XOR(x) OVER w) AS x
+                FROM t
+                WINDOW w AS (PARTITION BY g ORDER BY n RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING);""").withStringTrim();
+        ccs.stepMultiView("""
+                INSERT INTO t VALUES (1, x'03', 0), (1, x'06', 1), (1, NULL, 2), (1, x'0305', 5), (1, x'0604', 6), (1, x'07', 9),
+                (2, x'01', 3), (2, x'0102', 3);""", Map.of("with_current", """
+                 g | n | a    | o    | x    | weight
+                -------------------------------------
+                 1 | 0 | 03   | 03   | 03   | 1
+                 1 | 1 | 02   | 07   | 05   | 1
+                 1 | 2 | 06   | 06   | 06   | 1
+                 1 | 5 | 0305 | 0305 | 0305 | 1
+                 1 | 6 | 0204 | 0705 | 0501 | 1
+                 1 | 9 | 07   | 07   | 07   | 1""", "before_current", """
+                 g | n | a    | o    | x    | weight
+                -------------------------------------
+                 1 | 0 |NULL  |NULL  |NULL  | 1
+                 1 | 1 | 03   | 03   | 03   | 1
+                 1 | 2 | 02   | 07   | 05   | 1
+                 1 | 5 |NULL  |NULL  |NULL  | 1
+                 1 | 6 | 0305 | 0305 | 0305 | 1
+                 1 | 9 |NULL  |NULL  |NULL  | 1
+                 2 | 3 |NULL  |NULL  |NULL  | 2"""));
+    }
+
+    /** Bitwise aggregates of binary values with different lengths in one group or in one frame fail */
+    @Test
+    public void binaryLengths() {
+        for (String query : List.of(
+                "SELECT BIT_AND(x) FROM t",
+                "SELECT BIT_OR(x) OVER (ORDER BY n RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t")) {
+            DBSPCompiler compiler = this.testCompiler();
+            compiler.submitStatementsForCompilation(
+                    "CREATE TABLE t (x VARBINARY, n INT NOT NULL); CREATE VIEW v AS " + query);
+            this.runtimeFail(compiler, "INSERT INTO t VALUES (x'01', 0), (x'0102', 1);",
+                    "Cannot operate on BINARY objects of different sizes 1 and 2");
+        }
     }
 
     /** RANK and DENSE_RANK are 1 for each row when their ORDER BY keys are constant in each partition. */
