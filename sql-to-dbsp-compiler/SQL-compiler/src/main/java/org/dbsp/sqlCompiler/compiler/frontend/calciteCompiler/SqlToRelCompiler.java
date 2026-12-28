@@ -930,7 +930,7 @@ public class SqlToRelCompiler implements IWritesLogs {
         public @org.checkerframework.checker.nullness.qual.Nullable SqlNode visit(SqlCall call) {
             SqlCall newCall = Objects.requireNonNull((SqlCall) super.visit(call));
             if (newCall.getOperator().kind == SqlKind.SAFE_CAST) {
-                return SqlSafeCastFunction.INSTANCE.createCall(call.getParserPosition(), call.getOperandList());
+                return SqlSafeCastFunction.INSTANCE.createCall(newCall.getParserPosition(), newCall.getOperandList());
             }
             return newCall;
         }
