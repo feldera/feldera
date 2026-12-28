@@ -81,6 +81,12 @@ Source edition can be found on github.
   If a Postgres statement causes a lost transaction, `record` includes the
   server reason.
 
+- Behavior change (Redis output connector): the connector now keeps one
+  connection open and retries a failed batch, for about 2 minutes by default.
+  Before, the batch was lost at once.  While it retries, the pipeline can
+  stall.  The new settings `max_retries` and `timeout` control this.  See
+  [Connection and retries](/connectors/sinks/redis#connection-and-retries).
+
 ## v0.401.0
 
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and
