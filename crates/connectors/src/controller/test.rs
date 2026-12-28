@@ -6,7 +6,7 @@ use super::{
     stats::CompletionToken,
 };
 #[cfg(test)]
-use super::{IdleStepTimer, OutputEndpointControl, TimedPush};
+use super::{IdleStepTimer, OutputEndpointControl, ProcessedRecords, TimedPush};
 #[cfg(feature = "with-avro")]
 use crate::catalog::AvroStream;
 #[cfg(test)]
@@ -19,9 +19,10 @@ use crate::{
         OutputCollectionHandles,
     },
     engine::{
-        CheckpointCommitter, CircuitDriver, CircuitFactory, EngineCircuit, EngineMetrics,
-        EngineRuntime, FailureReporter, Initiators, JsonProfileChunks, NextOutput, OpenInput,
-        OpenTransaction, OutputBatch, OutputConnector, OutputSource, PipelineStorage,
+        Checkpoint, CheckpointCommitter, CheckpointSync, CircuitDriver, CircuitFactory,
+        EngineCircuit, EngineMetrics, EngineRuntime, FailureReporter, Initiators, JournalMode,
+        JsonProfileChunks, NextOutput, OpenInput, OpenStorageFn, OpenTransaction, OutputBatch,
+        OutputConnector, OutputSource, PipelineStorage, StepJournal, StoredStatus,
         TransactionCommitMetadata,
     },
     format::{LineSplitter, SpongeSplitter},
@@ -64,7 +65,7 @@ use feldera_types::memory_pressure::MemoryPressure;
 use feldera_types::serde_with_context::SqlSerdeConfig;
 use feldera_types::size::ConfigSize;
 use feldera_types::{
-    adapter_stats::{ConnectorHealth, ExternalOutputEndpointMetrics},
+    adapter_stats::{ConnectorHealth, ExternalOutputEndpointMetrics, TransactionStatus},
     checkpoint::CheckpointMetadata,
     config::{
         ConnectorConfig, DynamicConfig, DynamicResources, FormatConfig, FtModel,
@@ -2291,6 +2292,9 @@ struct RecordingDriver {
     /// The number of next steps that return while the commit goes on, as the steps of an
     /// engine whose commit outlasts a step do.
     unfinished_steps: Arc<AtomicUsize>,
+
+    /// Whether the driver says that the circuit holds the state of an earlier commit.
+    starts_with_contents: bool,
 }
 
 /// How long a step of a [`RecordingDriver`] waits before it returns while the commit goes on.
@@ -2312,10 +2316,19 @@ impl RecordingDriver {
         }
         Ok(())
     }
+
+    /// Returns `commit` for the engine's own driver, which gets it only if it
+    /// takes the controller's state: an engine that supplies the output of its
+    /// connectors can count what they sent by that state.
+    fn for_engine(
+        &self,
+        commit: Option<TransactionCommitMetadata>,
+    ) -> Option<TransactionCommitMetadata> {
+        commit.filter(|_| self.engine.takes_commit_state())
+    }
 }
 
-/// A call that the driver refuses is not recorded.  The engine's own driver
-/// takes no state.
+/// A call that the driver refuses is not recorded.
 impl CircuitDriver for RecordingDriver {
     fn transaction(
         &mut self,
@@ -2325,9 +2338,10 @@ impl CircuitDriver for RecordingDriver {
         self.refuse(commit.as_ref())?;
         self.record(DriverCall::Transaction(
             initiators.clone(),
-            commit.map(Box::new),
+            commit.clone().map(Box::new),
         ));
-        self.engine.transaction(initiators, None)
+        let commit = self.for_engine(commit);
+        self.engine.transaction(initiators, commit)
     }
 
     fn start_transaction(&mut self, initiators: &Initiators) -> Result<(), ControllerError> {
@@ -2340,12 +2354,17 @@ impl CircuitDriver for RecordingDriver {
         commit: Option<TransactionCommitMetadata>,
     ) -> Result<(), ControllerError> {
         self.refuse(commit.as_ref())?;
-        self.record(DriverCall::StartCommit(commit.map(Box::new)));
-        self.engine.start_commit_transaction(None)
+        self.record(DriverCall::StartCommit(commit.clone().map(Box::new)));
+        let commit = self.for_engine(commit);
+        self.engine.start_commit_transaction(commit)
     }
 
     fn takes_commit_state(&self) -> bool {
         self.takes_state
+    }
+
+    fn starts_with_contents(&self) -> bool {
+        self.starts_with_contents
     }
 
     fn open_transaction(&self) -> Option<OpenTransaction> {
@@ -2366,11 +2385,14 @@ impl CircuitDriver for RecordingDriver {
 
     /// A step that the commit outlasts waits a moment, and the count falls when it returns.
     fn step(&mut self, max_wait: Duration) -> Result<bool, ControllerError> {
-        let unfinished = self.unfinished_steps.load(Ordering::SeqCst);
-        if unfinished > 0 {
+        if self.unfinished_steps.load(Ordering::SeqCst) > 0 {
             sleep(UNFINISHED_STEP_WAIT.min(max_wait));
-            self.unfinished_steps
-                .store(unfinished - 1, Ordering::SeqCst);
+            // A test can end the commit while the step waits.
+            let _ = self.unfinished_steps.try_update(
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+                |unfinished| unfinished.checked_sub(1),
+            );
             return Ok(false);
         }
         self.engine.step(max_wait)
@@ -2657,6 +2679,7 @@ fn start_commit_state_test(
                     refuses,
                     open,
                     unfinished_steps: Arc::default(),
+                    starts_with_contents: false,
                 }),
                 runtime,
                 catalog,
@@ -2690,63 +2713,170 @@ fn open_transaction_input() -> (NamedTempFile, serde_json::Value) {
     (file, json!({ "offsets": { "start": 0, "end": held } }))
 }
 
-/// Starts a pipeline whose driver is a [`RecordingDriver`] that reports `open`, and whose
-/// input endpoint `file_in` reads the CSV file at `path`.
-///
-/// Returns the controller and the driver's calls.
-fn start_open_transaction_test(
-    engine: &dyn PipelineTestEngine,
-    open: OpenTransaction,
-    path: &Path,
-) -> (Controller, Arc<Mutex<Vec<DriverCall>>>) {
-    init_test_logger();
-    let config: PipelineConfig = serde_json::from_value(json!({
-        "name": "test",
-        "workers": 4,
-        "min_batch_size_records": 1,
-        "clock_resolution_usecs": null,
-        "inputs": {
-            "file_in": {
-                "stream": "test_input1",
-                "transport": { "name": "file_input", "config": { "path": path } },
-                "format": { "name": "csv" }
+/// How the pipeline of a test of an open transaction starts. Its driver is a
+/// [`RecordingDriver`], and its input endpoint `file_in` reads a CSV file.
+struct OpenTransactionTest<'a> {
+    /// The CSV file.
+    path: &'a Path,
+
+    /// The transaction that the driver says it resumed.
+    open: Option<OpenTransaction>,
+
+    /// The output endpoints.
+    outputs: serde_json::Value,
+
+    /// The number of next steps of the driver that a commit outlasts.
+    unfinished_steps: Arc<AtomicUsize>,
+
+    /// The directory of the pipeline's storage, for a pipeline that has any.
+    storage: Option<&'a TempDir>,
+
+    /// The state of the last transaction that an earlier run committed, which the storage
+    /// reports as the checkpoint to resume from.
+    last_commit: Option<Arc<Checkpoint>>,
+}
+
+impl<'a> OpenTransactionTest<'a> {
+    /// A pipeline that has committed nothing, with no output endpoints and no storage, whose
+    /// commits end in the step that starts them.
+    fn new(path: &'a Path, open: Option<OpenTransaction>) -> Self {
+        Self {
+            path,
+            open,
+            outputs: json!({}),
+            unfinished_steps: Arc::default(),
+            storage: None,
+            last_commit: None,
+        }
+    }
+
+    /// Starts the pipeline.
+    ///
+    /// Returns the controller and the driver's calls.
+    fn start(self, engine: &dyn PipelineTestEngine) -> (Controller, Arc<Mutex<Vec<DriverCall>>>) {
+        init_test_logger();
+        let mut config = json!({
+            "name": "test",
+            "workers": 4,
+            "clock_resolution_usecs": null,
+            "inputs": {
+                "file_in": {
+                    "stream": "test_input1",
+                    "transport": { "name": "file_input", "config": { "path": self.path } },
+                    "format": { "name": "csv" }
+                }
+            },
+            "outputs": self.outputs,
+        });
+        if let Some(storage) = self.storage {
+            for (setting, value) in commit_state_storage(storage).as_object().unwrap() {
+                config[setting] = value.clone();
             }
         }
-    }))
-    .unwrap();
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
-    let recording: CircuitFactory = Box::new({
-        let calls = calls.clone();
-        move |params| {
-            let EngineCircuit {
-                driver,
-                runtime,
-                catalog,
-            } = factory(params)?;
-            Ok(EngineCircuit {
-                driver: Box::new(RecordingDriver {
-                    engine: driver,
-                    calls,
-                    takes_state: true,
-                    refuses: false,
-                    open: Some(open),
-                    unfinished_steps: Arc::default(),
+        let config: PipelineConfig = serde_json::from_value(config).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+        let recording: CircuitFactory = Box::new({
+            let calls = calls.clone();
+            let starts_with_contents = self.last_commit.is_some();
+            move |params| {
+                let EngineCircuit {
+                    driver,
+                    runtime,
+                    catalog,
+                } = factory(params)?;
+                Ok(EngineCircuit {
+                    driver: Box::new(RecordingDriver {
+                        engine: driver,
+                        calls,
+                        takes_state: true,
+                        refuses: false,
+                        open: self.open,
+                        unfinished_steps: self.unfinished_steps,
+                        starts_with_contents,
+                    }),
+                    runtime,
+                    catalog,
+                })
+            }
+        });
+        let open_storage = engine.open_storage();
+        let last_commit = self.last_commit;
+        let open_after_commit: OpenStorageFn = Arc::new(move |config| {
+            let Some(storage) = open_storage(config)? else {
+                return Ok(None);
+            };
+            Ok(Some(match &last_commit {
+                Some(last_commit) => Arc::new(StorageAfterCommit {
+                    storage,
+                    last_commit: last_commit.clone(),
                 }),
-                runtime,
-                catalog,
-            })
-        }
-    });
-    let controller = Controller::with_test_config(
-        recording,
-        &engine.open_storage(),
-        &config,
-        Box::new(|e, _| panic!("error: {e}")),
-    )
-    .unwrap();
-    controller.start();
-    (controller, calls)
+                None => storage,
+            }))
+        });
+        let controller = Controller::with_test_config(
+            recording,
+            &open_after_commit,
+            &config,
+            Box::new(|e, _| panic!("error: {e}")),
+        )
+        .unwrap();
+        controller.start();
+        (controller, calls)
+    }
+}
+
+/// Storage whose checkpoint to resume from is `last_commit`, as the storage of an engine that
+/// keeps the state of each transaction reports the last one. The circuit starts empty.
+struct StorageAfterCommit {
+    storage: Arc<dyn PipelineStorage>,
+    last_commit: Arc<Checkpoint>,
+}
+
+impl PipelineStorage for StorageAfterCommit {
+    fn read_status(&self) -> Option<StoredStatus> {
+        self.storage.read_status()
+    }
+
+    fn write_status(&self, status: &StoredStatus) {
+        self.storage.write_status(status)
+    }
+
+    fn checkpoints(&self) -> Result<VecDeque<CheckpointMetadata>, ControllerError> {
+        self.storage.checkpoints()
+    }
+
+    fn gc_startup(&self) -> Result<(), ControllerError> {
+        self.storage.gc_startup()
+    }
+
+    fn latest_checkpoint(&self) -> Result<Option<Checkpoint>, ControllerError> {
+        Ok(Some((*self.last_commit).clone()))
+    }
+
+    fn checkpoint(&self, uuid: Uuid) -> Result<Checkpoint, ControllerError> {
+        self.storage.checkpoint(uuid)
+    }
+
+    fn open_journal(&self, mode: JournalMode<'_>) -> Result<Box<dyn StepJournal>, ControllerError> {
+        self.storage.open_journal(mode)
+    }
+
+    fn usage_bytes(&self) -> Option<i64> {
+        self.storage.usage_bytes()
+    }
+
+    fn local_path(&self) -> Option<&Path> {
+        self.storage.local_path()
+    }
+
+    fn sync(&self) -> Option<&dyn CheckpointSync> {
+        self.storage.sync()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.storage.as_any()
+    }
 }
 
 /// The calls among `calls` that decide what becomes of an open transaction.
@@ -2836,7 +2966,7 @@ pub fn an_open_transaction_resumes_its_inputs_after_what_it_holds(engine: &dyn P
         inputs: BTreeMap::from([("file_in".to_string(), input)]),
         ..OpenTransaction::default()
     };
-    let (controller, calls) = start_open_transaction_test(engine, open, file.path());
+    let (controller, calls) = OpenTransactionTest::new(file.path(), Some(open)).start(engine);
     let commit = commit_after_the_file(&controller, &calls, &file);
     // Three records that the transaction holds and three read after them; a reread of the
     // file would count nine.
@@ -2855,14 +2985,36 @@ pub fn an_open_transaction_resumes_its_inputs_after_what_it_holds(engine: &dyn P
         "{}",
         first.state.processed_records
     );
+    wait_until_complete(&controller, 6);
     controller.stop().unwrap();
 }
 
+/// Waits until the pipeline has processed all of its input to completion, which is `records`
+/// records with those of a transaction that the engine resumed.
+fn wait_until_complete(controller: &Controller, records: u64) {
+    let status = controller.status();
+    wait(|| status.pipeline_complete(), API_TRANSACTION_TIMEOUT_MS).unwrap_or_else(|()| {
+        panic!(
+            "the pipeline is not complete: {} records received, {} completed",
+            status.num_total_input_records(),
+            status.num_total_completed_records()
+        )
+    });
+    assert_eq!(
+        (
+            status.num_total_input_records(),
+            status.num_total_circuit_input_records(),
+            status.num_total_processed_records(),
+        ),
+        (records, records, records)
+    );
+}
+
 /// An engine holds an open transaction whose input had ended: the controller resumes it and
-/// commits it before its input endpoint starts, with the state that holds the transaction's
-/// input, and the endpoint then resumes after that input.
+/// commits it before it feeds the circuit any input, with the state that holds the
+/// transaction's input, and the input endpoint then resumes after that input.
 #[engine_test]
-pub fn an_open_transaction_whose_input_ended_commits_at_the_start(engine: &dyn PipelineTestEngine) {
+pub fn an_open_transaction_whose_input_ended_commits_first(engine: &dyn PipelineTestEngine) {
     let (file, held) = open_transaction_input();
     let input = OpenInput {
         position: Some(held.clone()),
@@ -2874,12 +3026,13 @@ pub fn an_open_transaction_whose_input_ended_commits_at_the_start(engine: &dyn P
         input_ended: true,
         ..OpenTransaction::default()
     };
-    let (controller, calls) = start_open_transaction_test(engine, open, file.path());
+    let (controller, calls) = OpenTransactionTest::new(file.path(), Some(open)).start(engine);
     {
         let calls = calls.lock().unwrap();
         let [
             DriverCall::Resume,
-            DriverCall::Transaction(begun, Some(resumed)),
+            DriverCall::Start(begun),
+            DriverCall::StartCommit(Some(resumed)),
             ..,
         ] = calls.as_slice()
         else {
@@ -2907,6 +3060,262 @@ pub fn an_open_transaction_whose_input_ended_commits_at_the_start(engine: &dyn P
     let commit = commit_after_the_file(&controller, &calls, &file);
     assert_eq!(commit.state.processed_records, 6);
     assert!(commit.state.transaction_number >= 2);
+    wait_until_complete(&controller, 6);
+    controller.stop().unwrap();
+}
+
+/// A pipeline that resumed a transaction after an earlier commit starts while the transaction
+/// still commits, whether the transaction's input had ended or the first step commits it. It
+/// is then in the state of a pipeline that never stopped: it counts on from the commit, the
+/// transaction's records are processed and not committed, ad hoc queries and checkpoints get
+/// the commit, the API can start the next transaction, and the output endpoints wait for the
+/// transaction's output. The rest follows when the transaction commits.
+#[engine_test(requires(Storage))]
+pub fn a_pipeline_starts_while_a_resumed_transaction_commits(engine: &dyn PipelineTestEngine) {
+    for input_ended in [true, false] {
+        let case = format!("input ended: {input_ended}");
+        // The earlier run commits the first three records of the file.
+        let (all, held) = open_transaction_input();
+        let lines = std::fs::read(all.path()).unwrap();
+        let committed_bytes = held["offsets"]["end"].as_u64().unwrap() as usize;
+        let file = NamedTempFile::new().unwrap();
+        file.as_file().write_all(&lines[..committed_bytes]).unwrap();
+        let earlier_storage = TempDir::new().unwrap();
+        let earlier = OpenTransactionTest {
+            storage: Some(&earlier_storage),
+            ..OpenTransactionTest::new(file.path(), None)
+        };
+        let (controller, calls) = earlier.start(engine);
+        let last = commit_after_the_file(&controller, &calls, &file).state;
+        controller.stop().unwrap();
+        assert_eq!(last.processed_records, 3, "{case}");
+        assert!(last.step > 0, "{case}");
+
+        // The transaction holds the other three, the last ones of the file.
+        file.as_file().write_all(&lines[committed_bytes..]).unwrap();
+        let position = json!({ "offsets": { "start": committed_bytes, "end": lines.len() } });
+        let input = OpenInput {
+            position: Some(position),
+            records: 3,
+            repeats: false,
+        };
+        let open = OpenTransaction {
+            inputs: BTreeMap::from([("file_in".to_string(), input)]),
+            input_ended,
+            ..OpenTransaction::default()
+        };
+        let output = |paused: bool| {
+            json!({
+                "stream": "test_output1",
+                "paused": paused,
+                "transport": { "name": "file_output", "config": { "path": "/dev/null" } },
+                "format": { "name": "csv" }
+            })
+        };
+        let unfinished_steps = Arc::new(AtomicUsize::new(usize::MAX));
+        let storage = TempDir::new().unwrap();
+        let test = OpenTransactionTest {
+            outputs: json!({ "sending": output(false), "paused": output(true) }),
+            unfinished_steps: unfinished_steps.clone(),
+            storage: Some(&storage),
+            last_commit: Some(last.clone()),
+            ..OpenTransactionTest::new(file.path(), Some(open))
+        };
+        // A start that waits for the commit returns once this thread lets the commit end, and
+        // then fails the test.
+        let (started, starts) = mpsc::channel::<()>();
+        let releases = thread::spawn({
+            let unfinished_steps = unfinished_steps.clone();
+            move || {
+                let timeout = Duration::from_millis(API_TRANSACTION_TIMEOUT_MS);
+                if starts.recv_timeout(timeout).is_err() {
+                    unfinished_steps.store(0, Ordering::SeqCst);
+                }
+            }
+        });
+        let (controller, calls) = test.start(engine);
+        let _ = started.send(());
+        releases.join().unwrap();
+
+        // The commit cannot end, so all of this holds during the commit.
+        let status = controller.status();
+        let metrics = &status.global_metrics;
+        assert!(controller.inner.transaction_commit_in_progress(), "{case}");
+        let number = last.transaction_number + 1;
+        assert_eq!(controller.inner.get_transaction_number(), number, "{case}");
+        assert_eq!(
+            (
+                status.num_total_input_records(),
+                status.num_total_circuit_input_records(),
+                status.num_total_processed_records(),
+                status.committed().total_processed_input_records,
+                status.num_total_completed_records(),
+            ),
+            (6, 6, 6, 3, 3),
+            "{case}"
+        );
+        assert!(metrics.total_initiated_steps() > last.step, "{case}");
+        assert_eq!(status.committed().total_processed_steps, last.step);
+        assert_eq!(metrics.total_completed_steps(), last.step, "{case}");
+        assert_eq!(*status.checkpoint_notifier.borrow(), last.step, "{case}");
+        assert_eq!(
+            status.completion_notifier.borrow().total_completed_steps,
+            last.step,
+            "{case}"
+        );
+        assert!(!status.pipeline_complete(), "{case}");
+        // The reported status shows a new transaction that commits the three records.
+        let reported = controller.api_status(false).global_metrics;
+        assert_eq!(
+            (
+                reported.transaction_status,
+                reported.transaction_id,
+                reported.transaction_records,
+            ),
+            (TransactionStatus::CommitInProgress, 1, Some(3)),
+            "{case}"
+        );
+        assert_eq!(count_rows(&controller, "test_output1"), 0, "{case}");
+        let (sender, receiver) = mpsc::channel();
+        controller.start_checkpoint(Box::new(move |result| sender.send(result).unwrap()));
+        let checkpoint = receiver
+            .recv_timeout(Duration::from_millis(API_TRANSACTION_TIMEOUT_MS))
+            .unwrap_or_else(|_| panic!("{case}: no answer to the checkpoint request"))
+            .unwrap();
+        assert_eq!(
+            (checkpoint.step, checkpoint.processed_records),
+            (last.step, 3),
+            "{case}"
+        );
+        let next = controller.start_transaction().unwrap();
+        assert!(
+            controller.inner.transaction_commit_in_progress(),
+            "{case}: {next:?} took the place of the resumed transaction"
+        );
+
+        // The driver got the state after the transaction once, and the paused output is the
+        // only one that gets none of the transaction's output.
+        let states = commit_states(&calls);
+        let [commit] = states.as_slice() else {
+            panic!("{case}: {} commits started", states.len());
+        };
+        assert_eq!(
+            (
+                commit.state.step,
+                commit.state.transaction_number,
+                commit.state.processed_records,
+                commit.state.input_statistics["file_in"].circuit_input_records,
+                commit.state.initial_start_time,
+            ),
+            (last.step + 1, number, 6, 6, last.initial_start_time),
+            "{case}"
+        );
+        assert_eq!(
+            commit.skipping_outputs,
+            BTreeSet::from(["paused".to_string()]),
+            "{case}"
+        );
+
+        unfinished_steps.store(0, Ordering::SeqCst);
+        wait(
+            || status.committed().total_processed_input_records == 6,
+            API_TRANSACTION_TIMEOUT_MS,
+        )
+        .unwrap_or_else(|()| panic!("{case}: the transaction did not commit"));
+        assert!(*status.checkpoint_notifier.borrow() > last.step, "{case}");
+        controller
+            .start_commit_transaction(TransactionToCommit::Open)
+            .unwrap();
+        wait_until_complete(&controller, 6);
+        controller.stop().unwrap();
+    }
+}
+
+/// A pipeline that has committed nothing starts when its first transaction has committed, also
+/// when the engine resumed that transaction, with its commit started or not: the first request
+/// then finds a snapshot. Such a transaction holds no input, because the input endpoints read
+/// only once the pipeline runs.
+#[engine_test]
+pub fn a_pipeline_with_no_commit_starts_after_a_resumed_commit(engine: &dyn PipelineTestEngine) {
+    for input_ended in [true, false] {
+        let case = format!("input ended: {input_ended}");
+        let file = NamedTempFile::new().unwrap();
+        let open = OpenTransaction {
+            input_ended,
+            ..OpenTransaction::default()
+        };
+        let unfinished_steps = Arc::new(AtomicUsize::new(10));
+        let test = OpenTransactionTest {
+            unfinished_steps: unfinished_steps.clone(),
+            ..OpenTransactionTest::new(file.path(), Some(open))
+        };
+        let (controller, _calls) = test.start(engine);
+        // Read at once: a pipeline that starts too early goes on with the steps of the commit.
+        let unfinished = unfinished_steps.load(Ordering::SeqCst);
+        let committing = controller.inner.transaction_commit_in_progress();
+
+        assert_eq!(
+            (unfinished, committing),
+            (0, false),
+            "{case}: the pipeline started while its first transaction was committing"
+        );
+        assert_eq!(count_rows(&controller, "test_output1"), 0, "{case}");
+        controller.stop().unwrap();
+    }
+}
+
+/// An input endpoint that has recorded no position gets its statistics back at a restart, as an
+/// endpoint with a position does. It reads its input again, so its counts add to those of the
+/// last commit, as the counts of the pipeline do.
+#[engine_test(requires(Storage))]
+pub fn an_input_endpoint_with_no_position_keeps_its_statistics(engine: &dyn PipelineTestEngine) {
+    // The earlier run commits the three records of the file.
+    let (all, held) = open_transaction_input();
+    let lines = std::fs::read(all.path()).unwrap();
+    let committed_bytes = held["offsets"]["end"].as_u64().unwrap() as usize;
+    let file = NamedTempFile::new().unwrap();
+    file.as_file().write_all(&lines[..committed_bytes]).unwrap();
+    let earlier_storage = TempDir::new().unwrap();
+    let earlier = OpenTransactionTest {
+        storage: Some(&earlier_storage),
+        ..OpenTransactionTest::new(file.path(), None)
+    };
+    let (controller, calls) = earlier.start(engine);
+    let last = commit_after_the_file(&controller, &calls, &file).state;
+    controller.stop().unwrap();
+    assert_eq!(last.input_statistics["file_in"].circuit_input_records, 3);
+
+    // The endpoint has no position in the commit, so it reads the file from its start.
+    let mut last = Checkpoint::clone(&last);
+    assert!(last.input_metadata.0.remove("file_in").is_some());
+    let storage = TempDir::new().unwrap();
+    let test = OpenTransactionTest {
+        storage: Some(&storage),
+        last_commit: Some(Arc::new(last)),
+        ..OpenTransactionTest::new(file.path(), None)
+    };
+    let (controller, _calls) = test.start(engine);
+    wait_until_complete(&controller, 6);
+
+    let reported = controller.api_status(false);
+    let file_in = reported
+        .inputs
+        .iter()
+        .find(|input| input.endpoint_name == "file_in")
+        .unwrap();
+    let circuit_input_records = controller
+        .status()
+        .input_status()
+        .values()
+        .find(|input| input.endpoint_name == "file_in")
+        .unwrap()
+        .metrics
+        .circuit_input_records
+        .load(Ordering::SeqCst);
+    assert_eq!(
+        (file_in.metrics.total_records, circuit_input_records),
+        (6, 6)
+    );
     controller.stop().unwrap();
 }
 
@@ -2933,7 +3342,7 @@ pub fn an_open_transaction_that_the_api_started_is_rolled_back(engine: &dyn Pipe
                 ..Initiators::default()
             },
         };
-        let (controller, calls) = start_open_transaction_test(engine, open, file.path());
+        let (controller, calls) = OpenTransactionTest::new(file.path(), Some(open)).start(engine);
         let commit = commit_after_the_file(&controller, &calls, &file);
         let ended = format!("input ended: {input_ended}");
         assert_eq!(commit.state.processed_records, 6, "{ended}");
@@ -3202,7 +3611,10 @@ pub fn an_endpoint_that_opens_inside_its_transaction_continues_it(engine: &dyn P
             "transactional",
             transactional_input_config(),
             Box::new(endpoint.clone()),
-            Some((position, super::CheckpointInputEndpointMetrics::default())),
+            Some((
+                Some(position),
+                super::CheckpointInputEndpointMetrics::default(),
+            )),
         )
         .unwrap();
     let continued = started_by_endpoint("transactional", "window");
@@ -3237,10 +3649,11 @@ pub fn an_endpoint_that_opens_inside_its_transaction_continues_it(engine: &dyn P
 }
 
 /// An input endpoint that opens at a position inside a transaction continues none unless the
-/// engine resumed a transaction that the endpoint started. A pipeline that restarts from a
-/// checkpoint has no open transaction, and the transaction that an engine resumed can be
-/// another endpoint's. The endpoint then starts no transaction, and its input commits without
-/// a commit of the endpoint.
+/// engine resumed a transaction that the endpoint started and that takes more input. A
+/// pipeline that restarts from a checkpoint has no open transaction, the transaction that an
+/// engine resumed can be another endpoint's, and the input of the endpoint's own transaction
+/// can have ended, so that its commit starts again. The endpoint then starts no transaction,
+/// and its input commits without a commit of the endpoint.
 #[engine_test]
 pub fn an_endpoint_continues_no_transaction_that_the_engine_did_not_resume(
     engine: &dyn PipelineTestEngine,
@@ -3249,7 +3662,16 @@ pub fn an_endpoint_continues_no_transaction_that_the_engine_did_not_resume(
         initiators: started_by_endpoint("another", "window"),
         ..OpenTransaction::default()
     };
-    for (takes_state, open) in [(false, None), (true, Some(of_another_endpoint))] {
+    let whose_input_had_ended = OpenTransaction {
+        initiators: started_by_endpoint("transactional", "window"),
+        input_ended: true,
+        ..OpenTransaction::default()
+    };
+    for (takes_state, open) in [
+        (false, None),
+        (true, Some(of_another_endpoint)),
+        (true, Some(whose_input_had_ended)),
+    ] {
         let case = format!("the engine resumed {open:?}");
         let resumes = usize::from(open.is_some());
         let (controller, _manual, calls) = start_commit_state_test(
@@ -3268,7 +3690,10 @@ pub fn an_endpoint_continues_no_transaction_that_the_engine_did_not_resume(
                 "transactional",
                 transactional_input_config(),
                 Box::new(endpoint.clone()),
-                Some((position, super::CheckpointInputEndpointMetrics::default())),
+                Some((
+                    Some(position),
+                    super::CheckpointInputEndpointMetrics::default(),
+                )),
             )
             .unwrap();
 
@@ -3805,6 +4230,7 @@ fn long_commit_factory(
                 refuses: false,
                 open: None,
                 unfinished_steps,
+                starts_with_contents: false,
             }),
             runtime,
             catalog,
@@ -4703,7 +5129,7 @@ pub fn resume_info_requires_known_features(engine: &dyn PipelineTestEngine) {
                 opened_with: opened_with.clone(),
                 replayed: Default::default(),
             })),
-            Some((seek, Default::default())),
+            Some((Some(seek), Default::default())),
         );
         if known {
             result.unwrap();
@@ -4747,7 +5173,7 @@ pub fn resume_info_requires_known_features(engine: &dyn PipelineTestEngine) {
             "integrated",
             endpoint_config,
             None,
-            Some((seek, Default::default())),
+            Some((Some(seek), Default::default())),
         )
         .expect_err("an unknown required feature must be rejected");
     assert!(error.to_string().contains("'x'"), "{error}");
@@ -14003,7 +14429,11 @@ fn test_external_controller_status_serialization() {
         }))
         .unwrap();
 
-        let mut status = ControllerStatus::new(config, 998500, None, Uuid::nil());
+        let restored = ProcessedRecords {
+            total_processed_input_records: 998500,
+            total_processed_steps: 0,
+        };
+        let mut status = ControllerStatus::new(config, restored, None, Uuid::nil());
 
         // Configure global metrics using available public API
         status.set_state(PipelineState::Paused);
@@ -14438,7 +14868,7 @@ fn test_stats_reports_disk_usage_from_context() {
     let global_metrics = |disk_usage: Option<DiskUsage>| {
         ControllerStatus::new(
             serde_json::from_value(json!({})).unwrap(),
-            0,
+            ProcessedRecords::default(),
             None,
             Uuid::nil(),
         )
@@ -14510,7 +14940,7 @@ fn test_custom_connector_metrics_prometheus_output() {
     }))
     .unwrap();
 
-    let status = ControllerStatus::new(config, 0, None, Uuid::nil());
+    let status = ControllerStatus::new(config, ProcessedRecords::default(), None, Uuid::nil());
 
     let endpoint = InputEndpointStatus::new(
         "kafka_in",
@@ -14602,7 +15032,7 @@ fn test_custom_output_connector_metrics_prometheus_output() {
         "workers": 1,
     }))
     .unwrap();
-    let status = ControllerStatus::new(config, 0, None, Uuid::nil());
+    let status = ControllerStatus::new(config, ProcessedRecords::default(), None, Uuid::nil());
 
     let output_config: OutputEndpointConfig = serde_json::from_value(json!({
         "stream": "s",
@@ -14689,7 +15119,7 @@ fn test_custom_connector_metrics_prometheus_grouping() {
     }))
     .unwrap();
 
-    let status = ControllerStatus::new(config, 0, None, Uuid::nil());
+    let status = ControllerStatus::new(config, ProcessedRecords::default(), None, Uuid::nil());
 
     for (id, name) in [(0u64, "kafka_in_1"), (1u64, "kafka_in_2")] {
         let endpoint = InputEndpointStatus::new(
@@ -15742,7 +16172,12 @@ mod queue_limit_tests {
             "workers": 1,
         }))
         .unwrap();
-        let status = ControllerStatus::new(pipeline_config, 0, None, Uuid::nil());
+        let status = ControllerStatus::new(
+            pipeline_config,
+            ProcessedRecords::default(),
+            None,
+            Uuid::nil(),
+        );
         let endpoint = make_endpoint(max_queued_records, max_queued_bytes);
         let endpoint_id: u64 = 0;
         status.inputs.write().insert(endpoint_id, endpoint);
@@ -16793,15 +17228,20 @@ fn test_output_progress_counter_waits_for_owed_output() {
     use crate::{ControllerStatus, OutputEndpointConfig};
     use uuid::Uuid;
 
-    // Records the pipeline had processed when the checkpoint was taken.
+    // Records and steps the pipeline had processed when the checkpoint was taken.
     const RESTORED_RECORDS: u64 = 3;
+    const RESTORED_STEPS: u64 = 7;
 
     let config = serde_json::from_value(json!({
         "name": "test_output_progress_counter",
         "workers": 1,
     }))
     .unwrap();
-    let status = ControllerStatus::new(config, RESTORED_RECORDS, None, Uuid::nil());
+    let restored = ProcessedRecords {
+        total_processed_input_records: RESTORED_RECORDS,
+        total_processed_steps: RESTORED_STEPS,
+    };
+    let status = ControllerStatus::new(config, restored, None, Uuid::nil());
 
     let output_config: OutputEndpointConfig = serde_json::from_value(json!({
         "stream": "v1",
@@ -16811,19 +17251,20 @@ fn test_output_progress_counter_waits_for_owed_output() {
     .unwrap();
 
     let processed = |endpoint_id| {
-        status
-            .output_status()
-            .get(&endpoint_id)
-            .unwrap()
-            .metrics
-            .total_processed_input_records
-            .load(Ordering::Acquire)
+        let outputs = status.output_status();
+        let metrics = &outputs.get(&endpoint_id).unwrap().metrics;
+        (
+            metrics
+                .total_processed_input_records
+                .load(Ordering::Acquire),
+            metrics.total_processed_steps.load(Ordering::Acquire),
+        )
     };
 
     // A caught-up endpoint handles only future output, so it adopts the pipeline's
     // progress right away.
     status.add_output(&0, "caught_up", &output_config, None, true, Arc::default());
-    assert_eq!(processed(0), RESTORED_RECORDS);
+    assert_eq!(processed(0), (RESTORED_RECORDS, RESTORED_STEPS));
 
     // An endpoint still owed output starts from zero.
     status.add_output(
@@ -16834,7 +17275,7 @@ fn test_output_progress_counter_waits_for_owed_output() {
         false,
         Arc::default(),
     );
-    assert_eq!(processed(1), 0);
+    assert_eq!(processed(1), (0, 0));
 
     // Starting behind must not drag `total_completed_records` backwards. The
     // checkpoint path blocks until that counter reaches the records processed when
@@ -16842,12 +17283,16 @@ fn test_output_progress_counter_waits_for_owed_output() {
     // than merely misreport progress.
     status.update_total_completed_records();
     assert_eq!(status.num_total_completed_records(), RESTORED_RECORDS);
+    assert_eq!(
+        status.global_metrics.total_completed_steps(),
+        RESTORED_STEPS
+    );
 
     // Queueing the owed output does not count as delivering it.
     let parker = Parker::new();
     let unparker = parker.unparker().clone();
     status.enqueue_batch(1, 2);
-    assert_eq!(processed(1), 0);
+    assert_eq!(processed(1), (0, 0));
 
     // Processing the batch that carries the owed output brings the endpoint up to
     // the pipeline's progress.
@@ -16855,12 +17300,12 @@ fn test_output_progress_counter_waits_for_owed_output() {
         1,
         Some(ProcessedRecords {
             total_processed_input_records: RESTORED_RECORDS,
-            total_processed_steps: 1,
+            total_processed_steps: RESTORED_STEPS,
         }),
         2,
         &unparker,
     );
-    assert_eq!(processed(1), RESTORED_RECORDS);
+    assert_eq!(processed(1), (RESTORED_RECORDS, RESTORED_STEPS));
 }
 
 /// One batch bigger than `max_queued_records` does not stall the circuit.
@@ -16885,7 +17330,7 @@ fn test_one_oversized_output_batch_does_not_fill_the_queue() {
         "workers": 1,
     }))
     .unwrap();
-    let status = ControllerStatus::new(config, 0, None, Uuid::nil());
+    let status = ControllerStatus::new(config, ProcessedRecords::default(), None, Uuid::nil());
 
     // Endpoint 0 sends batches directly, endpoint 1 buffers them. They leave the
     // queue through `output_batch` and `buffer_batch`.
@@ -16979,7 +17424,7 @@ fn test_output_dequeue_under_the_limit_wakes_the_circuit() {
         "workers": 1,
     }))
     .unwrap();
-    let status = ControllerStatus::new(config, 0, None, Uuid::nil());
+    let status = ControllerStatus::new(config, ProcessedRecords::default(), None, Uuid::nil());
 
     // Endpoint 0 sends batches directly, endpoint 1 buffers them.
     for (id, name, buffered) in [(0, "direct", false), (1, "buffered", true)] {
@@ -17054,7 +17499,7 @@ fn test_removing_a_lagging_output_endpoint_republishes_completion() {
         "workers": 1,
     }))
     .unwrap();
-    let status = ControllerStatus::new(config, 0, None, Uuid::nil());
+    let status = ControllerStatus::new(config, ProcessedRecords::default(), None, Uuid::nil());
 
     let output_config: OutputEndpointConfig = serde_json::from_value(json!({
         "stream": "v1",
@@ -17186,7 +17631,7 @@ fn test_checkpoint_output_wait_ends_at_shutdown() {
 fn test_controller_status(name: &str) -> crate::ControllerStatus {
     crate::ControllerStatus::new(
         serde_json::from_value(json!({ "name": name, "workers": 1 })).unwrap(),
-        0,
+        ProcessedRecords::default(),
         None,
         uuid::Uuid::nil(),
     )
@@ -19083,7 +19528,12 @@ mod queued_output_tests {
                 "workers": 1,
             }))
             .unwrap();
-            let status = Arc::new(ControllerStatus::new(pipeline_config, 0, None, Uuid::nil()));
+            let status = Arc::new(ControllerStatus::new(
+                pipeline_config,
+                ProcessedRecords::default(),
+                None,
+                Uuid::nil(),
+            ));
             let endpoint_config: OutputEndpointConfig = serde_json::from_value(json!({
                 "stream": "test_output",
                 "transport": {

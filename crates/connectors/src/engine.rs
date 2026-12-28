@@ -251,6 +251,18 @@ pub trait CircuitDriver {
         false
     }
 
+    /// Whether the circuit holds the state of the last transaction that an earlier process of
+    /// the pipeline committed, and the handles of the materialized tables and views read it
+    /// before the first transaction of this process. The controller then answers ad hoc queries
+    /// from that state until a transaction commits.
+    ///
+    /// # Returns
+    ///
+    /// `false` by default: the handles read nothing before the first transaction.
+    fn starts_with_contents(&self) -> bool {
+        false
+    }
+
     /// The transaction that was open when an earlier process of the pipeline stopped, with the
     /// input that the process had made durable; `None` if there is none that the engine can
     /// resume. The controller asks once, when the circuit is built. If there is one, it then
@@ -262,7 +274,10 @@ pub trait CircuitDriver {
 
     /// Goes on with the transaction that was open at the stop ([`Self::open_transaction`]). It
     /// becomes the controller's next transaction, and each input endpoint resumes just after
-    /// the input that the transaction holds of it.
+    /// the input that the transaction holds of it. A pipeline that has committed state
+    /// ([`Self::starts_with_contents`]) answers requests while the transaction commits,
+    /// however long that takes. The transaction gets a new id, and its durations count from
+    /// the restart.
     ///
     /// By default it does nothing, for an engine that is ready to go on before the call.
     fn resume(&mut self) -> Result<(), ControllerError> {
@@ -387,7 +402,8 @@ pub struct OpenTransaction {
     pub inputs: BTreeMap<String, OpenInput>,
 
     /// Whether the transaction's input had ended: its commit had started. The transaction
-    /// takes no more input, so the controller commits it before its input endpoints start.
+    /// takes no more input, so the controller starts the commit again before it feeds the
+    /// circuit any input.
     pub input_ended: bool,
 
     /// Who started the transaction or joined it, as the engine recorded it in every process

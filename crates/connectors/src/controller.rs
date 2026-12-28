@@ -1301,7 +1301,7 @@ impl Controller {
         &self,
         endpoint_name: &str,
         config: &InputEndpointConfig,
-        resume_info: Option<(JsonValue, CheckpointInputEndpointMetrics)>,
+        resume_info: Option<(Option<JsonValue>, CheckpointInputEndpointMetrics)>,
     ) -> Result<EndpointId, ControllerError> {
         debug!("Connecting input endpoint '{endpoint_name}'; config: {config:?}");
         self.inner.fail_if_bootstrapping_or_restoring()?;
@@ -1339,7 +1339,7 @@ impl Controller {
         endpoint_name: &str,
         endpoint_config: InputEndpointConfig,
         endpoint: Box<dyn TransportInputEndpoint>,
-        resume_info: Option<(JsonValue, CheckpointInputEndpointMetrics)>,
+        resume_info: Option<(Option<JsonValue>, CheckpointInputEndpointMetrics)>,
     ) -> Result<EndpointId, ControllerError> {
         self.inner.fail_if_bootstrapping_or_restoring()?;
         self.inner
@@ -3326,9 +3326,13 @@ struct CircuitThread {
     /// whose commit is under way.
     committing_state: Option<Arc<Checkpoint>>,
 
-    /// For such a driver: the state of the last transaction that committed in
-    /// this run, which is what a restart resumes from.
+    /// For such a driver: the state of the last transaction that committed, in
+    /// this run or in an earlier one, which is what a restart resumes from.
     committed_state: Option<Arc<Checkpoint>>,
+
+    /// Whether the engine resumed a transaction whose commit had started,
+    /// until the first step starts the commit again.
+    resumes_commit: bool,
 
     sync_checkpoint_requests: Vec<SyncCheckpointRequest>,
 
@@ -3605,6 +3609,29 @@ fn resume_open_input(
     }
 }
 
+/// Where each input endpoint resumes, for the state of the next commit.
+///
+/// # Arguments
+///
+/// * `input_metadata` - The position of each input endpoint, after the input that a resumed
+///   transaction holds.
+/// * `repeating_inputs` - The input endpoints of which a resumed transaction holds rows after
+///   that position.
+fn initial_input_positions(
+    input_metadata: Option<&HashMap<String, JsonValue>>,
+    repeating_inputs: BTreeSet<String>,
+) -> HashMap<String, InputPosition> {
+    let mut positions: HashMap<_, _> = input_metadata
+        .into_iter()
+        .flatten()
+        .map(|(name, seek)| (name.clone(), InputPosition::at(seek.clone())))
+        .collect();
+    for name in repeating_inputs {
+        positions.entry(name).or_default().behind = true;
+    }
+    positions
+}
+
 impl CircuitThread {
     /// Circuit thread function: holds the handle to the circuit, calls `step`
     /// on it whenever input data is available, pushes output batches
@@ -3638,6 +3665,7 @@ impl CircuitThread {
             distributed_outputs,
             peer_root_certificate,
             view_integrals,
+            last_commit,
             #[cfg(any(test, feature = "testing"))]
             feed_replay_early,
         } = controller_init;
@@ -3822,15 +3850,15 @@ impl CircuitThread {
         // An engine that keeps the progress of its transactions may hold the transaction that
         // was open at the stop, with the input that it took from each input endpoint.  The
         // controller either drops the transaction or resumes it.  To resume it, each endpoint
-        // resumes after that input, and the transaction is the next one.  A transaction whose
-        // input had ended takes no more input, so it commits now, before the endpoints start.
+        // resumes after that input, and the transaction is the next one.  Everything else goes
+        // on from the last commit, as in a pipeline that has the transaction open: the first
+        // step counts the transaction's input as processed, and starts the commit of a
+        // transaction whose input had ended.
         let (mut input_metadata, mut input_statistics) = (input_metadata, input_statistics);
-        let (mut step, mut transaction_number, mut processed_records) =
-            (step, transaction_number, processed_records);
-        let mut initial_start_time = initial_start_time;
+        let mut resumes_commit = false;
         let mut resumed_input = BufferSize::empty();
         let mut resumed_initiators = BTreeSet::new();
-        let mut committed_state = None;
+        let mut repeating_inputs = BTreeSet::new();
         let resumed = match circuit.open_transaction() {
             // The client that started the transaction learns of the restart when its commit
             // fails, and runs the transaction again, so none of the transaction may commit.
@@ -3851,70 +3879,39 @@ impl CircuitThread {
         };
         if let Some(open) = resumed {
             resume_open_input(&open, &mut input_metadata, &mut input_statistics);
-            if open.input_ended {
-                step += 1;
-                transaction_number += 1;
-                processed_records += open.records();
-                let started = *initial_start_time.get_or_insert_with(Timestamp::now);
-                let config = PipelineConfig {
-                    global: pipeline_config.global.clone(),
-                    multihost: pipeline_config.multihost.clone(),
-                    name: pipeline_config.name.clone(),
-                    given_name: pipeline_config.given_name.clone(),
-                    storage_config: pipeline_config.storage_config.clone(),
-                    secrets_dir: pipeline_config.secrets_dir.clone(),
-                    inputs: pipeline_config.inputs.clone(),
-                    outputs: pipeline_config.outputs.clone(),
-                    program_ir: None,
-                };
-                let state = Arc::new(Checkpoint {
-                    circuit: None,
-                    step,
-                    config,
-                    processed_records,
-                    transaction_number,
-                    initial_start_time: started,
-                    input_metadata: CheckpointOffsets(input_metadata.clone().unwrap_or_default()),
-                    input_statistics: input_statistics.clone(),
-                    output_statistics: output_statistics.clone(),
-                    input_distribution: input_distribution.clone(),
-                    output_assignment: layout.is_multihost().then(|| output_assignment.clone()),
-                    view_integrals,
-                    runtime_version: Some(runtime_version().to_string()),
-                });
-                let commit = circuit
-                    .takes_commit_state()
-                    .then(|| TransactionCommitMetadata {
-                        state: state.clone(),
-                        repeating_inputs: open
-                            .inputs
-                            .iter()
-                            .filter(|(_, input)| input.repeats)
-                            .map(|(name, _)| name.clone())
-                            .collect(),
-                        skipping_outputs: BTreeSet::new(),
-                    });
-                circuit.transaction(&Initiators::default(), commit)?;
-                committed_state = Some(state);
-            } else {
-                resumed_input = BufferSize {
-                    records: open.records() as usize,
-                    bytes: 0,
-                };
-                // The transaction stays open, so each input endpoint that started it can
-                // continue it.
+            resumed_input = BufferSize {
+                records: open.records() as usize,
+                bytes: 0,
+            };
+            repeating_inputs = open
+                .inputs
+                .iter()
+                .filter(|(_, input)| input.repeats)
+                .map(|(name, _)| name.clone())
+                .collect();
+            // The first step starts the commit of a transaction whose input had ended
+            // again.  Each input endpoint that started a transaction that takes more
+            // input can continue it.
+            resumes_commit = open.input_ended;
+            if !open.input_ended {
                 resumed_initiators = open.initiators.connectors.into_keys().collect();
             }
         }
 
-        // Seek each input endpoint to its initial offset.
+        // Seek each input endpoint to its initial offset, and give it back its statistics.
+        // An endpoint that has recorded no position has statistics and no offset.
         //
-        // If we're not restoring from a checkpoint, `input_metadata` will be empty so
-        // this will do nothing.
-        let resume_info = if let Some(input_metadata) = &input_metadata {
+        // If we're not restoring from a checkpoint, `input_metadata` and
+        // `input_statistics` will be empty so this will do nothing.
+        let resume_info = {
             let mut resume_info = HashMap::new();
+            let restored_inputs: BTreeSet<&String> = input_metadata
+                .iter()
+                .flat_map(HashMap::keys)
+                .chain(input_statistics.keys())
+                .collect();
 
-            for (endpoint_name, seek) in input_metadata.iter() {
+            for endpoint_name in restored_inputs {
                 let Some(endpoint_config) = pipeline_config.inputs.get(endpoint_name.as_str())
                 else {
                     continue;
@@ -3940,16 +3937,18 @@ impl CircuitThread {
                     continue;
                 }
 
+                let seek = input_metadata
+                    .as_ref()
+                    .and_then(|input_metadata| input_metadata.get(endpoint_name))
+                    .cloned();
                 let initial_stats = input_statistics
                     .get(endpoint_name)
                     .cloned()
                     .unwrap_or_default();
 
-                resume_info.insert(endpoint_name.clone(), (seek.clone(), initial_stats));
+                resume_info.insert(endpoint_name.clone(), (seek, initial_stats));
             }
             resume_info
-        } else {
-            HashMap::new()
         };
 
         let (step_sender, step_receiver) = tokio::sync::watch::channel(
@@ -3968,10 +3967,14 @@ impl CircuitThread {
             catalog,
             lir,
             Box::new(move |error, tag| error_cb(error, tag)),
-            processed_records,
+            ProcessedRecords {
+                total_processed_input_records: processed_records,
+                total_processed_steps: step,
+            },
             transaction_number,
             initial_start_time,
             &resume_info,
+            resumes_commit,
             resumed_initiators,
             &output_statistics,
             modified_output_endpoints,
@@ -4007,7 +4010,6 @@ impl CircuitThread {
             .feed_replay_early
             .store(feed_replay_early, Ordering::Release);
 
-        // The next step counts the input of the resumed transaction as processed.
         controller.status.credit_input(resumed_input);
 
         let bootstrapping = circuit.bootstrap_in_progress();
@@ -4015,12 +4017,9 @@ impl CircuitThread {
         controller.status.set_bootstrap_in_progress(bootstrapping);
 
         // Only the state of a commit reads the positions.
-        let input_positions = if circuit.takes_commit_state() {
-            input_metadata
-                .iter()
-                .flatten()
-                .map(|(name, seek)| (name.clone(), InputPosition::at(seek.clone())))
-                .collect()
+        let takes_commit_state = circuit.takes_commit_state();
+        let input_positions = if takes_commit_state {
+            initial_input_positions(input_metadata.as_ref(), repeating_inputs)
         } else {
             HashMap::new()
         };
@@ -4095,7 +4094,8 @@ impl CircuitThread {
             running_checkpoint: None,
             covered_checkpoint_requests: 0,
             committing_state: None,
-            committed_state,
+            committed_state: last_commit.filter(|_| takes_commit_state),
+            resumes_commit,
             running_checkpoint_sync: None,
             sync_checkpoint_requests: Vec::new(),
             step,
@@ -4122,8 +4122,8 @@ impl CircuitThread {
     /// # Arguments
     ///
     /// * `init_status_sender` - A channel sender to report the result of the initialization.
-    ///   The circuit is considered fully initialized when the transaction of the first
-    ///   step has committed.
+    ///   The circuit is considered fully initialized when [Self::run_first_transaction]
+    ///   returns.
     fn run(
         &mut self,
         init_status_sender: &SyncSender<Result<Arc<ControllerInner>, ControllerError>>,
@@ -4158,6 +4158,11 @@ impl CircuitThread {
             self.controller
                 .status
                 .set_concurrent_bootstrap_phase(ConcurrentBootstrapPhase::ConcurrentBootstrapping);
+        }
+
+        // Ad hoc queries read the last commit until a transaction commits.
+        if !self.bootstrapping && self.circuit.starts_with_contents() {
+            self.install_snapshot();
         }
 
         // Run the first transaction, which is probably empty, before reporting that
@@ -4527,23 +4532,29 @@ impl CircuitThread {
         self.backpressure_thread.start();
     }
 
-    /// Steps the circuit until the transaction of the first step has committed.
+    /// Runs the first step, and in a pipeline that has no committed state steps the circuit
+    /// until the transaction of that step has committed.
     ///
     /// The step that ends a transaction updates the ad-hoc snapshots, and a commit can
-    /// outlast a step: a driver may return from a step before the commit ends.  A
-    /// transaction that the first step leaves open, because the API or an input endpoint
-    /// started it, commits later, so the function does not wait for it.  Neither does it
-    /// wait for a commit after a call of the driver has failed, because that commit may
-    /// never end.
+    /// outlast a step: a driver may return from a step before the commit ends.  A pipeline
+    /// with no committed state has taken no input, because its input endpoints read only
+    /// once it runs, so the wait is short, also for a commit that the engine resumed.  A
+    /// pipeline with committed state answers from it during the commit of a transaction
+    /// that the engine resumed, which can take long, as it does during any later commit.
+    /// A transaction that the first step leaves open, because the API or an input
+    /// endpoint started it, commits later, so the function does not wait for it.
+    /// Neither does it wait for a commit after a call of the driver has failed, because
+    /// that commit may never end.
     ///
     /// # Returns
     ///
     /// An error if a step fails.
     fn run_first_transaction(&mut self) -> Result<(), ControllerError> {
+        let waits_for_commit = !self.circuit.starts_with_contents();
         loop {
             let stepped = self.step()?;
             let committing = self.controller.transaction_commit_in_progress();
-            if !stepped || !committing || self.driver_failed {
+            if !stepped || !committing || !waits_for_commit || self.driver_failed {
                 return Ok(());
             }
         }
@@ -4756,6 +4767,9 @@ impl CircuitThread {
     /// transaction state calls for it.  `total_consumed` is the input that
     /// this step fed.
     fn advance_transaction(&mut self, total_consumed: BufferSize) -> Result<(), ControllerError> {
+        if mem::take(&mut self.resumes_commit) {
+            return self.start_resumed_commit(total_consumed);
+        }
         match self
             .controller
             .advance_transaction_state(self.step_feed.as_ref())
@@ -4778,6 +4792,31 @@ impl CircuitThread {
             }
             None => Ok(()),
         }
+    }
+
+    /// Starts the commit of the transaction that the engine resumed with its
+    /// input ended.  The controller's transaction state says so since the
+    /// start ([TransactionInfo::with_resumed_commit]), so no step has fed the
+    /// circuit any input.
+    ///
+    /// The output endpoints send the output of the transaction: the controller
+    /// added them before the transaction number moves to it here.
+    ///
+    /// # Arguments
+    ///
+    /// * `total_consumed` - The input that the transaction holds.
+    fn start_resumed_commit(&mut self, total_consumed: BufferSize) -> Result<(), ControllerError> {
+        info!(
+            "The pipeline stopped while it committed a transaction: the commit of {} records \
+             starts again",
+            total_consumed.records
+        );
+        self.controller.increment_transaction_number();
+        self.circuit.start_transaction(&Initiators::default())?;
+        if let Some(commit) = self.get_commit_metadata_for_engine(total_consumed) {
+            self.circuit.start_commit_transaction(commit)?;
+        }
+        Ok(())
     }
 
     /// What the driver takes with the commit of the transaction that commits
@@ -5050,7 +5089,12 @@ impl CircuitThread {
             TransactionState::None,
             "update_snapshot must be called when no transaction is in progress"
         );
+        self.install_snapshot();
+    }
 
+    /// Makes ad hoc queries read the traces as the circuit's handles hold them
+    /// now, which must be the state of a committed transaction.
+    fn install_snapshot(&mut self) {
         // Assemble a new snapshot.
         let mut snapshot = BTreeMap::new();
         for (name, clh) in self.controller.catalog.output_iter() {
@@ -5418,8 +5462,8 @@ impl CircuitThread {
     /// The last transaction that committed is the checkpoint of such a
     /// pipeline.  A request is answered with the state of that transaction,
     /// at once and with nothing written, also while a transaction is open.  A
-    /// scheduled checkpoint has nothing to do.  A request waits for the first
-    /// transaction of this run to commit.
+    /// scheduled checkpoint has nothing to do.  In a pipeline that has never
+    /// committed a transaction, a request waits for the first one.
     fn checkpoint_at_last_commit(&mut self) {
         let requests = self.checkpoint_requests.len();
         self.checkpoint_requests
@@ -7279,6 +7323,9 @@ pub struct ControllerInit {
     /// Value for `initial_start_time`.
     initial_start_time: Option<Timestamp>,
 
+    /// The checkpoint that the pipeline starts from, if any.
+    last_commit: Option<Arc<Checkpoint>>,
+
     /// The first step that the circuit will execute.
     step: Step,
 
@@ -7417,6 +7464,7 @@ impl ControllerInit {
             processed_records: 0,
             transaction_number: 0,
             initial_start_time: None,
+            last_commit: None,
             step: 0,
             input_metadata: None,
             input_statistics: HashMap::new(),
@@ -7475,6 +7523,7 @@ impl ControllerInit {
         checkpoint: Checkpoint,
     ) -> Result<Self, ControllerError> {
         let checkpoint_summary = checkpoint.display_summary();
+        let last_commit = Arc::new(checkpoint.clone());
 
         let Checkpoint {
             circuit,
@@ -7694,6 +7743,7 @@ impl ControllerInit {
             processed_records,
             transaction_number,
             initial_start_time: Some(initial_start_time),
+            last_commit: Some(last_commit),
             pipeline_diff: Some(pipeline_diff),
             incarnation_uuid: Uuid::nil(),
             input_distribution: BTreeMap::new(),
@@ -9425,6 +9475,24 @@ impl TransactionInfo {
         }
     }
 
+    /// Starts in the commit of the transaction that an engine resumed with its
+    /// input ended.  The transactions that connectors and the API start from
+    /// now on come after it, as during any commit.
+    ///
+    /// # Arguments
+    ///
+    /// * `processed_records` - The records that the pipeline had processed
+    ///   when the transaction started.
+    fn with_resumed_commit(mut self, processed_records: u64) -> Self {
+        self.last_transaction_id += 1;
+        self.transaction_state = TransactionState::Committing {
+            tid: self.last_transaction_id,
+            start: Instant::now(),
+            processed_records,
+        };
+        self
+    }
+
     /// Records what the coordinator's step request says about the open
     /// transaction.
     ///
@@ -10075,10 +10143,11 @@ impl ControllerInner {
         catalog: Box<dyn CircuitCatalog>,
         lir: Result<LirCircuit, &'static str>,
         error_cb: Box<dyn Fn(Arc<ControllerError>, Option<String>) + Send + Sync>,
-        processed_records: u64,
+        restored: ProcessedRecords,
         transaction_number: u64,
         initial_start_time: Option<Timestamp>,
-        resume_info: &HashMap<String, (JsonValue, CheckpointInputEndpointMetrics)>,
+        resume_info: &HashMap<String, (Option<JsonValue>, CheckpointInputEndpointMetrics)>,
+        resumes_commit: bool,
         resumed_initiators: BTreeSet<String>,
         output_statistics: &HashMap<String, CheckpointOutputEndpointMetrics>,
         modified_output_endpoints: HashSet<String>,
@@ -10098,7 +10167,7 @@ impl ControllerInner {
     ) -> Result<(Parker, BackpressureThread, Receiver<Command>, Arc<Self>), ControllerError> {
         let status = Arc::new(ControllerStatus::new(
             config.clone(),
-            processed_records,
+            restored,
             initial_start_time,
             incarnation_uuid,
         ));
@@ -10109,6 +10178,12 @@ impl ControllerInner {
         let (command_sender, command_receiver) = channel();
         let (transaction_sender, transaction_receiver) =
             tokio::sync::watch::channel(TransactionCoordination::default());
+        let transaction_info = TransactionInfo::new(is_multihost, transaction_sender);
+        let transaction_info = if resumes_commit {
+            transaction_info.with_resumed_commit(restored.total_processed_input_records)
+        } else {
+            transaction_info
+        };
         let datafusion_runtime_env = create_runtime_env(&config)?;
         let session_ctxt = create_session_context(&config, datafusion_runtime_env.clone());
         let controller = Arc::new_cyclic(|weak| {
@@ -10145,10 +10220,7 @@ impl ControllerInner {
                 datafusion_runtime_env,
                 adhoc_tables,
                 fault_tolerance: config.global.fault_tolerance.model,
-                transaction_info: Mutex::new(TransactionInfo::new(
-                    is_multihost,
-                    transaction_sender,
-                )),
+                transaction_info: Mutex::new(transaction_info),
                 resumed_initiators: Mutex::new(resumed_initiators),
                 restoring: AtomicBool::new(config.global.fault_tolerance.is_enabled()),
                 transaction_number: AtomicU64::new(transaction_number),
@@ -10434,7 +10506,7 @@ impl ControllerInner {
         self: &Arc<Self>,
         endpoint_name: &str,
         endpoint_config: &InputEndpointConfig,
-        resume_info: Option<(JsonValue, CheckpointInputEndpointMetrics)>,
+        resume_info: Option<(Option<JsonValue>, CheckpointInputEndpointMetrics)>,
         activation: Option<&ActivationInput>,
     ) -> Result<EndpointId, ControllerError> {
         let shard = input_shard(
@@ -10610,7 +10682,7 @@ impl ControllerInner {
         endpoint_name: &str,
         endpoint_config: InputEndpointConfig,
         endpoint: Option<Box<dyn TransportInputEndpoint>>,
-        resume_info: Option<(JsonValue, CheckpointInputEndpointMetrics)>,
+        resume_info: Option<(Option<JsonValue>, CheckpointInputEndpointMetrics)>,
     ) -> Result<EndpointId, ControllerError> {
         // A connector added at runtime is not distributed, so it decides its
         // floor alone.
@@ -10639,12 +10711,13 @@ impl ControllerInner {
         endpoint_name: &str,
         endpoint_config: InputEndpointConfig,
         endpoint: Option<Box<dyn TransportInputEndpoint>>,
-        resume_info: Option<(JsonValue, CheckpointInputEndpointMetrics)>,
+        resume_info: Option<(Option<JsonValue>, CheckpointInputEndpointMetrics)>,
         distributed: Option<DistributedInput>,
         sync: Option<FloorSync>,
         redactor: Arc<SecretRedactor>,
     ) -> Result<EndpointId, ControllerError> {
         let (seek, initial_statistics) = resume_info.unzip();
+        let seek = seek.flatten();
 
         // The number of hosts that share this connector's backpressure
         // thresholds: all of them for a connector that the coordinator

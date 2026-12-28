@@ -356,13 +356,19 @@ pub struct GlobalControllerMetrics {
 }
 
 impl GlobalControllerMetrics {
+    /// Creates the metrics of a pipeline that has committed `restored`, in
+    /// this run or in the runs before it.
     fn new(
-        processed_records: u64,
+        restored: ProcessedRecords,
         initial_start_time: Option<Timestamp>,
         incarnation_uuid: Uuid,
     ) -> Self {
         let start_time = Timestamp::now();
         let initial_start_time = initial_start_time.unwrap_or(start_time);
+        let ProcessedRecords {
+            total_processed_input_records: processed_records,
+            total_processed_steps: processed_steps,
+        } = restored;
         Self {
             state: Atomic::new(PipelineState::Paused),
             reported_state: Atomic::new(PipelineState::Paused),
@@ -393,9 +399,9 @@ impl GlobalControllerMetrics {
             output_stall_start: Mutex::new(None),
             accumulated_output_stall: Mutex::new(Duration::ZERO),
             step_requested: AtomicBool::new(false),
-            total_initiated_steps: Atomic::new(0),
-            total_committed_steps: Atomic::new(0),
-            total_completed_steps: Atomic::new(0),
+            total_initiated_steps: Atomic::new(processed_steps),
+            total_committed_steps: Atomic::new(processed_steps),
+            total_completed_steps: Atomic::new(processed_steps),
         }
     }
 
@@ -473,6 +479,19 @@ impl GlobalControllerMetrics {
             .fetch_add(amt.records as u64, Ordering::AcqRel);
         self.buffered_input_bytes
             .fetch_sub(amt.bytes as u64, Ordering::Relaxed);
+        self.total_circuit_input_bytes
+            .fetch_add(amt.bytes as u64, Ordering::Relaxed);
+    }
+
+    /// The circuit held `amt` when the controller started. An endpoint of an
+    /// earlier run received it and pushed it to the circuit.
+    fn credit_input(&self, amt: BufferSize) {
+        self.total_input_records
+            .fetch_add(amt.records as u64, Ordering::AcqRel);
+        self.total_input_bytes
+            .fetch_add(amt.bytes as u64, Ordering::Relaxed);
+        self.total_circuit_input_records
+            .fetch_add(amt.records as u64, Ordering::AcqRel);
         self.total_circuit_input_bytes
             .fetch_add(amt.bytes as u64, Ordering::Relaxed);
     }
@@ -706,19 +725,32 @@ pub struct ControllerStatusContext {
 }
 
 impl ControllerStatus {
+    /// Creates the status of a pipeline.
+    ///
+    /// # Arguments
+    ///
+    /// * `pipeline_config` - The pipeline's configuration.
+    /// * `restored` - The records and the steps in the checkpoint that the
+    ///   pipeline starts from, where its counts go on; none for a pipeline
+    ///   that starts from no checkpoint.
+    /// * `initial_start_time` - When the first run of the pipeline started, if
+    ///   this is not the first one.
+    /// * `incarnation_uuid` - The identity of this run.
     pub fn new(
         pipeline_config: PipelineConfig,
-        processed_records: u64,
+        restored: ProcessedRecords,
         initial_start_time: Option<Timestamp>,
         incarnation_uuid: Uuid,
     ) -> Self {
         let (time_series_notifier, _) = broadcast::channel(1024); // Buffer for up to 1024 time series updates
-        let (completion_notifier, _) = watch::channel(Completion::default());
-        let (checkpoint_notifier, _) = watch::channel(0u64);
+        let (completion_notifier, _) = watch::channel(Completion {
+            total_completed_steps: restored.total_processed_steps,
+        });
+        let (checkpoint_notifier, _) = watch::channel(restored.total_processed_steps);
         Self {
             pipeline_config,
             global_metrics: GlobalControllerMetrics::new(
-                processed_records,
+                restored,
                 initial_start_time,
                 incarnation_uuid,
             ),
@@ -997,9 +1029,11 @@ impl ControllerStatus {
     }
 
     /// Credits input that the circuit held when the controller started, such as
-    /// the input of a transaction that an engine resumed, to the next step,
-    /// which counts it as processed; see [`Self::orphaned_input`].
+    /// the input of a transaction that an engine resumed. It counts as received
+    /// from now on, and the next step counts it as processed; see
+    /// [`Self::orphaned_input`].
     pub(super) fn credit_input(&self, amt: BufferSize) {
+        self.global_metrics.credit_input(amt);
         *self.orphaned_input.lock().unwrap() += amt;
     }
 
@@ -3996,8 +4030,8 @@ mod test {
         CheckpointInputEndpointMetrics, CheckpointOutputEndpointMetrics, ConnectorError,
         ConnectorErrorList, ConnectorHealth, ControllerStatus, GlobalControllerMetrics,
         InputEndpointMetrics, InputEndpointStatus, MAX_CONNECTOR_ERROR_LEN, MAX_CONNECTOR_ERRORS,
-        MAX_TRACKED_WATERMARKS, OutputEndpointStatus, ParseError, SecretRedactor, StepResults,
-        Watermark, WatermarkTracker, bound_error_message, secret_redactor,
+        MAX_TRACKED_WATERMARKS, OutputEndpointStatus, ParseError, ProcessedRecords, SecretRedactor,
+        StepResults, Watermark, WatermarkTracker, bound_error_message, secret_redactor,
     };
     use crate::format::BufferSize;
     use anyhow::anyhow;
@@ -4013,7 +4047,11 @@ mod test {
     /// records, even when that step starts while the token is being created.
     #[test]
     fn completion_token_is_not_labeled_before_its_step() {
-        let global = Arc::new(GlobalControllerMetrics::new(0, None, Uuid::nil()));
+        let global = Arc::new(GlobalControllerMetrics::new(
+            ProcessedRecords::default(),
+            None,
+            Uuid::nil(),
+        ));
 
         // Steps 0 through 4 are complete and no step is running.
         global.total_initiated_steps.store(5, Ordering::Release);
@@ -4225,7 +4263,7 @@ mod test {
     fn starts_after_local_eoi(pipeline_config: serde_json::Value) -> bool {
         let status = ControllerStatus::new(
             serde_json::from_value::<PipelineConfig>(pipeline_config).unwrap(),
-            0,
+            ProcessedRecords::default(),
             None,
             Uuid::nil(),
         );
@@ -4255,7 +4293,7 @@ mod test {
     fn failed_and_unhealthy_connectors() {
         let status = ControllerStatus::new(
             serde_json::from_value::<PipelineConfig>(json!({"inputs": {}})).unwrap(),
-            0,
+            ProcessedRecords::default(),
             None,
             Uuid::nil(),
         );
@@ -4355,7 +4393,7 @@ mod test {
         ] {
             let status = ControllerStatus::new(
                 serde_json::from_value::<PipelineConfig>(config).unwrap(),
-                0,
+                ProcessedRecords::default(),
                 None,
                 Uuid::nil(),
             );
