@@ -647,4 +647,28 @@ public class Regression4Tests extends SqlIoTest {
                 CREATE VIEW v AS SELECT * FROM TABLE(
                 SESSION(TABLE t, DESCRIPTOR(z), DESCRIPTOR(k, j), INTERVAL '1' HOUR));""");
     }
+
+    /** The modulus of a DECIMAL without a fraction and an integer is an integer */
+    @Test
+    public void issue8603() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (d DECIMAL(10, 0), w DECIMAL(38, 0) NOT NULL, e DECIMAL(10, 2), y TINYINT, n INT,
+                b BIGINT, u INT UNSIGNED);
+                CREATE VIEW v AS SELECT d % 5 AS c, d % n AS n, MOD(d, 5) AS m, d % y AS y, d % b AS b, d % u AS u,
+                w % 1000000007 AS w, MOD(FLOOR(e), 5) AS f, n % d AS nd FROM t;""");
+        ccs.step("""
+                INSERT INTO t VALUES
+                (17, 12345678901234567890123456789012345678, 17.89, 5, -5, 5, 5),
+                (-17, 3, -17.89, 5, 5, -5, NULL),
+                (9999999999, 0, 99999999.99, 127, 2147483647, 9223372036854775807, 4294967295),
+                (NULL, 1, NULL, 1, 1, 1, 1), (3, 1, 1, NULL, NULL, NULL, NULL);""", """
+                  c |          n |  m |  y |          b |          u |        w |  f |         nd | weight
+                -------------------------------------------------------------------------------------------
+                  2 |          2 |  2 |  2 |          2 |          2 | 74141290 |  2 |         -5 | 1
+                 -2 |         -2 | -2 | -2 |         -2 |            |        3 | -3 |          5 | 1
+                  4 | 1410065411 |  4 | 60 | 9999999999 | 1410065409 |        0 |  4 | 2147483647 | 1
+                    |            |    |    |            |            |        1 |    |            | 1
+                  3 |            |  3 |    |            |            |        1 |  1 |            | 1""");
+    }
 }

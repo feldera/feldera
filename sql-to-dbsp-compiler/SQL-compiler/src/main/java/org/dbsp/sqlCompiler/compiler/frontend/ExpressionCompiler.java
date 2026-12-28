@@ -674,7 +674,8 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
             else if (leftType.is(DBSPTypeBinary.class) && rightType.is(DBSPTypeBinary.class))
                 expressionResultType = typeWithNull;
             else if (leftType.is(DBSPTypeDecimal.class) && rightType.is(DBSPTypeDecimal.class))
-                expressionResultType = typeWithNull;
+                // DECIMAL(p, 0) % INT has type INT; the type of the divisor holds every remainder
+                expressionResultType = type.is(DBSPTypeDecimal.class) ? typeWithNull : rightType.withMayBeNull(anyNull);
             else
                 throw new UnsupportedException("Operation " + opcode + " on " +
                         left.getType().asSqlString() + " and " + right.getType().asSqlString(), node);
