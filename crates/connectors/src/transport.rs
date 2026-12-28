@@ -323,6 +323,7 @@ pub fn output_transport_config_to_endpoint(
         TransportConfig::RedisOutput(config) => Ok(Some(Box::new(RedisOutputEndpoint::new(
             config,
             endpoint_name,
+            shutdown,
             redactor.clone(),
         )?))),
         #[cfg(feature = "with-s2")]
@@ -514,6 +515,7 @@ mod tests {
             )
             .unwrap(),
             "redis_out",
+            CancellationToken::new(),
             endpoint_redactor(protocol, reference),
         )
         .err()
