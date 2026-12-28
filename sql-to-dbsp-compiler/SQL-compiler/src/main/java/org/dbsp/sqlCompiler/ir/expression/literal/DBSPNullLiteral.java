@@ -56,7 +56,7 @@ public final class DBSPNullLiteral extends DBSPLiteral {
 
     @Override
     public DBSPExpression deepCopy() {
-        return this;
+        return new DBSPNullLiteral();
     }
 
     @Override
