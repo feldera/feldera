@@ -71,6 +71,7 @@ testing = [
     "dep:proptest",
     "dep:proptest-derive",
     "dep:rkyv",
+    "dep:size-of",
     "dep:tempfile",
 ]
 
@@ -106,7 +107,6 @@ serde_arrow = { workspace = true }
 serde_dynamo = { workspace = true, optional = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_json_path_to_error = { workspace = true }
-size-of = { workspace = true }
 tokio = { workspace = true, features = ["sync", "macros", "rt", "time"] }
 tokio-util = { workspace = true, features = ["io", "rt"] }
 tracing = { workspace = true }
@@ -118,6 +118,7 @@ postgres = { workspace = true, optional = true }
 proptest = { workspace = true, optional = true }
 proptest-derive = { workspace = true, optional = true }
 rkyv = { workspace = true, features = ["std", "size_64"], optional = true }
+size-of = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -141,6 +142,7 @@ proptest-derive = { workspace = true }
 rkyv = { workspace = true, features = ["std", "size_64"] }
 serial_test = { workspace = true }
 tikv-jemallocator = { workspace = true }
+size-of = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 

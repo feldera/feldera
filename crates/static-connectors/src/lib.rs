@@ -10,6 +10,7 @@
 
 pub(crate) mod bootstrap;
 mod catalog;
+mod counted;
 pub mod deinput;
 pub mod engine;
 pub mod format;
