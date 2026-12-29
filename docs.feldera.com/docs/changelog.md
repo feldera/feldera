@@ -87,6 +87,10 @@ Source edition can be found on github.
   stall.  The new settings `max_retries` and `timeout` control this.  See
   [Connection and retries](/connectors/sinks/redis#connection-and-retries).
 
+- Behavior change (SQL): `DISTINCT` in the window functions `FIRST_VALUE`,
+  `LAST_VALUE`, `LAG`, and `LEAD` is an error also with `IGNORE NULLS` or
+  `RESPECT NULLS`; it was ignored.
+
 ## v0.401.0
 
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and

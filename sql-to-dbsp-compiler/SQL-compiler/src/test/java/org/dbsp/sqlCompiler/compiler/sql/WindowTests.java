@@ -992,6 +992,29 @@ public class WindowTests extends ScottBaseTests {
         }
     }
 
+    /** DISTINCT in a window aggregate is rejected also when FILTER, IGNORE NULLS, or RESPECT NULLS follows the aggregate */
+    @Test
+    public void issue8568() {
+        for (String call : List.of(
+                "SUM(DISTINCT x) FILTER (WHERE x > 10)",
+                "COUNT(DISTINCT x) FILTER (WHERE x > 10)",
+                "ARRAY_AGG(DISTINCT x) IGNORE NULLS",
+                "ARRAY_AGG(DISTINCT x) RESPECT NULLS"))
+            this.statementsFailingInCompilation(
+                    "CREATE TABLE t (x INT); CREATE VIEW v AS SELECT " + call + " OVER () FROM t;",
+                    "Not supported: Window aggregates do not support DISTINCT.");
+        // DISTINCT does not change the result of MAX.  Validated on DuckDB
+        var ccs = this.getCCS("""
+                CREATE TABLE t (x INT);
+                CREATE VIEW v AS SELECT x, MAX(DISTINCT x) FILTER (WHERE x < 20) OVER () AS m FROM t;""");
+        ccs.step("INSERT INTO t VALUES (5), (12), (12), (30);", """
+                 x  | m  | weight
+                ------------------
+                 5  | 12 | 1
+                 12 | 12 | 2
+                 30 | 12 | 1""");
+    }
+
     /** A window frame with EXCLUDE is rejected for all window functions */
     @Test
     public void issue8538() {
