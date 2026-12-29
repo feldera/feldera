@@ -10,6 +10,12 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Behavior change (Parquet output): a file ends when the values of its records
+  take about 128 MiB in memory, also if it holds fewer than
+  [`buffer_size_records`](/formats/parquet#output-configuration) records.
+  Before, the output failed when one file had more than 2 GiB of text in a
+  column.
+
 - Behavior change (SQL): `%` and `MOD` with a `REAL` or `DOUBLE` operand
   compute a floating point value. The operands were converted to `DECIMAL`
   before.
