@@ -151,7 +151,7 @@ jobs:
     runs-on: k8s-dev-amd64
     timeout-minutes: 90
     container:
-      image: ghcr.io/feldera/feldera-dev:sha-6b55e7712dc63d4bef432a1468e360209a32c2e3
+      image: ghcr.io/feldera/feldera-dev:sha-394361c9afa2783acfe33b815faea47fcdc8ef1c
     permissions:
       # for the Anthropic WIF token exchange
       id-token: write
