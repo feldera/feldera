@@ -502,6 +502,8 @@ pub(super) async fn cleanup_gen2_udf_compilation(
             profile_dir.join("deps"),
             profile_dir.join(".fingerprint"),
             profile_dir.join("incremental"),
+            // Since Cargo 1.100, all intermediate artifacts of a package.
+            profile_dir.join("build"),
             profile_dir,
         ]);
     }
@@ -516,8 +518,8 @@ pub(super) async fn cleanup_gen2_udf_compilation(
 }
 
 /// Removes an entry of a UDF crate whose pipeline no longer exists. Every entry of a UDF
-/// crate starts with the crate name (the library with `lib` before it), followed by `.` and
-/// an extension or `-` and a hash; entries of other crates are ignored.
+/// crate starts with the crate name (the library with `lib` before it), followed by nothing,
+/// by `.` and an extension, or by `-` and a hash; entries of other crates are ignored.
 fn decide_gen2_udf_cleanup(name: &str, existing_crates: &HashSet<String>) -> CleanupDecision {
     let name = name.strip_prefix("lib").unwrap_or(name);
     let crate_name = name.split(['.', '-']).next().unwrap_or(name);
@@ -909,6 +911,16 @@ mod test {
                     ),
                     (profile_dir.join(".fingerprint").join(&hashed), true),
                     (profile_dir.join("incremental").join(&hashed), true),
+                    // The layout of Cargo 1.100 and later.
+                    (
+                        profile_dir
+                            .join("build")
+                            .join(crate_name)
+                            .join("0123456789abcdef")
+                            .join("out")
+                            .join(format!("lib{hashed}.rmeta")),
+                        false,
+                    ),
                 ]);
             }
             entries

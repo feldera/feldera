@@ -2755,6 +2755,26 @@ async fn cleanup_rust_compilation(
                     .await?,
                 );
             }
+
+            // target/<folder>/build: "<artifact name>" since Cargo 1.100, which keeps all
+            // intermediate artifacts of a package there. Earlier versions keep only the
+            // build script output there, as "<artifact name>-<other>".
+            let build_dir = target_subdir.join("build");
+            if build_dir.is_dir() {
+                let deletion_clone = deletion.clone();
+                found.append(
+                    &mut cleanup_specific_directories(
+                        &format!("Rust compilation target/{target_profile_folder}/build"),
+                        &build_dir,
+                        Arc::new(move |name: &str, _metadata: Option<std::fs::Metadata>| {
+                            decide_cleanup(name, Some((false, '-')), &deletion_clone)
+                        }),
+                        false,
+                        false,
+                    )
+                    .await?,
+                );
+            }
         }
     }
 
@@ -3514,6 +3534,89 @@ mod test {
                 assert_eq!(retry_delay_ms, 2000);
             }
             _ => panic!("Expected HttpUpload mode"),
+        }
+    }
+
+    /// The cleanup removes the build outputs of a crate whose retention ended and keeps
+    /// those of a crate in use, in the target layout of Cargo before 1.100 and since.
+    #[tokio::test]
+    async fn cleanup_sweeps_both_target_layouts() {
+        use crate::compiler::rust_compiler::{
+            CLEANUP_RETENTION, cargo_profile_dir, cleanup_rust_compilation,
+        };
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+        use std::time::SystemTime;
+
+        let test = CompilerTest::new().await;
+        let tenant_id = TenantRecord::default().id;
+        let existing_id = test.create_pipeline(tenant_id, "p1", "v0", "").await;
+        let rust_compilation_dir = test.compiler_config.working_dir().join("rust-compilation");
+        let in_use = crate_name_pipeline_main(existing_id);
+        let expired = crate_name_pipeline_main(PipelineId(uuid::Uuid::now_v7()));
+
+        // The crate of the existing pipeline lists itself as in use.
+        let crate_dir = rust_compilation_dir.join("crates").join(&in_use);
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("crates.json"),
+            serde_json::to_string(&[&in_use]).unwrap(),
+        )
+        .unwrap();
+        // The retention of the other crate ended.
+        let cleanup_state =
+            BTreeMap::from([(expired.clone(), SystemTime::now() - 2 * CLEANUP_RETENTION)]);
+        std::fs::write(
+            rust_compilation_dir.join("target_cleanup.json"),
+            serde_json::to_string(&cleanup_state).unwrap(),
+        )
+        .unwrap();
+
+        // (entry, is_directory) for what builds of the crate leave behind.
+        let profile_dir = cargo_profile_dir(&rust_compilation_dir, &CompilationProfile::Optimized);
+        let entries_of = |crate_name: &str| -> Vec<(PathBuf, bool)> {
+            let hashed = format!("{crate_name}-0123456789abcdef");
+            vec![
+                (profile_dir.join(format!("{crate_name}.d")), false),
+                // Cargo before 1.100.
+                (profile_dir.join("deps").join(format!("{hashed}.d")), false),
+                (profile_dir.join(".fingerprint").join(&hashed), true),
+                (profile_dir.join("incremental").join(&hashed), true),
+                // Cargo 1.100 and later.
+                (
+                    profile_dir
+                        .join("build")
+                        .join(crate_name)
+                        .join("0123456789abcdef")
+                        .join("out")
+                        .join(format!("lib{hashed}.rmeta")),
+                    false,
+                ),
+            ]
+        };
+        let shared = (
+            profile_dir.join("build").join("arrow-array").join("0a1b"),
+            true,
+        );
+        let kept = entries_of(&in_use);
+        let removed = entries_of(&expired);
+        for (path, is_directory) in kept.iter().chain(&removed).chain([&shared]) {
+            if *is_directory {
+                std::fs::create_dir_all(path).unwrap();
+            } else {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "").unwrap();
+            }
+        }
+
+        if let Err(error) = cleanup_rust_compilation(&test.compiler_config, test.db.clone()).await {
+            panic!("cleanup failed: {error}");
+        }
+        for (path, _) in kept.iter().chain([&shared]) {
+            assert!(path.exists(), "{} is kept", path.display());
+        }
+        for (path, _) in &removed {
+            assert!(!path.exists(), "{} is removed", path.display());
         }
     }
 
