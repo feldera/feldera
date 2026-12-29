@@ -10,6 +10,7 @@ import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.core.Correlate;
 import org.apache.calcite.rel.core.Join;
+import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.Uncollect;
 import org.apache.calcite.rel.hint.Hintable;
 import org.apache.calcite.rel.hint.RelHint;
@@ -97,6 +98,17 @@ public class CalciteOptimizer implements IWritesLogs {
             recurse += 1;
         return recurse;
     }
+
+    /** Expands an OR in the condition of an inner join into a UNION ALL of joins.
+     * For an outer join the Calcite rule creates ANTI joins, which the compiler does not support. */
+    // TODO: use the Calcite rule for all joins once the compiler supports SEMI and ANTI joins,
+    // https://github.com/feldera/feldera/issues/7213
+    static final RelOptRule INNER_JOIN_EXPAND_OR_TO_UNION =
+            CoreRules.JOIN_EXPAND_OR_TO_UNION_RULE.config
+                    .withOperandSupplier(b -> b.operand(Join.class)
+                            .predicate(join -> join.getJoinType() == JoinRelType.INNER)
+                            .anyInputs())
+                    .toRule();
 
     public interface CalciteOptimizerStep {
         /** Name of the optimizer step */
@@ -444,7 +456,7 @@ public class CalciteOptimizer implements IWritesLogs {
                         // CoreRules.FILTER_INTO_JOIN, // replaced by the rule above
                         CoreRules.EXPAND_FILTER_DISJUNCTION_GLOBAL,
                         CoreRules.EXPAND_JOIN_DISJUNCTION_GLOBAL,
-                        CoreRules.JOIN_EXPAND_OR_TO_UNION_RULE,
+                        INNER_JOIN_EXPAND_OR_TO_UNION,
                         CoreRules.JOIN_PUSH_EXPRESSIONS,
                         // CoreRules.JOIN_PUSH_TRANSITIVE_PREDICATES, // I think this is broken
                         new FilterJoinRule.JoinConditionPushRule(),
@@ -584,7 +596,7 @@ public class CalciteOptimizer implements IWritesLogs {
                         // CoreRules.JOIN_CONDITION_PUSH,
                         // CoreRules.FILTER_INTO_JOIN,
                         CoreRules.JOIN_PUSH_EXPRESSIONS,
-                        CoreRules.JOIN_EXPAND_OR_TO_UNION_RULE,
+                        INNER_JOIN_EXPAND_OR_TO_UNION,
                         CoreRules.EXPAND_FILTER_DISJUNCTION_GLOBAL,
                         CoreRules.EXPAND_JOIN_DISJUNCTION_GLOBAL
                 );
