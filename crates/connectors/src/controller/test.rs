@@ -2237,6 +2237,9 @@ enum DriverCall {
     /// transaction, for a runtime that records joins.
     Join(Initiators),
 
+    /// `resume`.
+    Resume,
+
     /// `roll_back`.
     RollBack,
 
@@ -2349,7 +2352,13 @@ impl CircuitDriver for RecordingDriver {
         self.open.clone()
     }
 
-    /// The engine resumed no transaction of its own, so there is none to drop.
+    /// The engine holds no open transaction of its own, so there is none to resume.
+    fn resume(&mut self) -> Result<(), ControllerError> {
+        self.record(DriverCall::Resume);
+        Ok(())
+    }
+
+    /// The engine holds no open transaction of its own, so there is none to drop.
     fn roll_back(&mut self) -> Result<(), ControllerError> {
         self.record(DriverCall::RollBack);
         Ok(())
@@ -2740,6 +2749,13 @@ fn start_open_transaction_test(
     (controller, calls)
 }
 
+/// The calls among `calls` that decide what becomes of an open transaction.
+fn decisions(calls: &Mutex<Vec<DriverCall>>) -> Vec<DriverCall> {
+    let calls = calls.lock().unwrap();
+    let decides = |call: &&DriverCall| matches!(call, DriverCall::Resume | DriverCall::RollBack);
+    calls.iter().filter(decides).cloned().collect()
+}
+
 /// The state of the first commit after which the input endpoint `file_in` of a test of an
 /// open transaction has read all of `file`.
 fn commit_after_the_file(
@@ -2804,9 +2820,10 @@ fn an_open_transaction_moves_its_inputs_past_the_checkpoint() {
     assert_eq!(input_statistics["b"].circuit_input_records, 2);
 }
 
-/// An engine resumed a transaction whose input had not ended: the input endpoint resumes after
-/// the input that the transaction holds, the controller's next transaction is the open one,
-/// and it counts that input as processed. The controller commits nothing at the start.
+/// An engine holds an open transaction whose input had not ended: the controller resumes it once,
+/// before any other call. The input endpoint resumes after the input that the transaction holds,
+/// the controller's next transaction is the open one, and it counts that input as processed. The
+/// controller commits nothing at the start.
 #[engine_test]
 pub fn an_open_transaction_resumes_its_inputs_after_what_it_holds(engine: &dyn PipelineTestEngine) {
     let (file, held) = open_transaction_input();
@@ -2824,6 +2841,12 @@ pub fn an_open_transaction_resumes_its_inputs_after_what_it_holds(engine: &dyn P
     // Three records that the transaction holds and three read after them; a reread of the
     // file would count nine.
     assert_eq!(commit.state.processed_records, 6);
+    let recorded = calls.lock().unwrap().clone();
+    assert!(
+        matches!(recorded.first(), Some(DriverCall::Resume)),
+        "{recorded:?}"
+    );
+    assert_eq!(decisions(&calls).len(), 1, "{recorded:?}");
     // The first transaction is the open one, with the input that it holds.
     let first = commit_states(&calls).remove(0);
     assert_eq!(first.state.transaction_number, 1);
@@ -2835,9 +2858,9 @@ pub fn an_open_transaction_resumes_its_inputs_after_what_it_holds(engine: &dyn P
     controller.stop().unwrap();
 }
 
-/// An engine resumed a transaction whose input had ended: the controller commits it before its
-/// input endpoint starts, with the state that holds the transaction's input, and the endpoint
-/// then resumes after that input.
+/// An engine holds an open transaction whose input had ended: the controller resumes it and
+/// commits it before its input endpoint starts, with the state that holds the transaction's
+/// input, and the endpoint then resumes after that input.
 #[engine_test]
 pub fn an_open_transaction_whose_input_ended_commits_at_the_start(engine: &dyn PipelineTestEngine) {
     let (file, held) = open_transaction_input();
@@ -2854,8 +2877,13 @@ pub fn an_open_transaction_whose_input_ended_commits_at_the_start(engine: &dyn P
     let (controller, calls) = start_open_transaction_test(engine, open, file.path());
     {
         let calls = calls.lock().unwrap();
-        let [DriverCall::Transaction(begun, Some(resumed)), ..] = calls.as_slice() else {
-            panic!("the first call commits the open transaction: {calls:?}");
+        let [
+            DriverCall::Resume,
+            DriverCall::Transaction(begun, Some(resumed)),
+            ..,
+        ] = calls.as_slice()
+        else {
+            panic!("the first calls resume and commit the open transaction: {calls:?}");
         };
         // The controller started the transaction on its own when it resumed it.
         assert!(begun.is_empty(), "{begun:?}");
@@ -2882,7 +2910,7 @@ pub fn an_open_transaction_whose_input_ended_commits_at_the_start(engine: &dyn P
     controller.stop().unwrap();
 }
 
-/// An engine resumed a transaction that the API started: the controller drops it instead of
+/// An engine holds an open transaction that the API started: the controller drops it instead of
 /// resuming it, whether its input had ended or not. The input endpoint starts at its position
 /// in the checkpoint, which is the start of its file here, and none of the dropped input
 /// counts as processed.
@@ -2921,6 +2949,7 @@ pub fn an_open_transaction_that_the_api_started_is_rolled_back(engine: &dyn Pipe
             matches!(recorded.first(), Some(DriverCall::RollBack)),
             "{ended}: {recorded:?}"
         );
+        assert_eq!(decisions(&calls).len(), 1, "{ended}: {recorded:?}");
         assert_eq!(
             commit_states(&calls)[0].state.transaction_number,
             1,
@@ -3222,6 +3251,7 @@ pub fn an_endpoint_continues_no_transaction_that_the_engine_did_not_resume(
     };
     for (takes_state, open) in [(false, None), (true, Some(of_another_endpoint))] {
         let case = format!("the engine resumed {open:?}");
+        let resumes = usize::from(open.is_some());
         let (controller, _manual, calls) = start_commit_state_test(
             engine,
             CommitStateTest {
@@ -3257,6 +3287,8 @@ pub fn an_endpoint_continues_no_transaction_that_the_engine_did_not_resume(
                 .is_some_and(|initiators| initiators.connectors.contains_key("transactional"))
         });
         assert!(!started_by_the_endpoint, "{case}");
+        // Without an open transaction there is nothing to decide.
+        assert_eq!(decisions(&calls).len(), resumes, "{case}");
         controller.stop().unwrap();
     }
 }
