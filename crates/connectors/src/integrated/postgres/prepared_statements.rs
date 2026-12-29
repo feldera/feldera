@@ -171,7 +171,7 @@ impl RawQueries {
 }
 
 /// Quotes `name` as a PostgreSQL identifier, preserving its case.
-fn quote_identifier(name: &str) -> String {
+pub(super) fn quote_identifier(name: &str) -> String {
     format!(r#""{}""#, name.replace('"', r#""""#))
 }
 
