@@ -3,6 +3,7 @@ use crate::secret::Secret;
 use crate::size::{ConfigSize, LegacySizeUnit};
 use serde::{Deserialize, Serialize};
 use std::fmt::Display;
+use std::time::Duration;
 use utoipa::ToSchema;
 
 /// PostgreSQL write mode.
@@ -634,6 +635,37 @@ pub struct PostgresWriterConfig {
     /// supported only in `materialized` mode.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_columns: Vec<PostgresExtraColumn>,
+
+    /// How long the connector waits for PostgreSQL to respond to a login, a
+    /// statement, or the `COMMIT` of a batch, for example `5m`. The default is
+    /// `5m`.
+    ///
+    /// The connector measures this time itself, so the limit also ends a wait that
+    /// the server cannot end. For example, a pooler can lose its connection to the
+    /// server while a `COMMIT` is in flight. When a statement times out, the
+    /// connector asks the server to cancel it and closes the connection. Unless the
+    /// statement is a `COMMIT` that the server completed, the connector then writes
+    /// the batch again through a new connection, as it does after any transient
+    /// failure.
+    ///
+    /// Set this longer than the slowest statement and the slowest `COMMIT` on the
+    /// table. Time spent waiting for a lock counts, so also keep it longer than
+    /// `lock_timeout`. If a `COMMIT` times out and the server completes it without
+    /// a response that reaches the connector, the connector writes the batch a
+    /// second time. In `cdc` mode, the table then contains duplicate rows.
+    ///
+    /// `0s` disables the limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, default = default_response_timeout)]
+    pub response_timeout: Option<ConfigDuration>,
+}
+
+/// The time limit for the answer to a call when the connector configuration
+/// does not set one.
+pub const DEFAULT_RESPONSE_TIMEOUT: ConfigDuration = ConfigDuration::from_secs(5 * 60);
+
+fn default_response_timeout() -> String {
+    DEFAULT_RESPONSE_TIMEOUT.to_string()
 }
 
 /// The `lock_timeout` of a batch transaction when the connector configuration does not set one.
@@ -761,6 +793,14 @@ impl PostgresWriterConfig {
 
         Ok(())
     }
+
+    /// The time limit for the answer of PostgreSQL to one call, from the field
+    /// [`response_timeout`](Self#structfield.response_timeout). `None` stands
+    /// for no limit.
+    pub fn response_timeout(&self) -> Option<Duration> {
+        let limit = self.response_timeout.unwrap_or(DEFAULT_RESPONSE_TIMEOUT);
+        (!limit.is_zero()).then(|| limit.into())
+    }
 }
 
 impl crate::sensitive::SensitiveValues for PostgresReaderConfig {
@@ -825,6 +865,23 @@ mod tests {
             assert!(!debug.contains(key));
             assert!(debug.contains("[REDACTED]"));
         }
+    }
+
+    /// `response_timeout` has a default, and `0s` removes the limit.
+    #[test]
+    fn response_timeout_has_a_default_and_zero_removes_the_limit() {
+        let limit = |response_timeout: Option<&str>| {
+            let mut json = json!({"uri": "postgres://localhost", "table": "t"});
+            if let Some(response_timeout) = response_timeout {
+                json["response_timeout"] = json!(response_timeout);
+            }
+            serde_json::from_value::<PostgresWriterConfig>(json)
+                .unwrap()
+                .response_timeout()
+        };
+        assert_eq!(limit(None), Some(Duration::from_secs(5 * 60)));
+        assert_eq!(limit(Some("1500ms")), Some(Duration::from_millis(1500)));
+        assert_eq!(limit(Some("0s")), None);
     }
 
     fn writer_config(extra_columns: serde_json::Value) -> PostgresWriterConfig {

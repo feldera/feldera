@@ -118,6 +118,11 @@ public class PostgresWriterConfig implements IValidateConfig {
     @JsonProperty(EXTRA_COLUMNS)
     public List<JsonNode> extraColumns = null;
 
+    /** Time limit for the answer of PostgreSQL to one call, for example {@code "5m"}. */
+    @Nullable
+    @JsonProperty("response_timeout")
+    public JsonNode responseTimeout = null;
+
     @Override
     public boolean validate(ConfigReporter reporter) {
         boolean ok = true;
@@ -182,6 +187,8 @@ public class PostgresWriterConfig implements IValidateConfig {
             ok = false;
         if (!ConfigDuration.check(reporter,
                 "idle_in_transaction_timeout", this.idleInTransactionTimeout))
+            ok = false;
+        if (!ConfigDuration.check(reporter, "response_timeout", this.responseTimeout))
             ok = false;
         return ok;
     }

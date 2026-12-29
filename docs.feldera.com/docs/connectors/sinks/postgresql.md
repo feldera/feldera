@@ -36,6 +36,7 @@ in the PostgreSQL table.
 | `lock_timeout`                   | string  | `"30s"`        | How long a statement of a batch waits for a lock that another session holds, such as `"30s"`. The connector sets it with `SET LOCAL lock_timeout` after it begins the transaction of each batch, which replaces any value from the server, a role, the database, or the `options` of the URI. When the wait ends, the connector writes the batch again. `"0s"` sends no setting, so the value of the session applies. See [a pipeline that stops with a transaction open](#a-pipeline-that-stops-with-a-transaction-open). |
 | `idle_in_transaction_timeout`    | string  | `"5m"`         | How long the server lets the connection of a worker thread stay idle inside an open transaction before it ends the session, such as `"5m"`. The connector sets it with `SET LOCAL idle_in_transaction_session_timeout` after it begins the transaction of each batch. `"0s"` sends no setting, so the value of the session applies. See [a pipeline that stops with a transaction open](#a-pipeline-that-stops-with-a-transaction-open). |
 | `extra_columns`                  | array of strings or objects | `[]` | The PostgreSQL columns that the Feldera view does not write. A string names a column into which the connector writes the value last set by the `set_extra_columns` command. An object, such as `{"name": "updated_at", "on_update": "default"}`, names a column that PostgreSQL populates from the column's default. See [Extra columns](#extra-columns). |
+| `response_timeout`               | string  | `"5m"`         | How long the connector waits for PostgreSQL to respond to a login or a statement, for example `"5m"`. When a statement times out, the connector cancels it, closes the connection, and writes the batch again through a new connection. `"0s"` disables the limit. See [Calls that hang](#calls-that-hang). |
 
 [*]: Required fields
 
@@ -245,6 +246,7 @@ or its rows.
 | A connection pooler, such as PgBouncer, reports an error and ends the session. An example is a pooler that cannot log in to the server. | The same. |
 | The server cannot write through this session. An example is a session that a pooler holds on the old primary after a failover (SQLSTATE `25006`). | Opens a new connection and writes the batch again. From the third attempt, waits before each attempt: 1 second, then 1 second more each time, to a maximum of 60 seconds. |
 | The server cancels a statement, cannot get a lock in time, has a deadlock or a serialization failure, has no disk space or memory, or reports a system error or an internal error (SQLSTATE `55P03` and classes `40`, `53`, `57`, `58`, `XX`). | The same. This also applies when the server answers and does not prepare the statements of the connector after a new connection. |
+| PostgreSQL does not respond to a statement within `response_timeout`. An example is a pooler that has lost its connection to the server while a `COMMIT` is in flight. | Cancels the statement, opens a new connection, and writes the batch again. See [Calls that hang](#calls-that-hang). |
 | A worker fails to write the same batch in `max_retries` + 1 attempts. | Reports an error and drops the batch. Without `max_retries`, the connector writes the batch again until it succeeds. |
 | The server rejects the login at pipeline start. Examples include invalid credentials, a missing database, or a role without access. | The pipeline fails to start and reports the cause. |
 | The server rejects the login after the pipeline starts. | The connector waits for access and reports itself as unhealthy with the cause. |
@@ -269,7 +271,8 @@ While a worker retries a failure, the connector reports itself as unhealthy in
 its [status](/api/#operation/get_pipeline_output_connector_status) and gives the cause. It also reports
 itself as unhealthy when a database call takes 30 seconds without an answer
 or an error. When the call returns, the connector reports itself as healthy
-again if no worker still has a failure or a slow call. A failure that the
+again if no worker still has a failure or a slow call. `response_timeout`
+ends a call that hangs. A failure that the
 connector retries loses no rows, so it is not an error. When the connector
 drops a batch, it reports an error, because the rows of the batch are lost.
 At the end of each batch, dropped or not, no worker retries, so the connector
@@ -392,6 +395,76 @@ commit, for example for a table with partitions on foreign servers.
   writes the same view values but evaluates `on_update: "default"` again.
   An insert ignored by `ON CONFLICT DO NOTHING` leaves the existing row alone.
 - In CDC mode, the table can contain duplicate rows.
+
+#### Calls that hang
+
+A statement can hang: the server never responds, and the connection reports
+no error. For example, a pooler such as PgBouncer can lose its connection to
+the server while a `COMMIT` is in flight. If the network silently drops
+packets, the pooler keeps retransmitting the `COMMIT` and detects the failure
+only when TCP gives up, which takes about 15 minutes with the Linux defaults.
+Meanwhile, the connection between the connector and the pooler is healthy, so
+neither the TCP settings of the connector nor a timeout on the server ends
+the wait.
+
+`response_timeout` (default `5m`) limits how long the connector waits for the
+server to respond to a login or to a statement: a prepare, `BEGIN`, the
+`SET LOCAL` that sets the timeouts, a write, `COMMIT`, or `ROLLBACK`. When a
+statement times out, the connector:
+
+1. Sends a cancel request for the statement, then waits up to 5 seconds for
+   the response to the statement. PostgreSQL does not respond to the cancel
+   request itself. The cancel request matters because a server does not notice
+   a closed connection while a statement runs: without it, the statement
+   would run to completion and hold its locks until then.
+2. Closes the connection. The connector does not reuse it, because a cancel
+   request can arrive late and abort a later statement on the same connection.
+3. Continues with the next batch, if the statement was a `COMMIT` and the
+   server reported in step 1 that it succeeded.
+4. Otherwise, opens a new connection and writes the batch again, as it does
+   after a dropped connection.
+
+| What timed out | Attempts of `max_retries` used |
+|---|---|
+| Login, `BEGIN` | 0 |
+| `SET LOCAL` that sets the timeouts | 1 |
+| Prepare, after a new connection | 1 if the server responds to the prepare after the cancel request, 0 otherwise |
+| Write, `COMMIT` | 1 |
+
+Set `response_timeout` longer than the slowest statement and the slowest
+`COMMIT` on the table. Time spent waiting for a lock counts, so also keep
+`response_timeout` longer than `lock_timeout`. Otherwise, the connector
+cancels a statement that is waiting for a lock before `lock_timeout` expires.
+
+A statement that always takes longer than `response_timeout` fails on every
+attempt. Without `max_retries`, that batch blocks all later batches. With
+`max_retries`, the connector drops the batch after the last attempt.
+
+If a `COMMIT` gets no response even after the cancel request, the connector
+cannot tell whether PostgreSQL committed the batch, just as when the
+connection drops during `COMMIT`. In CDC mode, the retry can then leave
+duplicate rows in the table.
+
+:::warning Synchronous replication
+
+With synchronous replication (`synchronous_standby_names`), a `COMMIT` waits
+until a standby confirms the transaction. A cancel request does not abort
+that `COMMIT`: PostgreSQL stops waiting and reports success, although only
+the primary is guaranteed to have the batch. The connector then moves on to
+the next batch and logs a warning. If the primary fails before a standby
+receives the batch, the batch is lost.
+
+To keep the wait for the standby, set `response_timeout` longer than the
+longest time that the server can be without a standby, or set it to `"0s"`.
+
+:::
+
+Set `response_timeout` to `"0s"` for no limit.
+
+A pooler can end the same wait on its side. In PgBouncer,
+[`tcp_user_timeout`](https://www.pgbouncer.org/config.html#tcp_user_timeout)
+limits the time that data sent to the server can stay without an
+acknowledgment.
 
 ## Data type mapping
 

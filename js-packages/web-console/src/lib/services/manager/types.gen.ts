@@ -5648,6 +5648,28 @@ export type PostgresWriterConfig = {
    */
   on_conflict_do_nothing?: boolean
   /**
+   * How long the connector waits for PostgreSQL to respond to a login, a
+   * statement, or the `COMMIT` of a batch, for example `5m`. The default is
+   * `5m`.
+   *
+   * The connector measures this time itself, so the limit also ends a wait that
+   * the server cannot end. For example, a pooler can lose its connection to the
+   * server while a `COMMIT` is in flight. When a statement times out, the
+   * connector asks the server to cancel it and closes the connection. Unless the
+   * statement is a `COMMIT` that the server completed, the connector then writes
+   * the batch again through a new connection, as it does after any transient
+   * failure.
+   *
+   * Set this longer than the slowest statement and the slowest `COMMIT` on the
+   * table. Time spent waiting for a lock counts, so also keep it longer than
+   * `lock_timeout`. If a `COMMIT` times out and the server completes it without
+   * a response that reaches the connector, the connector writes the batch a
+   * second time. In `cdc` mode, the table then contains duplicate rows.
+   *
+   * `0s` disables the limit.
+   */
+  response_timeout?: string | null
+  /**
    * The table to write the output to.
    */
   table: string

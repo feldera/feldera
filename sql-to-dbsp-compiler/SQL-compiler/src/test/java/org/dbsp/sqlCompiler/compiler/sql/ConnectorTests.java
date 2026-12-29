@@ -1595,6 +1595,42 @@ public class ConnectorTests extends BaseSQLTests {
     }
 
     @Test
+    public void postgresWriterResponseTimeout() {
+        for (String timeout : new String[] {"\"5m\"", "\"1500ms\"", "\"0s\"", "null"}) {
+            viewConnectorTest("""
+                    "transport": {
+                      "name": "postgres_output",
+                      "config": {
+                        "uri": "postgres://localhost/db",
+                        "table": "t",
+                        "response_timeout": %s
+                      }
+                    }""".formatted(timeout));
+        }
+        viewConnectorTest("""
+                "transport": {
+                  "name": "postgres_output",
+                  "config": {
+                    "uri": "postgres://localhost/db",
+                    "table": "t",
+                    "response_timeout": "30"
+                  }
+                }""",
+                "\"response_timeout\": '30' has no unit");
+        // The pipeline reads this field as a string only.
+        viewConnectorTest("""
+                "transport": {
+                  "name": "postgres_output",
+                  "config": {
+                    "uri": "postgres://localhost/db",
+                    "table": "t",
+                    "response_timeout": 30
+                  }
+                }""",
+                "\"response_timeout\": 30 is not a string; expected a duration such as \"30s\"");
+    }
+
+    @Test
     public void postgresWriterUnknownField() {
         viewConnectorTest("""
                 "transport": {

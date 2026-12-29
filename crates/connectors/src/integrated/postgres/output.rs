@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     io::Write,
-    str::FromStr,
     sync::Weak,
     time::{Duration, Instant},
 };
@@ -11,7 +10,7 @@ use std::{
 use super::{
     error::{BackoffError, ConnectionPhase},
     prepared_statements::PreparedStatements,
-    tls::make_tls_connector,
+    session::Session,
 };
 use crate::{ControllerError, util::indexed_operation_type};
 use crate::{
@@ -44,7 +43,7 @@ use feldera_types::{
     transport::postgres::{PostgresWriteMode, PostgresWriterConfig},
 };
 use parking_lot::{Mutex, RwLock};
-use postgres::{Client, NoTls, Statement};
+use postgres::Statement;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
@@ -67,7 +66,8 @@ const MAX_LOST_CAUSE_LEN: usize = 1024;
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// How long the endpoint waits for its worker threads to end when it is
-/// dropped. A worker that is in a call to PostgreSQL can stay there.
+/// dropped. A worker that is in a call to PostgreSQL can stay there until
+/// `response_timeout` ends the call.
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long one database call can take before the connector reports itself
@@ -187,21 +187,10 @@ impl WorkerHealth {
         CallGuard(self.clone())
     }
 
-    /// Rolls `transaction` back, as a recorded database call.
-    fn rollback(&self, transaction: postgres::Transaction<'static>) -> Result<(), LibraryError> {
-        let result = {
-            let _call = self.call("ROLLBACK");
-            transaction.rollback()
-        };
-        result.map_err(LibraryError::wrap)
-    }
-
-    /// Rolls back, and gives the text to add to a batch error if that failed.
-    fn rollback_error_text(&self, transaction: postgres::Transaction<'static>) -> String {
-        match self.rollback(transaction) {
-            Ok(()) => String::new(),
-            Err(e) => format!(" Rolling the transaction back also failed: {e}."),
-        }
+    /// Rolls the transaction of `session` back, as a recorded database call.
+    fn rollback(&self, session: &mut Session) -> Result<(), BackoffError> {
+        let _call = self.call("ROLLBACK");
+        session.rollback()
     }
 }
 
@@ -368,9 +357,8 @@ struct PostgresWorker {
     table: String,
     /// The connection. `None` after a reconnect that failed, until the next
     /// attempt to write a batch connects again.
-    client: Option<postgres::Client>,
+    client: Option<Session>,
     config: PostgresWriterConfig,
-    transaction: Option<postgres::Transaction<'static>>,
     prepared_statements: PreparedStatements,
     insert_buf: Vec<u8>,
     upsert_buf: Vec<u8>,
@@ -399,8 +387,8 @@ struct PostgresWorker {
     /// covers the rows whose statements never ran because an earlier failure had
     /// already aborted the transaction.
     batch_rows: usize,
-    /// What has become of [`Self::transaction`], which decides whether the `pending_batch`
-    /// commits, is written again, or is dropped.
+    /// What has become of the transaction of [`Self::client`], which decides whether the
+    /// `pending_batch` commits, is written again, or is dropped.
     transaction_state: TransactionState,
     /// Why the transaction is [`TransactionState::Lost`], for the error that
     /// reports the batch if the worker cannot write it.
@@ -416,13 +404,8 @@ struct PostgresWorker {
     records_written: Arc<AtomicU64>,
 }
 
-/// Ends any open transaction while the client it borrows is still there.
-///
-/// `transaction` borrows `client` behind the transmute in `batch_start_inner`,
-/// which hides the borrow from the compiler, and struct fields drop in
-/// declaration order, `client` first. So this is not the tidying it looks like:
-/// without it, dropping a worker that still holds a transaction would leave
-/// `Transaction::drop` rolling back over a client that is already gone.
+/// Rolls an open transaction back before the session closes, as a recorded
+/// database call. A pooler can then use the server connection again.
 impl Drop for PostgresWorker {
     fn drop(&mut self) {
         self.discard_transaction();
@@ -484,35 +467,9 @@ fn connect(
     endpoint_name: &str,
     phase: ConnectionPhase,
     health: &WorkerHealth,
-) -> Result<Client, BackoffError> {
-    let mut pgcnf = postgres::Config::from_str(&config.uri)
-        .map_err(LibraryError::wrap)
-        .map_err(|e| {
-            BackoffError::Permanent(anyhow!("error parsing postgres connection string: {e}"))
-        })?;
-    // The driver logs the text of a notice at `info`; it can hold record values.
-    let name = endpoint_name.to_string();
-    pgcnf.notice_callback(move |notice| super::notice::log_notice(&name, &notice));
-
-    let tls = make_tls_connector(&config.tls, endpoint_name).map_err(|error| match phase {
-        ConnectionPhase::Start => BackoffError::Permanent(error),
-        ConnectionPhase::Reconnect => {
-            BackoffError::Temporary(error.context("Restore the TLS certificate or key file"))
-        }
-    })?;
-    if tls.is_some() {
-        tracing::debug!("CA certificate provided, connecting to postgres with TLS");
-    } else {
-        tracing::debug!("no CA certificates provided, connecting to postgres without TLS");
-    }
-    let result = {
-        let _call = health.call("login");
-        match tls {
-            Some(connector) => pgcnf.connect(connector),
-            None => pgcnf.connect(NoTls),
-        }
-    };
-    result.map_err(|error| BackoffError::connecting(error, phase))
+) -> Result<Session, BackoffError> {
+    let _call = health.call("login");
+    Session::connect(config, endpoint_name, phase)
 }
 
 impl PostgresWorker {
@@ -545,7 +502,6 @@ impl PostgresWorker {
             table,
             config: config.clone(),
             client: Some(client),
-            transaction: None,
             prepared_statements,
             key_schema: key_schema.clone(),
             num_rows: 0,
@@ -566,11 +522,34 @@ impl PostgresWorker {
         })
     }
 
+    /// Whether the worker has a transaction that is open.
+    fn in_transaction(&self) -> bool {
+        self.client.as_ref().is_some_and(Session::in_transaction)
+    }
+
+    /// Rolls the transaction back, if there is one.
+    fn rollback(&mut self) -> Result<(), BackoffError> {
+        match self.client.as_mut() {
+            Some(session) if session.in_transaction() => self.health.rollback(session),
+            _ => Ok(()),
+        }
+    }
+
+    /// Rolls the transaction back, if there is one, and gives the text to add
+    /// to a batch error if that failed.
+    fn rollback_error_text(&mut self) -> String {
+        match self.rollback() {
+            Ok(()) => String::new(),
+            Err(e) => format!(
+                " Rolling the transaction back also failed: {}.",
+                e.message()
+            ),
+        }
+    }
+
     /// Rolls back and releases the transaction, if there is one.
     fn discard_transaction(&mut self) {
-        if let Some(transaction) = self.transaction.take() {
-            let _ = self.health.rollback(transaction);
-        }
+        let _ = self.rollback();
     }
 
     fn is_cdc(&self) -> bool {
@@ -585,10 +564,16 @@ impl PostgresWorker {
         &self.key_schema.name
     }
 
-    fn transaction(&mut self) -> AnyResult<&mut postgres::Transaction<'static>> {
-        self.transaction.as_mut().ok_or_else(|| {
-            anyhow!("postgres: attempting to perform a transaction that hasn't been created yet")
-        })
+    /// The session, if it has a transaction that is open.
+    fn transaction(&mut self) -> AnyResult<&mut Session> {
+        self.client
+            .as_mut()
+            .filter(|session| session.in_transaction())
+            .ok_or_else(|| {
+                anyhow!(
+                    "postgres: attempting to perform a transaction that hasn't been created yet"
+                )
+            })
     }
 
     fn exec_statement(
@@ -667,11 +652,10 @@ impl PostgresWorker {
 
         let result = {
             let _call = self.health.call(name);
-            self.transaction()?.execute(&stmt, &[&v])
+            self.transaction()?.execute(name, &stmt, v)
         };
 
-        if let Err(e) = result {
-            let error = BackoffError::from(e);
+        if let Err(error) = result {
             let retry = error.should_retry();
             let source = error.into_source();
             self.transaction_state = if retry {
@@ -811,7 +795,7 @@ impl PostgresWorker {
         };
 
         // The transaction is lost, so drop what it had written from the
-        // count. Release it before the client that it borrows goes away.
+        // count. Roll it back before the session closes.
         self.discard_transaction();
         self.discard_attempt_counts();
 
@@ -1034,10 +1018,7 @@ These statements were successfully prepared before reconnecting. Does the table 
             return Ok(());
         }
 
-        // Roll back and release anything a previous batch left open before
-        // borrowing the client again. The transmute below hides that borrow from
-        // the compiler, so it is on this function to keep two of them from
-        // overlapping.
+        // Roll back anything a previous batch left open.
         self.start_used_attempt = false;
         self.discard_transaction();
         self.discard_attempt_counts();
@@ -1048,18 +1029,10 @@ These statements were successfully prepared before reconnecting. Does the table 
                  one again after an earlier failure"
             ))
         })?;
-        let txn = {
+        {
             let _call = self.health.call("BEGIN");
-            client.transaction()?
-        };
-
-        // SAFETY: The transaction borrows `self.client`. Both live on this
-        // worker's dedicated thread and never move. The borrow ends before the
-        // next one begins: `batch_end_inner` commits or rolls the transaction
-        // back, and the line above releases it on the paths that do not reach
-        // `batch_end_inner`.
-        let transaction: postgres::Transaction<'static> = unsafe { std::mem::transmute(txn) };
-        self.transaction = Some(transaction);
+            client.begin()?;
+        }
 
         // These settings keep a lock held by a dead session from blocking the
         // batch for as long as the server takes to notice the session is gone.
@@ -1069,17 +1042,13 @@ These statements were successfully prepared before reconnecting. Does the table 
         if let Some(settings) = transaction_settings_sql(&self.config) {
             let result = {
                 let _call = self.health.call("SET LOCAL");
-                self.transaction
-                    .as_mut()
-                    .expect("the transaction was just stored")
-                    .batch_execute(&settings)
+                client.set_local(&settings)
             };
             if let Err(error) = result {
                 // The transaction began, so it uses an attempt. Roll it back as a
                 // recorded call, which keeps the error of the `SET` for the report.
                 self.discard_transaction();
                 self.start_used_attempt = true;
-                let error = BackoffError::from(error);
                 // The server refuses the setting each time, so tell the user how to
                 // stop sending it. A failure that can go away needs no change.
                 return Err(if error.should_retry() {
@@ -1102,11 +1071,7 @@ These statements were successfully prepared before reconnecting. Does the table 
         if self.transaction_state == TransactionState::EncodeFailed {
             self.clear_buffers();
             self.discard_attempt_counts();
-            let rollback = self
-                .transaction
-                .take()
-                .map(|transaction| self.health.rollback_error_text(transaction))
-                .unwrap_or_default();
+            let rollback = self.rollback_error_text();
             return Err(BackoffError::Permanent(anyhow!(
                 "a row for table {:?} could not be encoded, so this writer thread wrote \
                  none of its rows of the current batch. The encode failure is reported \
@@ -1129,18 +1094,18 @@ These statements were successfully prepared before reconnecting. Does the table 
             return Err(cause.lost_transaction_error(&self.table));
         }
 
-        let transaction = self.transaction.take().ok_or_else(|| {
-            BackoffError::Permanent(anyhow!(
+        if !self.in_transaction() {
+            return Err(BackoffError::Permanent(anyhow!(
                 "postgres: attempted to commit a transaction that hasn't been started"
-            ))
-        })?;
+            )));
+        }
 
         // Roll back explicitly rather than committing: Postgres would answer the
         // commit with `ROLLBACK` and no error, which would report the rows this
         // transaction wrote as written when they were all discarded.
         if self.transaction_state == TransactionState::Rejected {
             self.discard_attempt_counts();
-            let rollback = self.health.rollback_error_text(transaction);
+            let rollback = self.rollback_error_text();
             return Err(BackoffError::Permanent(anyhow!(
                 "PostgreSQL rejected one of the statements writing to table {:?} and \
                  aborted the transaction, so {} row(s) from the current batch were \
@@ -1156,17 +1121,17 @@ These statements were successfully prepared before reconnecting. Does the table 
             self.discard_attempt_counts();
             let message = "the pipeline stopped before PostgreSQL committed the batch. \
                            Check the target table before replaying the batch.";
-            return Err(BackoffError::Permanent(
-                match self.health.rollback(transaction) {
-                    Ok(()) => anyhow!(message),
-                    Err(e) => anyhow!("{message} The rollback also failed: {e}"),
-                },
-            ));
+            return Err(BackoffError::Permanent(match self.rollback() {
+                Ok(()) => anyhow!(message),
+                Err(e) => anyhow!("{message} The rollback also failed: {}", e.message()),
+            }));
         }
 
         let committed = {
             let _call = self.health.call("COMMIT");
-            transaction.commit()
+            self.transaction()
+                .map_err(BackoffError::Permanent)?
+                .commit()
         };
         committed.inspect_err(|_| self.discard_attempt_counts())?;
 
@@ -1191,8 +1156,9 @@ These statements were successfully prepared before reconnecting. Does the table 
     /// A failure that is not retryable ends the batch: rewriting it would hit
     /// the same error, so the caller reports it instead.
     ///
-    /// If the connection drops during COMMIT, the server may have committed
-    /// the batch even though the worker did not receive the reply. In
+    /// If the connection drops during COMMIT, or the COMMIT gets no answer in
+    /// `response_timeout`, the server may have committed the batch even though
+    /// the worker did not receive the reply. In
     /// `materialized` mode a retry writes the same view values, but an UPDATE
     /// (including ON CONFLICT DO UPDATE) evaluates column defaults again.
     /// In `cdc` mode a retry can append duplicate rows.
@@ -1208,7 +1174,7 @@ These statements were successfully prepared before reconnecting. Does the table 
         let mut failed_starts: u32 = 0;
         let mut last_error = None;
         let mut attempt = 0;
-        if self.transaction.is_none() {
+        if !self.in_transaction() {
             if std::mem::take(&mut self.start_used_attempt) {
                 // `BEGIN` worked and the settings after it failed.
                 attempt = 1;
@@ -1531,7 +1497,7 @@ impl PostgresWorker {
                     let result = self.write_batch();
                     self.clear_buffers();
                     debug_assert!(
-                        self.transaction.is_none(),
+                        !self.in_transaction(),
                         "worker-thread-{} finished a batch with its transaction still open",
                         self.health.worker
                     );
@@ -1724,7 +1690,8 @@ impl Drop for PostgresOutputEndpoint {
                 if !thread.is_finished() {
                     tracing::warn!(
                         "postgres: worker-thread-{worker} of endpoint {:?} is in a call to PostgreSQL \
-                         that does not return; the thread ends with the pipeline process",
+                         that does not return; the thread ends when `response_timeout` ends the \
+                         call, or with the pipeline process",
                         self.endpoint_name
                     );
                     continue;
@@ -2124,6 +2091,16 @@ pub mod tests {
     use postgres::NoTls;
     use serde_json::{Value, json};
 
+    /// Lets a test prepare the statements of the connector in a session of
+    /// its own, which holds the temporary tables of the test.
+    #[cfg(test)]
+    impl crate::integrated::postgres::prepared_statements::Prepare for postgres::Client {
+        fn prepare(&mut self, query: &str) -> Result<postgres::Statement, super::BackoffError> {
+            self.prepare_typed(query, &[postgres::types::Type::VARCHAR])
+                .map_err(super::BackoffError::from)
+        }
+    }
+
     #[cfg(test)]
     fn int_field(name: &str) -> Field {
         Field::new(
@@ -2278,6 +2255,7 @@ pub mod tests {
             cdc_ts_column: "__feldera_ts".to_owned(),
             extra_columns: Vec::new(),
             threads: 4,
+            response_timeout: None,
         }
     }
 
@@ -2726,6 +2704,7 @@ pub mod tests {
                     .into_iter()
                     .map(feldera_types::transport::postgres::PostgresExtraColumn::RuntimeValue)
                     .collect(),
+                response_timeout: None,
             }
         }
 
@@ -5400,7 +5379,7 @@ mod library_error_tests {
         std::fs::write(path, ca.cert.pem()).unwrap();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         assert!(
-            super::make_tls_connector(&config.tls, "pg_out")
+            crate::integrated::postgres::tls::make_tls_connector(&config.tls, "pg_out")
                 .unwrap()
                 .is_some()
         );

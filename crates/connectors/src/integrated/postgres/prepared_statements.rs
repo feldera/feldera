@@ -175,6 +175,12 @@ fn quote_identifier(name: &str) -> String {
     format!(r#""{}""#, name.replace('"', r#""""#))
 }
 
+/// A connection that can prepare a statement of the connector.
+pub(super) trait Prepare {
+    /// Prepares `query`, which has one parameter of type `VARCHAR`.
+    fn prepare(&mut self, query: &str) -> Result<Statement, BackoffError>;
+}
+
 #[derive(Debug)]
 pub(super) struct PreparedStatements {
     pub insert: Statement,
@@ -187,7 +193,7 @@ impl PreparedStatements {
         key_schema: &Relation,
         value_schema: &Relation,
         config: &PostgresWriterConfig,
-        client: &mut postgres::Client,
+        client: &mut impl Prepare,
         start_call: impl Fn() -> Guard,
     ) -> Result<Self, BackoffError> {
         let raw_queries = RawQueries::new(key_schema, value_schema, config);
@@ -197,10 +203,10 @@ impl PreparedStatements {
         let mut prepare = |name: &str, query: &str| {
             let result = {
                 let _call = start_call();
-                client.prepare_typed(query, &[postgres::types::Type::VARCHAR])
+                client.prepare(query)
             };
             result.map_err(|e| {
-                BackoffError::from(e).context(format!(
+                e.context(format!(
                     "failed to prepare {name} statement: `{}`: {err_msg}",
                     truncate_ellipse_middle(query, MAX_QUERY_LEN_IN_ERRMSG)
                 ))
