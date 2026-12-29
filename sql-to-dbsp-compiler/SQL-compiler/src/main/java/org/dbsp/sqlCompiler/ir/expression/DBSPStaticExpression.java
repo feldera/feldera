@@ -52,7 +52,10 @@ public class DBSPStaticExpression extends DBSPExpression {
 
     @Override
     public boolean equivalent(EquivalenceContext context, DBSPExpression other) {
-        return this == other;
+        DBSPStaticExpression otherExpression = other.as(DBSPStaticExpression.class);
+        if (otherExpression == null)
+            return false;
+        return context.equivalent(this.initializer, otherExpression.initializer);
     }
 
     @Override
