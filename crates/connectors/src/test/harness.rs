@@ -22,6 +22,7 @@ use feldera_adapterlib::test::{Capability, ConnectorTestEngine};
 use libtest_mimic::{Arguments, Failed, Trial};
 
 use crate::test::pipeline::PipelineTestEngine;
+use crate::test::postgres::CaseDatabase;
 use crate::test::service::Service;
 
 /// A suite case, by the fixture that it needs.
@@ -94,8 +95,12 @@ impl EngineCase {
     }
 
     /// Runs the case against `engine` in this process, and checks the panic that it must
-    /// raise, if any.
+    /// raise, if any. A case that uses Postgres gets a database of its own.
     fn run_here(&self, engine: &dyn PipelineTestEngine) -> Result<(), Failed> {
+        let _database = self
+            .services
+            .contains(&Service::Postgres)
+            .then(CaseDatabase::create);
         check_panic(self.should_panic, || match self.run {
             CaseFn::Connector(case) => case(engine),
             CaseFn::Pipeline(case) => case(engine),

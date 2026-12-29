@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle, sleep};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result as AnyResult, anyhow, bail};
 use feldera_adapterlib::format::{InputBuffer, Parser};
@@ -30,6 +30,7 @@ use rdkafka::{
 };
 use serde_json::Value;
 use tracing::{error, info};
+use uuid::Uuid;
 
 use crate::test::parser;
 
@@ -96,6 +97,12 @@ fn wait_for_completion<C: ClientContext>(admin_client: &AdminClient<C>, topics: 
     if n_retries > 0 {
         info!("KafkaResources::create_topics {topic_names:?}: success after {n_retries} tries");
     }
+}
+
+/// Returns a topic name that starts with `prefix` and that no other call returns, so that the
+/// cases of several processes share one broker.
+pub fn unique_topic(prefix: &str) -> String {
+    format!("{prefix}_{}", Uuid::new_v4().simple())
 }
 
 /// Returns the file whose lock serializes topic setup, in the temporary directory that every
@@ -382,13 +389,8 @@ impl BufferConsumer {
         let thread_handle = thread::Builder::new()
             .name("test consumer".to_string())
             .spawn(move || {
-                let group_id = format!(
-                    "test_group_{}",
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap()
-                        .as_millis()
-                );
+                // Two consumers of one group would share the partitions of the topic.
+                let group_id = format!("test_group_{}", Uuid::new_v4().simple());
 
                 let kafka_consumer = ClientConfig::new()
                     .set("bootstrap.servers", default_redpanda_server())

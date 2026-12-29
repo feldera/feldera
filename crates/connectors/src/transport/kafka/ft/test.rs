@@ -11,7 +11,7 @@ use crate::{
     format::{Splitter, SpongeSplitter},
     test::{
         engine_test, input_pipeline,
-        kafka::{BufferConsumer, KafkaResources, TestProducer},
+        kafka::{BufferConsumer, KafkaResources, TestProducer, unique_topic},
         pipeline::{PipelineTestEngine, TestCircuit},
         published_schema, read, relations, render, rows,
         suites::json_parser,
@@ -2796,6 +2796,8 @@ fn check_fault_tolerance(
     resume_earliest_if_data_expires: bool,
 ) {
     init_test_logger();
+    let topic = unique_topic(topic);
+    let topic = topic.as_str();
     let mut n_partitions = 1;
     let mut kafka_resources = KafkaResources::create_topics(&[(topic, n_partitions as i32)]);
     sleep(Duration::from_secs(1));
@@ -3017,8 +3019,8 @@ fn check_restart_after_output_deleted(
     checkpoint: bool,
 ) {
     init_test_logger();
-    let input_topic = format!("{name}_input");
-    let output_topic = format!("{name}_output");
+    let input_topic = unique_topic(&format!("{name}_input"));
+    let output_topic = unique_topic(&format!("{name}_output"));
     let kafka_resources = KafkaResources::create_topics(&[(&input_topic, 1), (&output_topic, 1)]);
     let tempdir = TempDir::new().unwrap();
     let storage_dir = tempdir.path().join("storage");
@@ -3318,6 +3320,8 @@ fn check_start_from(
     partitions: i32,
     start_from: KafkaStartFromConfig,
 ) {
+    let topic = unique_topic(topic);
+    let topic = topic.as_str();
     let _kafka = KafkaResources::create_topics(&[(topic, partitions)]);
     let producer = TestProducer::new();
     let send = |batches: &[Updates]| {
@@ -3527,6 +3531,8 @@ fn check_partitions(
     data: Vec<Updates>,
     extra: Vec<Updates>,
 ) {
+    let topic = unique_topic(topic);
+    let topic = topic.as_str();
     let _kafka = KafkaResources::create_topics(&[(topic, n_partitions)]);
     let producer = TestProducer::new();
     let expected: Vec<Updates> = match &start_from {
@@ -3676,6 +3682,8 @@ fn check_input(
     poller_threads: usize,
 ) {
     init_test_logger();
+    let topic = unique_topic(topic);
+    let topic = topic.as_str();
     let _kafka_resources = KafkaResources::create_topics(&[(topic, 1)]);
     let open = |transport: JsonValue, max_batch_size: Option<usize>| {
         let mut config = json!({
@@ -3790,8 +3798,8 @@ pub fn random_input_threaded(engine: &dyn ConnectorTestEngine) {
 #[engine_test(services(Kafka))]
 pub fn buffer(engine: &dyn PipelineTestEngine) {
     init_test_logger();
-    let input_topic = "buffer_test_input_topic";
-    let output_topic = "buffer_test_output_topic";
+    let input_topic = &unique_topic("buffer_test_input_topic");
+    let output_topic = &unique_topic("buffer_test_output_topic");
     // `records` is a multiple of `buffer_size`.
     let records = 1_000;
     let buffer_size = 100;
@@ -3937,7 +3945,7 @@ fn frontier_ends(metadata: Option<JsonValue>) -> Vec<i64> {
 #[engine_test(services(Kafka))]
 pub fn circuit_input_frontier_moves_in_a_transaction(engine: &dyn PipelineTestEngine) {
     init_test_logger();
-    let topic = "circuit_input_frontier_test_topic";
+    let topic = &unique_topic("circuit_input_frontier_test_topic");
     let partitions = 2;
     let rounds = 2;
     let messages = 10;
@@ -4025,8 +4033,8 @@ fn check_end_to_end(
     data: Vec<Updates>,
 ) {
     init_test_logger();
-    let input_topic = format!("{test_name}_input_topic");
-    let output_topic = format!("{test_name}_output_topic");
+    let input_topic = unique_topic(&format!("{test_name}_input_topic"));
+    let output_topic = unique_topic(&format!("{test_name}_output_topic"));
     let _kafka_resources = KafkaResources::create_topics(&[(&input_topic, 1), (&output_topic, 1)]);
 
     // `auto.offset.reset: earliest` makes the consumer see every message, even those sent
@@ -4219,7 +4227,7 @@ fn headers_json(engine: &dyn ConnectorTestEngine) -> String {
 /// header without a value is NULL.
 #[engine_test(services(Kafka))]
 pub fn metadata_json(engine: &dyn ConnectorTestEngine) {
-    let topic = "kafka_metadata_json_test_topic";
+    let topic = &unique_topic("kafka_metadata_json_test_topic");
     let row = |i: i64, headers: &str, offset: i64| {
         json!({
             "i": i,
@@ -4246,7 +4254,7 @@ pub fn metadata_json(engine: &dyn ConnectorTestEngine) {
 /// Raw messages receive the Kafka attributes.
 #[engine_test(requires(RawFormat), services(Kafka))]
 pub fn metadata_raw(engine: &dyn ConnectorTestEngine) {
-    let topic = "kafka_metadata_raw_test_topic";
+    let topic = &unique_topic("kafka_metadata_raw_test_topic");
     let row = |data: &str, headers: &str, offset: i64| {
         json!({
             "data": data,
