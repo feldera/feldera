@@ -65,6 +65,11 @@ Source edition can be found on github.
   `LAST_VALUE`, `LAG`, and `LEAD` is an error also with `IGNORE NULLS` or
   `RESPECT NULLS`; it was ignored.
 
+- Behavior change (SQL): a window that refers to a named window, such as
+  `SUM(x) OVER (w ROWS CURRENT ROW)`, uses its own frame. The frame was
+  ignored. If `w` refers to another named window, the `PARTITION BY` and
+  `ORDER BY` of that window are not ignored anymore.
+
 ## v0.401.0
 
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and

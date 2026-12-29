@@ -1038,6 +1038,41 @@ public class WindowTests extends ScottBaseTests {
                     "Not supported: Window function '" + function + "' does not support FILTER.");
     }
 
+    /** A window that refers to a named window keeps its frame, and the PARTITION BY of all windows it refers to */
+    @Test
+    public void issue8531() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (p INT, i INT NOT NULL);
+                CREATE VIEW v AS SELECT p, i,
+                  COUNT(*) OVER (w ROWS CURRENT ROW) AS a,
+                  SUM(i) OVER x AS b,
+                  SUM(i) OVER (w RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS c,
+                  SUM(i) OVER (z ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS d
+                FROM t
+                WINDOW w AS (ORDER BY i),
+                       x AS (w ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),
+                       y AS (PARTITION BY p),
+                       z AS (y ORDER BY i);""");
+        ccs.step("INSERT INTO t VALUES (1, 1), (2, 2), (1, 4), (2, 5), (1, 6);", """
+                 p | i | a | b  | c  | d  | weight
+                -----------------------------------
+                 1 | 1 | 1 | 1  | 1  | 1  | 1
+                 2 | 2 | 1 | 3  | 3  | 2  | 1
+                 1 | 4 | 1 | 6  | 4  | 5  | 1
+                 2 | 5 | 1 | 9  | 9  | 7  | 1
+                 1 | 6 | 1 | 11 | 11 | 10 | 1""");
+
+        this.statementsFailingInCompilation("""
+                CREATE TABLE t (i INT);
+                CREATE VIEW v AS SELECT SUM(i) OVER (w ROWS UNBOUNDED PRECEDING EXCLUDE CURRENT ROW)
+                FROM t WINDOW w AS (ORDER BY i);""", "Not yet implemented: EXCLUDE in OVER");
+        this.statementsFailingInCompilation("""
+                CREATE TABLE t (i INT);
+                CREATE VIEW v AS SELECT SUM(i) OVER w FROM t WINDOW w AS (x), x AS (w);""",
+                "Window 'w' is defined in terms of itself");
+    }
+
     /** A window frame with EXCLUDE is rejected for all window functions */
     @Test
     public void issue8538() {
