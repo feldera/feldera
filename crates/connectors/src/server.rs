@@ -312,8 +312,8 @@ pub(crate) struct ServerState {
     /// pipelines.
     host_info: Option<HostInfo>,
 
-    /// Status of the most recent background checkpoint pull.
-    pull_state: Mutex<CheckpointPullStatus>,
+    /// The most recent background checkpoint pull.
+    pull_state: Mutex<PullState>,
 
     // rate limiter based on tags
     // NOTE: we assume that there are a finite small number
@@ -5951,7 +5951,7 @@ fn coordination_capabilities(storage: Option<&dyn PipelineStorage>) -> Coordinat
 }
 
 /// Request body for `POST /coordination/checkpoint/pull`.
-#[derive(Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct CoordinationPullBody {
     #[serde(default)]
     standby: bool,
@@ -5963,10 +5963,65 @@ struct CoordinationPullBody {
     checkpoint: Option<RemoteMultihostCheckpoint>,
 }
 
+/// The most recent background checkpoint pull of this host.
+#[derive(Default)]
+struct PullState {
+    /// The status of the pull.
+    status: CheckpointPullStatus,
+
+    /// What the coordinator asked the pull for, if it asked for a pull.
+    request: Option<CoordinationPullBody>,
+}
+
+/// What [PullState::start] did.
+#[derive(Debug, PartialEq, Eq)]
+enum PullStart {
+    /// It started a new pull.
+    Started,
+
+    /// The same pull is in progress already.
+    InProgress,
+
+    /// A different pull is in progress, which it did not change.
+    Conflict {
+        /// The request of the pull in progress.
+        in_progress: CoordinationPullBody,
+    },
+}
+
+impl PullState {
+    /// Starts a pull for `request`, unless a pull is in progress.
+    ///
+    /// A different request conflicts with the pull in progress only if one of
+    /// the two names a checkpoint.  Otherwise, the host would report the
+    /// result of one checkpoint for a request of another.  Two requests that
+    /// name no checkpoint come from a coordinator that does not know of
+    /// [PullStart::Conflict], which got 200 OK for every request while a pull
+    /// was in progress.
+    fn start(&mut self, request: CoordinationPullBody) -> PullStart {
+        if matches!(self.status, CheckpointPullStatus::InProgress)
+            && let Some(in_progress) = self.request
+        {
+            if in_progress == request
+                || (in_progress.checkpoint.is_none() && request.checkpoint.is_none())
+            {
+                return PullStart::InProgress;
+            }
+            return PullStart::Conflict { in_progress };
+        }
+        self.status = CheckpointPullStatus::InProgress;
+        self.request = Some(request);
+        PullStart::Started
+    }
+}
+
 /// Pulls the latest checkpoint from object storage into local storage.
 ///
-/// Returns 202 Accepted and starts a background pull.  If a pull is already in
-/// progress, returns 200 OK without starting a new one.  Poll
+/// Returns 202 Accepted and starts a background pull.  If the same pull is
+/// already in progress, returns 200 OK without starting a new one.  If a pull
+/// of a different checkpoint is in progress, returns 409 Conflict with error
+/// code `CheckpointPullConflict`, so that the coordinator can wait for it to
+/// finish and then ask again.  Poll
 /// `GET /coordination/checkpoint/pull_status` for the result.  Fails
 /// synchronously only if the pipeline is already running or storage/sync config
 /// is absent.
@@ -6000,10 +6055,11 @@ async fn coordination_checkpoint_pull(
         })?;
 
     let host_info = state.host_info;
+    let request = body.into_inner();
     let CoordinationPullBody {
         standby,
         checkpoint: target,
-    } = body.into_inner();
+    } = request;
 
     let pipeline =
         state
@@ -6015,12 +6071,19 @@ async fn coordination_checkpoint_pull(
                 )),
             })?;
 
-    {
-        let mut pull_state = state.pull_state.lock().unwrap();
-        if matches!(*pull_state, CheckpointPullStatus::InProgress) {
-            return Ok(HttpResponse::Ok().finish());
+    let pull_start = state.pull_state.lock().unwrap().start(request);
+    match pull_start {
+        PullStart::Started => (),
+        PullStart::InProgress => return Ok(HttpResponse::Ok().finish()),
+        PullStart::Conflict { in_progress } => {
+            return Ok(HttpResponse::Conflict().json(ErrorResponse {
+                message: format!(
+                    "a checkpoint pull for {in_progress:?} is in progress, so this host cannot start a pull for {request:?}"
+                ),
+                error_code: "CheckpointPullConflict".into(),
+                details: json!({ "in_progress": in_progress }),
+            }));
         }
-        *pull_state = CheckpointPullStatus::InProgress;
     }
     info!(
         "coordination checkpoint pull: host_info={host_info:?} standby={standby} checkpoint={target:?}"
@@ -6048,7 +6111,7 @@ async fn coordination_checkpoint_pull(
                 }
             }
         };
-        *state.pull_state.lock().unwrap() = new_status;
+        state.pull_state.lock().unwrap().status = new_status;
     });
 
     Ok(HttpResponse::Accepted().finish())
@@ -6063,7 +6126,7 @@ async fn coordination_checkpoint_pull(
 /// - `{"status": "error", "error": "..."}` — the pull failed.
 #[get("/coordination/checkpoint/pull_status")]
 async fn coordination_checkpoint_pull_status(state: WebData<ServerState>) -> HttpResponse {
-    HttpResponse::Ok().json(state.pull_state.lock().unwrap().clone())
+    HttpResponse::Ok().json(state.pull_state.lock().unwrap().status.clone())
 }
 
 #[get("/coordination/transaction/status")]
@@ -12531,7 +12594,178 @@ pub mod test_http {
 
 #[cfg(test)]
 mod test_coordination_pull {
-    use super::{CoordinationPullBody, coordination_capabilities};
+    use feldera_types::checkpoint::{
+        CheckpointPullStatus, MultihostCheckpointKey, RemoteMultihostCheckpoint,
+    };
+
+    use super::{CoordinationPullBody, PullStart, PullState, coordination_capabilities};
+
+    fn targeted(steps: u64) -> CoordinationPullBody {
+        CoordinationPullBody {
+            standby: true,
+            checkpoint: Some(RemoteMultihostCheckpoint {
+                key: MultihostCheckpointKey {
+                    multihost_uuid: None,
+                    steps,
+                    fingerprint: 7,
+                },
+                read_bucket: false,
+            }),
+        }
+    }
+
+    fn untargeted(standby: bool) -> CoordinationPullBody {
+        CoordinationPullBody {
+            standby,
+            checkpoint: None,
+        }
+    }
+
+    /// A request for another checkpoint while a pull is in progress conflicts,
+    /// so that the host does not report the result of the first checkpoint for
+    /// the second.  A pull starts again after the first finishes.
+    #[test]
+    fn a_pull_of_another_checkpoint_conflicts() {
+        let mut state = PullState::default();
+        assert_eq!(state.start(targeted(5)), PullStart::Started);
+        assert_eq!(state.start(targeted(5)), PullStart::InProgress);
+        assert_eq!(
+            state.start(targeted(6)),
+            PullStart::Conflict {
+                in_progress: targeted(5)
+            }
+        );
+        assert_eq!(
+            state.start(untargeted(true)),
+            PullStart::Conflict {
+                in_progress: targeted(5)
+            }
+        );
+
+        state.status = CheckpointPullStatus::Ok;
+        assert_eq!(state.start(targeted(6)), PullStart::Started);
+        assert_eq!(state.request, Some(targeted(6)));
+    }
+
+    /// Storage that a request refused before it starts a pull never uses.
+    struct UnusedStorage;
+
+    impl crate::engine::PipelineStorage for UnusedStorage {
+        fn read_status(&self) -> Option<crate::engine::StoredStatus> {
+            unreachable!()
+        }
+        fn write_status(&self, _: &crate::engine::StoredStatus) {
+            unreachable!()
+        }
+        fn checkpoints(
+            &self,
+        ) -> Result<
+            std::collections::VecDeque<feldera_types::checkpoint::CheckpointMetadata>,
+            crate::ControllerError,
+        > {
+            unreachable!()
+        }
+        fn gc_startup(&self) -> Result<(), crate::ControllerError> {
+            unreachable!()
+        }
+        fn latest_checkpoint(
+            &self,
+        ) -> Result<Option<crate::controller::Checkpoint>, crate::ControllerError> {
+            unreachable!()
+        }
+        fn checkpoint(
+            &self,
+            _: uuid::Uuid,
+        ) -> Result<crate::controller::Checkpoint, crate::ControllerError> {
+            unreachable!()
+        }
+        fn open_journal(
+            &self,
+            _: crate::engine::JournalMode<'_>,
+        ) -> Result<Box<dyn crate::engine::StepJournal>, crate::ControllerError> {
+            unreachable!()
+        }
+        fn usage_bytes(&self) -> Option<i64> {
+            None
+        }
+        fn local_path(&self) -> Option<&std::path::Path> {
+            None
+        }
+        fn sync(&self) -> Option<&dyn crate::engine::CheckpointSync> {
+            None
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// The route answers 200 to the request in progress, and 409 with
+    /// `CheckpointPullConflict` and that request to another one.
+    #[actix_web::test]
+    async fn the_route_refuses_another_checkpoint() {
+        use super::{
+            BootstrapConfig, InitializationState, PipelinePhase, RuntimeDesiredStatus, ServerState,
+            build_app,
+        };
+        use actix_web::{
+            App,
+            http::StatusCode,
+            test::{TestRequest, call_service, init_service, read_body_json},
+            web::Data,
+        };
+
+        let state = Data::new(ServerState::new(
+            PipelinePhase::Initializing(InitializationState::Starting),
+            String::default(),
+            RuntimeDesiredStatus::Coordination,
+            BootstrapConfig::default(),
+            uuid::Uuid::new_v4(),
+            Some(feldera_types::config::PipelineIdentity {
+                name: "pipeline-test".into(),
+                given_name: None,
+            }),
+            Some(std::sync::Arc::new(UnusedStorage)),
+            Some(serde_json::from_value(serde_json::json!({"bucket": "b"})).unwrap()),
+            None,
+        ));
+        state.pull_state.lock().unwrap().start(targeted(5));
+        let app = init_service(build_app(App::new(), state.clone())).await;
+        let post = |body: CoordinationPullBody| {
+            TestRequest::post()
+                .uri("/coordination/checkpoint/pull")
+                .set_json(body)
+                .to_request()
+        };
+
+        let response = call_service(&app, post(targeted(5))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = call_service(&app, post(targeted(6))).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = read_body_json(response).await;
+        assert_eq!(body["error_code"], "CheckpointPullConflict");
+        assert_eq!(
+            body["details"]["in_progress"],
+            serde_json::to_value(targeted(5)).unwrap()
+        );
+        assert_eq!(state.pull_state.lock().unwrap().request, Some(targeted(5)));
+    }
+
+    /// An untargeted pull in progress conflicts with a targeted request, but
+    /// not with another untargeted one, as with a coordinator that sends no
+    /// checkpoint.
+    #[test]
+    fn untargeted_pulls_do_not_conflict() {
+        let mut state = PullState::default();
+        assert_eq!(state.start(untargeted(false)), PullStart::Started);
+        assert_eq!(state.start(untargeted(true)), PullStart::InProgress);
+        assert_eq!(
+            state.start(targeted(5)),
+            PullStart::Conflict {
+                in_progress: untargeted(false)
+            }
+        );
+    }
 
     /// An older coordinator sends no `checkpoint`, so the host resolves it.
     #[test]
