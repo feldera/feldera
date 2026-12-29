@@ -1306,4 +1306,67 @@ public class IncrementalRegression2Tests extends SqlIoTest {
                 ------------
                  4 | 1""");
     }
+
+    /** Outer joins with an OR over the columns of both tables */
+    @Test
+    public void issue8532() {
+        // Validated on DuckDB, and on Postgres except the FULL join, which Postgres rejects
+        var ccs = this.getCCS("""
+                CREATE TABLE l (x INT, y INT);
+                CREATE TABLE r (x INT, y INT);
+                CREATE VIEW v AS
+                SELECT 'left' AS j, l.x AS lx, l.y AS ly, r.x AS rx, r.y AS ry FROM l LEFT JOIN r ON l.x = r.x OR l.y = r.y
+                UNION ALL
+                SELECT 'full', l.x, l.y, r.x, r.y FROM l FULL JOIN r ON l.x = r.x OR l.y = r.y
+                UNION ALL
+                SELECT 'const', l.x, l.y, r.x, r.y FROM l LEFT JOIN r ON l.x = 1 OR r.x = 1;""")
+                .withStringTrim();
+        ccs.step("""
+                INSERT INTO l VALUES (1, 10), (2, 20), (3, 30), (NULL, 40);
+                INSERT INTO r VALUES (1, 10), (5, 20), (6, 60), (NULL, NULL);""", """
+                 j     | lx | ly | rx | ry | weight
+                ---------------------------------------
+                 left  |NULL| 40 |NULL|NULL| 1
+                 left  | 1  | 10 | 1  | 10 | 1
+                 left  | 2  | 20 | 5  | 20 | 1
+                 left  | 3  | 30 |NULL|NULL| 1
+                 full  |NULL|NULL|NULL|NULL| 1
+                 full  |NULL|NULL| 6  | 60 | 1
+                 full  |NULL| 40 |NULL|NULL| 1
+                 full  | 1  | 10 | 1  | 10 | 1
+                 full  | 2  | 20 | 5  | 20 | 1
+                 full  | 3  | 30 |NULL|NULL| 1
+                 const |NULL| 40 | 1  | 10 | 1
+                 const | 1  | 10 |NULL|NULL| 1
+                 const | 1  | 10 | 1  | 10 | 1
+                 const | 1  | 10 | 5  | 20 | 1
+                 const | 1  | 10 | 6  | 60 | 1
+                 const | 2  | 20 | 1  | 10 | 1
+                 const | 3  | 30 | 1  | 10 | 1""");
+        ccs.step("""
+                INSERT INTO r VALUES (3, 40);
+                REMOVE FROM r VALUES (1, 10);""", """
+                 j     | lx | ly | rx | ry | weight
+                ---------------------------------------
+                 left  |NULL| 40 |NULL|NULL| -1
+                 left  |NULL| 40 | 3  | 40 | 1
+                 left  | 1  | 10 |NULL|NULL| 1
+                 left  | 1  | 10 | 1  | 10 | -1
+                 left  | 3  | 30 |NULL|NULL| -1
+                 left  | 3  | 30 | 3  | 40 | 1
+                 full  |NULL| 40 |NULL|NULL| -1
+                 full  |NULL| 40 | 3  | 40 | 1
+                 full  | 1  | 10 |NULL|NULL| 1
+                 full  | 1  | 10 | 1  | 10 | -1
+                 full  | 3  | 30 |NULL|NULL| -1
+                 full  | 3  | 30 | 3  | 40 | 1
+                 const |NULL| 40 |NULL|NULL| 1
+                 const |NULL| 40 | 1  | 10 | -1
+                 const | 1  | 10 | 1  | 10 | -1
+                 const | 1  | 10 | 3  | 40 | 1
+                 const | 2  | 20 |NULL|NULL| 1
+                 const | 2  | 20 | 1  | 10 | -1
+                 const | 3  | 30 |NULL|NULL| 1
+                 const | 3  | 30 | 1  | 10 | -1""");
+    }
 }
