@@ -45,9 +45,18 @@ public class RedisOutputConfig implements IValidateConfig {
     @JsonProperty("timeout")
     public JsonNode timeout = null;
 
+    /**
+     * Largest size of one Redis transaction, for example {@code "256Mi"}: absent or
+     * {@code null} to write each batch as one transaction.
+     */
+    @Nullable
+    @JsonProperty("max_transaction_size")
+    public JsonNode maxTransactionSize = null;
+
     @Override
     public boolean validate(ConfigReporter reporter) {
-        return validateMaxRetries(reporter) & validateTimeout(reporter);
+        return validateMaxRetries(reporter) & validateTimeout(reporter)
+                & validateMaxTransactionSize(reporter);
     }
 
     private boolean validateMaxRetries(ConfigReporter reporter) {
@@ -78,5 +87,22 @@ public class RedisOutputConfig implements IValidateConfig {
         if (setting == null)
             return false;
         return ConfigQuantity.checkMinimum(reporter, setting, 1, "greater than 0, for example \"10s\"");
+    }
+
+    /** The runtime reads {@code max_transaction_size} as a size string only, never as a number. */
+    private boolean validateMaxTransactionSize(ConfigReporter reporter) {
+        if (maxTransactionSize == null || maxTransactionSize.isNull())
+            return true;
+        if (!maxTransactionSize.isTextual()) {
+            reporter.warnPath("max_transaction_size", "Invalid configuration",
+                    "\"max_transaction_size\" must be a size string, for example \"256Mi\"; got "
+                            + maxTransactionSize);
+            return false;
+        }
+        ConfigQuantity.Setting setting = ConfigSize.resolve(
+                reporter, "max_transaction_size", maxTransactionSize);
+        if (setting == null)
+            return false;
+        return ConfigQuantity.checkMinimum(reporter, setting, 1, "greater than 0, for example \"256Mi\"");
     }
 }

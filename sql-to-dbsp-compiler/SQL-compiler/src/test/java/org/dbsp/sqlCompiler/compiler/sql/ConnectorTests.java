@@ -2204,6 +2204,69 @@ public class ConnectorTests extends BaseSQLTests {
                 "\"timeout\" must be a duration string, for example \"10s\"; got 30");
     }
 
+    @Test
+    public void redisOutputMaxTransactionSize() {
+        cleanViewConnectorTest("""
+                "transport": {
+                  "name": "redis_output",
+                  "config": {
+                    "connection_string": "redis://localhost:6379/0",
+                    "max_transaction_size": "256Mi"
+                  }
+                }""");
+    }
+
+    @Test
+    public void redisOutputNullMaxTransactionSize() {
+        cleanViewConnectorTest("""
+                "transport": {
+                  "name": "redis_output",
+                  "config": {
+                    "connection_string": "redis://localhost:6379/0",
+                    "max_transaction_size": null
+                  }
+                }""");
+    }
+
+    @Test
+    public void redisOutputNumericMaxTransactionSize() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "redis_output",
+                  "config": {
+                    "connection_string": "redis://localhost:6379/0",
+                    "max_transaction_size": 1024
+                  }
+                }""",
+                "\"max_transaction_size\" must be a size string, for example \"256Mi\"; got 1024");
+    }
+
+    @Test
+    public void redisOutputMalformedMaxTransactionSize() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "redis_output",
+                  "config": {
+                    "connection_string": "redis://localhost:6379/0",
+                    "max_transaction_size": "256Mx"
+                  }
+                }""",
+                "\"max_transaction_size\": unknown unit 'Mx' in size '256Mx'");
+    }
+
+    @Test
+    public void redisOutputZeroMaxTransactionSize() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "redis_output",
+                  "config": {
+                    "connection_string": "redis://localhost:6379/0",
+                    "max_transaction_size": "0"
+                  }
+                }""",
+                "it must be greater than 0, for example \"256Mi\"");
+    }
+
     // ---- Clock transport config ----
 
     @Test
