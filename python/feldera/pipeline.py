@@ -20,7 +20,11 @@ import pandas
 import pyarrow as pa
 
 from feldera._callback_runner import CallbackRunner
-from feldera._helpers import chunk_dataframe, ensure_dataframe_has_columns
+from feldera._helpers import (
+    chunk_dataframe,
+    dataframe_to_json,
+    ensure_dataframe_has_columns,
+)
 from feldera._long_operation_warning import LongOperationWarning
 from feldera.enums import (
     BootstrapPolicy,
@@ -258,13 +262,19 @@ class Pipeline:
             )
         else:
             # consider validating the schema here
+            tables = [
+                t for t in pipeline.tables if t.name.lower() == table_name.lower()
+            ]
+            # Two tables can have names that differ only in case
+            tables.sort(key=lambda t: t.name != table_name)
+            fields = tables[0].fields if tables else []
             token = None
             for datum in chunk_dataframe(df):
                 token = self.client.push_to_pipeline(
                     self.name,
                     table_name,
                     "json",
-                    datum.to_json(orient="records", date_format="epoch"),
+                    dataframe_to_json(datum, fields),
                     json_flavor="pandas",
                     array=True,
                     serialize=False,

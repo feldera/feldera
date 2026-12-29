@@ -16,7 +16,7 @@ class FakeClient:
         return SimpleNamespace(
             name=pipeline_name,
             deployment_status="Running",
-            tables=[SimpleNamespace(name="t")],
+            tables=[SimpleNamespace(name="t", fields=[])],
         )
 
     def push_to_pipeline(self, *args, **kwargs):

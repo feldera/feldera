@@ -1,9 +1,15 @@
+import json
+import math
 import uuid
 
+import numpy as np
 import pandas as pd
 from decimal import Decimal
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Mapping, Any
+
+
+_UNKNOWN: Mapping[str, Any] = {"type": None}
 
 
 def sql_type_to_pandas_type(sql_type: str):
@@ -132,6 +138,83 @@ def chunk_dataframe(df, chunk_size=1000):
 
     for i in range(0, len(df), chunk_size):
         yield df.iloc[i : i + chunk_size]
+
+
+def _field_type(fields: list[Mapping[str, Any]], name: str) -> Mapping[str, Any]:
+    """The SQL type of the field that receives the value called `name`."""
+
+    exact = [f for f in fields if f["name"] == name]
+    any_case = [f for f in fields if f["name"].lower() == name.lower()]
+    # A field of a ROW is its own type: it has no "columntype"
+    return next((f.get("columntype", f) for f in exact + any_case), {"type": None})
+
+
+def _json_value(value: Any, sql_type: Mapping[str, Any]) -> Any:
+    """Converts a DataFrame value to the JSON value that the "pandas" flavor reads."""
+
+    # The most common types come first: this runs for every value
+    if value is None or isinstance(value, (str, int)):
+        return value
+    kind = sql_type.get("type", "STRUCT")
+    if isinstance(value, (float, Decimal)):
+        if isinstance(value, Decimal) and kind not in ("REAL", "DOUBLE"):
+            return str(value) if value.is_finite() else None
+        value = float(value)
+        if not math.isfinite(value):
+            return None
+        # The pipeline truncates to the scale: 0.7 + 0.1 would become 0.79
+        return round(value, max(10, sql_type["scale"])) if kind == "DECIMAL" else value
+    if isinstance(value, (list, tuple, set, np.ndarray, pd.Series)):
+        element = sql_type.get("component", _UNKNOWN)
+        return [_json_value(v, element) for v in value]
+    if isinstance(value, Mapping):
+        if kind == "STRUCT":
+            fields = sql_type["fields"]
+            return {k: _json_value(v, _field_type(fields, k)) for k, v in value.items()}
+        element = sql_type.get("value", _UNKNOWN)
+        return {str(k): _json_value(v, element) for k, v in value.items()}
+    if isinstance(value, (bytes, bytearray)):
+        return list(value)
+    if pd.isna(value):
+        return None
+    if isinstance(value, (datetime, np.datetime64)):
+        time = pd.Timestamp(value)
+        # The server reads a DATE from a string
+        return str(time.date()) if kind == "DATE" else time.value // 1_000_000
+    if isinstance(value, (timedelta, np.timedelta64)):
+        return pd.Timedelta(value).value // 1_000_000
+    if isinstance(value, np.generic):
+        return _json_value(value.item(), sql_type)
+    return str(value)
+
+
+def _json_column(column: pd.Series, sql_type: Mapping[str, Any]) -> list:
+    """Converts a DataFrame column to a list of JSON values."""
+
+    if isinstance(column.dtype, (np.dtype, pd.DatetimeTZDtype)):
+        if column.dtype.kind in "iub":
+            return column.tolist()
+        if column.dtype.kind in "mM" and sql_type.get("type") != "DATE":
+            millis = column.dt.as_unit("ms")
+            return (
+                millis.astype("int64")
+                .astype(object)
+                .where(column.notna(), None)
+                .tolist()
+            )
+    return [_json_value(v, sql_type) for v in column.tolist()]
+
+
+def dataframe_to_json(df: pd.DataFrame, fields: list[Mapping[str, Any]]) -> str:
+    """Converts a DataFrame to a JSON array with one object for each row."""
+
+    names = [str(name) for name in df.columns]
+    columns = [
+        _json_column(df.iloc[:, i], _field_type(fields, name))
+        for i, name in enumerate(names)
+    ]
+    rows = [dict(zip(names, row)) for row in zip(*columns)]
+    return json.dumps(rows, separators=(",", ":"))
 
 
 def parse_datetime(value: str, field: str) -> datetime:

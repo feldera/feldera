@@ -10,6 +10,7 @@ import unittest
 import zipfile
 
 import pandas as pd
+import pytest
 
 from feldera import Pipeline
 from feldera.enums import CompletionTokenStatus, PipelineFieldSelector, PipelineStatus
@@ -793,6 +794,83 @@ class TestPipeline(SharedTestPipeline):
         wait_for_records(out, len(expected))
         got = out.to_dict()
         assert expected == got
+        self.pipeline.stop(force=True)
+
+    def test_input_pandas_types(self):
+        """
+        CREATE TABLE tbl_pandas_types (
+            c_real REAL,
+            c_double DOUBLE,
+            c_decimal DECIMAL(10, 2),
+            c_wide DECIMAL(38, 12),
+            c_varchar VARCHAR,
+            c_variant VARIANT,
+            c_array DOUBLE ARRAY,
+            c_decimals DECIMAL(10, 2) ARRAY,
+            c_map MAP<VARCHAR, DOUBLE>,
+            c_row ROW(x DOUBLE, y DECIMAL(10, 2)),
+            c_date DATE,
+            c_timestamp TIMESTAMP,
+            c_uuid UUID,
+            c_binary VARBINARY
+        );
+        CREATE VIEW v_pandas_types AS SELECT
+            c_real, c_double, c_decimal, c_wide, c_varchar,
+            CAST(c_variant AS DECIMAL(38, 12)) AS c_variant,
+            c_array[1] AS c_array,
+            c_decimals[1] AS c_decimals,
+            c_map['k'] AS c_map,
+            t.c_row.x AS c_row_x,
+            t.c_row.y AS c_row_y,
+            c_date, c_timestamp, c_uuid, c_binary
+        FROM tbl_pandas_types AS t;
+        """
+        import uuid
+        from decimal import Decimal
+
+        # The pipeline truncates to the scale: 0.7999999999999999 becomes 0.79
+        noise = 0.7 + 0.1
+        time = pd.Series(["2024-01-02 03:04:05"], dtype="datetime64[us]")
+        df = pd.DataFrame(
+            {
+                "c_real": pd.array([1e-12], dtype="Float32"),
+                "c_double": [0.123456789012],
+                "c_decimal": [noise],
+                "c_wide": [Decimal("12345678901234567.891234567891")],
+                "c_varchar": ["1.10"],
+                "c_variant": [1e-12],
+                "c_array": [[1e-12]],
+                "c_decimals": [[noise]],
+                "c_map": [{"k": 1e-12}],
+                "c_row": [{"x": 1e-12, "y": noise}],
+                "c_date": time,
+                "c_timestamp": time,
+                "c_uuid": [uuid.UUID(int=5)],
+                "c_binary": [b"\x01\xff"],
+            }
+        )
+        self.pipeline.start()
+        out = self.pipeline.listen("v_pandas_types")
+        out.wait_for_token(self.pipeline.input_pandas("tbl_pandas_types", df))
+        [got] = out.to_dict()
+        assert got.pop("c_real") == pytest.approx(1e-12, rel=1e-6)
+        assert got == {
+            "c_double": 0.123456789012,
+            "c_decimal": Decimal("0.8"),
+            "c_wide": Decimal("12345678901234567.891234567891"),
+            "c_varchar": "1.10",
+            "c_variant": Decimal("1E-12"),
+            "c_array": 1e-12,
+            "c_decimals": Decimal("0.8"),
+            "c_map": 1e-12,
+            "c_row_x": 1e-12,
+            "c_row_y": Decimal("0.8"),
+            "c_date": pd.Timestamp("2024-01-02"),
+            "c_timestamp": pd.Timestamp("2024-01-02 03:04:05"),
+            "c_uuid": uuid.UUID(int=5),
+            "c_binary": [1, 255],
+            "insert_delete": 1,
+        }
         self.pipeline.stop(force=True)
 
     def test_uuid(self):
