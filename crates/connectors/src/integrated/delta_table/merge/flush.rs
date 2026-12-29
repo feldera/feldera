@@ -132,6 +132,8 @@ async fn timed<T, F: Future<Output = T>>(slot: &mut Duration, f: F) -> T {
 pub struct FlushMetrics {
     /// Rows appended: inserts plus the new side of updates.
     pub rows_appended: u64,
+    /// Arrow batches that held the appended rows.
+    pub append_batches: usize,
     /// Keys that reached the lookup, below the changed-key count by what the insert
     /// shortcut saved.
     pub keys_probed: u64,
@@ -164,6 +166,7 @@ impl FlushMetrics {
     /// the time it took: ranges run at once, so their spans overlap in wall time.
     fn merge_range(&mut self, range: &Self) {
         self.rows_appended += range.rows_appended;
+        self.append_batches += range.append_batches;
         self.keys_probed += range.keys_probed;
         self.lookup_passes += range.lookup_passes;
         self.probe.merge(&range.probe);
@@ -635,12 +638,13 @@ impl MergeWriter {
                 buffered_rows += 1;
                 metrics.rows_appended += 1;
 
-                if buffered_rows >= budget.chunk_rows {
+                if buffered_rows >= budget.chunk_rows || rows.is_full() {
                     timed(
                         &mut metrics.timings.append,
                         write_rows(rows.as_mut(), &mut appends),
                     )
                     .await?;
+                    metrics.append_batches += 1;
                     progress.fetch_add(buffered_rows as u64, Ordering::Relaxed);
                     buffered_rows = 0;
                 }
@@ -655,6 +659,7 @@ impl MergeWriter {
                 write_rows(rows.as_mut(), &mut appends),
             )
             .await?;
+            metrics.append_batches += 1;
             progress.fetch_add(buffered_rows as u64, Ordering::Relaxed);
         }
         let tombstones = keys.finish(&mut metrics).await?;
@@ -934,7 +939,7 @@ impl KeyChunk {
         self.buffered += 1;
         metrics.keys_probed += 1;
 
-        if self.buffered >= KEY_BATCH_ROWS {
+        if self.buffered >= KEY_BATCH_ROWS || self.keys.is_full() {
             self.encode_buffered()?;
             if self.chunk.is_full() {
                 self.run_lookup(metrics).await?;

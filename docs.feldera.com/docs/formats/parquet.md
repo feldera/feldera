@@ -42,6 +42,8 @@ The input format reads an `INT96` timestamp, which Spark writes, as `Timestamp(M
 
 - `buffer_size_records`: Maximum number of records to batch into a single output Parquet file (output connectors only). When this threshold is reached, the encoder flushes the buffer to the transport. The default is `100000`.
 
+The encoder also ends a file when the values of its records take about 128 MiB, so a file of large records can hold fewer than `buffer_size_records` records. This limit is the size of the values in memory, before Parquet encodes and compresses them, so the file itself is usually smaller. You cannot change it.
+
 ## Example
 
 In this example, we configure a table to load data from a Parquet file.

@@ -455,6 +455,13 @@ record! {
     }
 }
 
+record! {
+    /// The text key of [`DeltaMergeRow`].
+    DeltaMergeTextKey["text_k"] {
+        payload: String = "payload", |_| None,
+    }
+}
+
 /// A table whose column names are quoted uppercase SQL identifiers, as a table
 /// imported from a system that folds identifiers to upper case carries.
 #[derive(

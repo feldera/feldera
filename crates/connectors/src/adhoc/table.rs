@@ -492,7 +492,7 @@ impl ExecutionPlan for AdHocQueryExecution {
                             cur_batch_size += 1;
                             w -= 1;
 
-                            if cur_batch_size >= max_batch_size {
+                            if cur_batch_size >= max_batch_size || rows.is_full() {
                                 let batch = rows.finish().map_err(|e| {
                                     DataFusionError::Execution(format!(
                                         "Unable to collect rows into a RecordBatch: {}",
@@ -547,5 +547,44 @@ impl ExecutionPlan for AdHocQueryExecution {
                 stream,
             )))
         }
+    }
+}
+
+/// Tests of the scan of a table, with rows from an engine.
+#[cfg(any(test, feature = "testing"))]
+pub mod tests {
+    use super::*;
+    use crate::format::arrow_ipc::tests::{assorted_relation, sample_rows};
+    use crate::format::parquet::{ArrowSchemaOptions, relation_to_arrow_fields};
+    use crate::test::{engine_test, rows};
+    use datafusion::physical_plan::common::collect;
+    use feldera_adapterlib::test::{ConnectorTestEngine, Updates, ZSet};
+    use feldera_storage::tokio::TOKIO;
+
+    /// A table with more text than one Arrow array holds safely becomes several batches, although
+    /// a batch has room for more rows.
+    #[engine_test]
+    pub fn long_texts_become_several_batches(engine: &dyn ConnectorTestEngine) {
+        let relation = assorted_relation();
+        let rows = rows::with_long_texts(&sample_rows(&relation, "id", 160), "nAmE");
+        let weights = vec![1; rows.num_rows()];
+        let table = engine.output_batch(&relation, &rows, &weights).unwrap();
+        let fields = relation_to_arrow_fields(&relation.fields, ArrowSchemaOptions::new(false));
+        let schema = Arc::new(Schema::new(fields));
+        let scan = AdHocQueryExecution::new(false, schema.clone(), schema, Some(vec![table]), None);
+        let batches = TOKIO.block_on(async {
+            let stream = scan.execute(0, Arc::new(TaskContext::default())).unwrap();
+            collect(stream).await.unwrap()
+        });
+        let counts: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
+        rows::check_byte_limit(&counts, rows.num_rows());
+
+        let mut read = ZSet::empty(rows.schema()).unwrap();
+        for batch in batches {
+            let weights = vec![1; batch.num_rows()];
+            let batch = Updates::new(batch, weights).unwrap();
+            read.add(&batch.zset().unwrap()).unwrap();
+        }
+        assert_eq!(read, Updates::new(rows, weights).unwrap().zset().unwrap());
     }
 }

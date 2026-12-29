@@ -52,8 +52,8 @@ impl<'a> ChangeLog<'a> {
         }
     }
 
-    /// Appends rows to `rows` and operations to `ops` until `ops` holds `max` entries.
-    /// Returns `false` at the end of the range. A key that violates the index is skipped
+    /// Appends rows to `rows` and operations to `ops` until `ops` holds `max` entries or `rows`
+    /// is full. Returns `false` at the end of the range. A key that violates the index is skipped
     /// and reported to `violation`.
     pub(crate) fn fill(
         &mut self,
@@ -77,7 +77,7 @@ impl<'a> ChangeLog<'a> {
         violation: &mut dyn FnMut(AnyError),
     ) -> Result<bool, FillError> {
         let cursor = &mut self.cursor;
-        while cursor.key_valid() && ops.len() < max {
+        while cursor.key_valid() && ops.len() < max && !rows.is_full() {
             match indexed_operation_type(self.view, index, cursor.as_mut()) {
                 Ok(None) => {}
                 Ok(Some(op)) => {
@@ -112,7 +112,7 @@ impl<'a> ChangeLog<'a> {
         max: usize,
     ) -> Result<bool, FillError> {
         let cursor = &mut self.cursor;
-        while ops.len() < max {
+        while ops.len() < max && !rows.is_full() {
             if self.weight == 0 {
                 if !cursor.key_valid() {
                     return Ok(false);

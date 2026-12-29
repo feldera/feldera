@@ -7,16 +7,20 @@ use super::{
     startup::{Regime, prepare},
 };
 use crate::{
-    catalog::{RecordFormat, SerBatchReader},
+    catalog::{ARROW_SINK_BYTES, RecordFormat, SerBatchReader},
     integrated::delta_table::{
         merge::test::{FlakyStore, arrow_schema, fixture_columns, table_over},
         output::delta_output_serde_config,
     },
-    test::{engine_test, published_schema, run_async_on},
+    test::{
+        engine_test, published_schema,
+        rows::{LONG_TEXT_BYTES, with_long_texts},
+        run_async_on,
+    },
 };
 use arrow::{
-    array::{Int64Array, RecordBatch, StringArray},
-    compute::kernels::cast::cast,
+    array::{AsArray, Int64Array, RecordBatch, StringArray},
+    compute::{concat_batches, kernels::cast::cast},
     datatypes::DataType,
 };
 use deltalake::{
@@ -56,6 +60,16 @@ pub fn key_relation() -> Relation {
         materialized: false,
         properties: Default::default(),
         primary_key: None,
+    }
+}
+
+/// Key relation naming the text column `payload`.
+pub fn text_key_relation() -> Relation {
+    let payload = Field::new("payload".into(), ColumnType::varchar(false));
+    Relation {
+        name: SqlIdentifier::new("text_k", false),
+        fields: vec![payload],
+        ..key_relation()
     }
 }
 
@@ -215,6 +229,17 @@ async fn apply_attempt_with_threads(
     threads: usize,
 ) -> FlushMetrics {
     let batch = build_batch(engine, changes);
+    flush_batch(writer, table, batch, retrying, threads).await
+}
+
+/// Applies `batch` through the real writer, failing on a uniqueness violation.
+async fn flush_batch(
+    writer: &Arc<MergeWriter>,
+    table: &mut DeltaTable,
+    batch: Arc<dyn SerBatchReader>,
+    retrying: bool,
+    threads: usize,
+) -> FlushMetrics {
     let format = RecordFormat::Parquet(delta_output_serde_config(DeltaVariantEncoding::default()));
     let object_store = table.object_store();
 
@@ -263,12 +288,21 @@ fn writer_for_with_chunk(
     table: &DeltaTable,
     lookup_chunk_bytes: usize,
 ) -> (Arc<MergeWriter>, Regime) {
-    let setup = prepare(table, &Some(key_relation()), &fixture_columns()).unwrap();
+    writer_for_key(table, &key_relation(), lookup_chunk_bytes)
+}
+
+/// The same, for the index `key`.
+fn writer_for_key(
+    table: &DeltaTable,
+    key: &Relation,
+    lookup_chunk_bytes: usize,
+) -> (Arc<MergeWriter>, Regime) {
+    let setup = prepare(table, &Some(key.clone()), &fixture_columns()).unwrap();
     let regime = setup.regime;
     let schema = Arc::new(arrow_schema());
     let writer = MergeWriter::new(
         setup,
-        &key_relation(),
+        key,
         schema,
         lookup_chunk_bytes,
         1,
@@ -1219,6 +1253,62 @@ pub fn a_parallel_lookup_past_the_budget_runs_several_passes(engine: &dyn Connec
             metrics.ranges
         );
         assert_eq!(live_rows(&table).await.len(), KEYS as usize);
+    })
+}
+
+/// More text than one Arrow batch may hold leaves in several batches, on the side of the new rows
+/// and on the side of the keys, and every row still replaces the one with its key.
+///
+/// The budget of one byte ends a lookup pass after each batch of keys, so the passes count the
+/// batches of keys.
+#[engine_test]
+pub fn long_texts_end_a_batch_of_rows_and_of_keys(engine: &dyn ConnectorTestEngine) {
+    run_async_on(4, async {
+        const ROWS: usize = ARROW_SINK_BYTES / LONG_TEXT_BYTES * 5 / 4;
+
+        let dir = TempDir::new().unwrap();
+        let mut table = create_table(&dir).await;
+        let (writer, _) = writer_for_key(&table, &text_key_relation(), 1);
+        // Row `row` has the id `first_id + row`, and a text that depends only on `row`.
+        let rows = |first_id: usize| {
+            let ids = Int64Array::from_iter_values((first_id..first_id + ROWS).map(|id| id as i64));
+            let payloads = StringArray::from(vec![""; ROWS]);
+            let schema = published_schema(&value_relation());
+            let rows = RecordBatch::try_new(schema, vec![Arc::new(ids), Arc::new(payloads)]);
+            with_long_texts(&rows.unwrap(), "payload")
+        };
+        let batch = |rows: &RecordBatch, weights: &[i64]| {
+            engine
+                .indexed_output_batch(&text_key_relation(), &value_relation(), rows, weights)
+                .unwrap()
+        };
+
+        let (old, new) = (rows(0), rows(ROWS));
+        let inserts = batch(&old, &[1; ROWS]);
+        let metrics = flush_batch(&writer, &mut table, inserts, false, 1).await;
+        assert_eq!(
+            (metrics.rows_appended, metrics.append_batches),
+            (ROWS as u64, 2)
+        );
+
+        let changes = concat_batches(&old.schema(), [&old, &new]).unwrap();
+        let updates = batch(&changes, &[[-1; ROWS], [1; ROWS]].concat());
+        let metrics = flush_batch(&writer, &mut table, updates, false, 1).await;
+        assert_eq!(
+            (metrics.rows_appended, metrics.append_batches),
+            (ROWS as u64, 2)
+        );
+        assert_eq!(
+            (metrics.keys_probed, metrics.lookup_passes),
+            (ROWS as u64, 2)
+        );
+
+        let texts = new.column(1).as_string::<i32>();
+        let expected: HashMap<i64, String> = (0..ROWS)
+            .map(|row| ((ROWS + row) as i64, texts.value(row).to_string()))
+            .collect();
+        // Not `assert_eq`, which would print the texts.
+        assert!(live_rows(&table).await == expected);
     })
 }
 

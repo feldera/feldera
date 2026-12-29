@@ -154,7 +154,8 @@ The connector honors these table properties: `write.parquet.compression-codec`,
 `write.parquet.page-row-limit`, `write.parquet.dict-size-bytes`,
 `write.target-file-size-bytes`, `write.data.path`, `write.object-storage.enabled`, and the
 `commit.retry.*` properties. It caps `write.parquet.row-group-size-bytes` at 16 MiB. Each
-thread buffers at most one row group and 100,000 encoded rows.
+thread buffers at most one row group and 100,000 encoded rows, or fewer if their values take
+about 128 MiB.
 
 You can add an optional column, or an optional field of a struct column, while the
 pipeline runs. If the schema of the table changes while the connector writes a batch, the

@@ -2,13 +2,14 @@
 //! serializers that convert strongly typed output records into byte streams.
 
 use crate::catalog::{
-    ArrowRowSink, SerBatchReader, SerBatchReaderHandle, SerTrace, SnapshotReaders,
+    ARROW_SINK_BYTES, ArrowRowSink, SerBatchReader, SerBatchReaderHandle, SerTrace, SnapshotReaders,
 };
 #[cfg(feature = "with-avro")]
 use crate::format::avro::serializer::{AvroSchemaSerializer, AvroSerializerError, avro_ser_config};
 use crate::{
     ControllerError,
     catalog::{RecordFormat, SerBatch, SerCursor, SerKeyRange},
+    counted::Counted,
 };
 use anyhow::{Result as AnyResult, anyhow};
 #[cfg(feature = "with-avro")]
@@ -17,7 +18,7 @@ use apache_avro::Schema as AvroSchema;
 use apache_avro::schema::NamesRef;
 #[cfg(feature = "with-avro")]
 use apache_avro::types::Value as AvroValue;
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{Schema as ArrowSchema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 #[cfg(feature = "with-dynamodb")]
 use aws_sdk_dynamodb::types::AttributeValue;
@@ -58,7 +59,14 @@ use serde_arrow::schema::SerdeArrowSchema;
 #[cfg(feature = "with-dynamodb")]
 use std::collections::HashMap;
 use std::{any::Any, collections::HashSet, fmt::Debug, iter::once};
-use std::{cell::RefCell, io, io::Write, marker::PhantomData, ops::DerefMut, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    io,
+    io::Write,
+    marker::PhantomData,
+    ops::DerefMut,
+    sync::Arc,
+};
 
 pub trait ErasedSerializeWithContext {
     fn erased_serialize_with_context(
@@ -142,25 +150,53 @@ where
     }
 }
 
-/// The rows that the static engine's cursors append, in a serde_arrow builder.
-struct ArrowBuilderSink(ArrayBuilder);
+/// The rows that the static engine's cursors append.
+struct ArrowBuilderSink {
+    /// The rows.
+    builder: ArrayBuilder,
+    /// The bytes that the rows wrote to `builder`.
+    bytes: usize,
+}
+
+impl ArrowBuilderSink {
+    /// Returns an empty sink for rows of `schema`.
+    fn new(schema: &ArrowSchema) -> AnyResult<Self> {
+        let schema = SerdeArrowSchema::try_from(schema.fields().as_ref())
+            .map_err(|e| anyhow!("Unable to convert schema to parquet/arrow: {e}"))?;
+        let builder =
+            ArrayBuilder::new(schema).map_err(|e| anyhow!("error creating array builder: {e}"))?;
+        Ok(Self { builder, bytes: 0 })
+    }
+
+    /// Returns `sink` as the sink that a cursor of the static engine created.
+    fn of(sink: &mut dyn ArrowRowSink) -> AnyResult<&mut Self> {
+        sink.as_any_mut()
+            .downcast_mut::<Self>()
+            .ok_or_else(|| anyhow!("the Arrow row sink belongs to another engine"))
+    }
+
+    /// Appends `row`.
+    fn push(&mut self, row: &dyn ErasedSerialize) -> AnyResult<()> {
+        let bytes = Cell::new(self.bytes);
+        self.builder.push(Counted::new(row, &bytes))?;
+        self.bytes = bytes.get();
+        Ok(())
+    }
+}
 
 impl ArrowRowSink for ArrowBuilderSink {
+    fn is_full(&self) -> bool {
+        self.bytes >= ARROW_SINK_BYTES
+    }
+
     fn finish(&mut self) -> AnyResult<RecordBatch> {
-        Ok(self.0.to_record_batch()?)
+        self.bytes = 0;
+        Ok(self.builder.to_record_batch()?)
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
-}
-
-/// Returns the builder of `sink`, which a cursor of the static engine created.
-fn builder_of(sink: &mut dyn ArrowRowSink) -> AnyResult<&mut ArrayBuilder> {
-    sink.as_any_mut()
-        .downcast_mut::<ArrowBuilderSink>()
-        .map(|sink| &mut sink.0)
-        .ok_or_else(|| anyhow!("the Arrow row sink belongs to another engine"))
 }
 
 /// A serializer that encodes values to a byte array.
@@ -170,7 +206,7 @@ trait BytesSerializer: Send {
     fn serialize_arrow(
         &mut self,
         _val: &dyn ErasedSerialize,
-        _buf: &mut ArrayBuilder,
+        _sink: &mut ArrowBuilderSink,
     ) -> AnyResult<()> {
         unimplemented!()
     }
@@ -272,11 +308,9 @@ impl BytesSerializer for ParquetSerializer {
     fn serialize_arrow(
         &mut self,
         val: &dyn ErasedSerialize,
-        builder: &mut ArrayBuilder,
+        sink: &mut ArrowBuilderSink,
     ) -> AnyResult<()> {
-        //let fields = Vec::<Field>::from_type::<T>(TracingOptions::default())?;
-        builder.push(val)?;
-        Ok(())
+        sink.push(val)
     }
 }
 
@@ -1023,24 +1057,20 @@ where
     }
 
     fn arrow_sink(&self, schema: SchemaRef) -> AnyResult<Box<dyn ArrowRowSink>> {
-        let schema = SerdeArrowSchema::try_from(schema.fields().as_ref())
-            .map_err(|e| anyhow!("Unable to convert schema to parquet/arrow: {e}"))?;
-        let builder =
-            ArrayBuilder::new(schema).map_err(|e| anyhow!("error creating array builder: {e}"))?;
-        Ok(Box::new(ArrowBuilderSink(builder)))
+        Ok(Box::new(ArrowBuilderSink::new(&schema)?))
     }
 
     fn append_key_to_arrow(&mut self, sink: &mut dyn ArrowRowSink) -> AnyResult<()> {
         self.serializer.serialize_arrow(
             &SerializeWithContextWrapper::new(self.key.as_ref().unwrap(), &self.serde_config),
-            builder_of(sink)?,
+            ArrowBuilderSink::of(sink)?,
         )
     }
 
     fn append_val_to_arrow(&mut self, sink: &mut dyn ArrowRowSink) -> AnyResult<()> {
         self.serializer.serialize_arrow(
             &SerializeWithContextWrapper::new(self.val.as_ref().unwrap(), &self.serde_config),
-            builder_of(sink)?,
+            ArrowBuilderSink::of(sink)?,
         )
     }
 
@@ -1167,6 +1197,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::datatypes::{DataType, Field};
+    use dbsp_connectors::format::parquet::default_arrow_serde_config;
+    use feldera_sqllib::{FlatVariant, SqlString};
 
     #[test]
     fn json_output_keeps_float_text() {
@@ -1175,5 +1208,44 @@ mod tests {
             .serialize(&(1e20f64, 3.4e38f32, -0.0f64), &mut buf)
             .unwrap();
         assert_eq!(String::from_utf8(buf).unwrap(), "[1e20,3.4e38,-0.0]");
+    }
+
+    /// A sink counts the bytes that its rows write. A small element of a large document writes few
+    /// bytes, although it holds the document. An array writes each of its texts, although the
+    /// texts share one buffer.
+    #[test]
+    fn an_arrow_sink_counts_what_its_rows_write() {
+        const MIB: usize = 1 << 20;
+        let element = Arc::new(Field::new("element", DataType::Utf8, false));
+        let schema = ArrowSchema::new(vec![
+            Field::new("element", DataType::Utf8, false),
+            Field::new("texts", DataType::LargeList(element), false),
+        ]);
+        let mut sink = ArrowBuilderSink::new(&schema).unwrap();
+        let mut push = |element: FlatVariant, texts: Vec<SqlString>| {
+            let row = (element, texts);
+            let config = default_arrow_serde_config();
+            sink.push(&SerializeWithContextWrapper::new(&row, config))
+                .unwrap();
+            sink.is_full()
+        };
+
+        let long = SqlString::from("x".repeat(MIB));
+        let document = format!(r#"["{}", "small"]"#, "x".repeat(4 * MIB));
+        let document: FlatVariant = serde_json::from_str(&document).unwrap();
+        let small = document.index_from_one(&FlatVariant::from(2i32)).unwrap();
+        for row in 0..2 * ARROW_SINK_BYTES / (4 * MIB) {
+            assert!(!push(small.clone(), Vec::new()), "full at row {row}");
+        }
+
+        let texts = ARROW_SINK_BYTES / MIB / 2;
+        assert!(!push(small.clone(), vec![long.clone(); texts]));
+        assert!(push(small, vec![long; texts]));
+
+        assert_eq!(
+            sink.finish().unwrap().num_rows(),
+            2 * ARROW_SINK_BYTES / (4 * MIB) + 2
+        );
+        assert!(!sink.is_full());
     }
 }
