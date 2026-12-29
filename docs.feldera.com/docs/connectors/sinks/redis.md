@@ -36,6 +36,10 @@ You must ensure that the selected columns form a **unique key**. Using a non-uni
   to connect to Redis, and to send 8 MiB of a batch. It waits for the reply to
   a batch for as long as Redis is busy: see
   [Connection and retries](#connection-and-retries).
+* `max_transaction_size` - Largest size of one Redis transaction, as a size
+  string such as `"256Mi"`. Not set by default: the connector writes each batch
+  as one transaction. With this setting, the connector writes a larger batch as
+  several transactions. See [Large batches](#large-batches).
 
 ### Format parameters
 
@@ -171,15 +175,16 @@ command:
 |---|---|
 | Inserts a row | `SET` |
 | Deletes a row and inserts a row, as for an update | `SET`, which overwrites the key |
-| Deletes a row | `DEL`, at the end of the transaction |
+| Deletes a row | `DEL`, after every `SET` of the batch |
 
 ## Connection and retries
 
 The connector writes each batch of updates as one Redis transaction
-(`MULTI`/`EXEC`) on one long-lived connection. It opens a new connection only
-after an error, after it sent a value larger than about 16 MiB, or when the
-connection was idle for more than 60 seconds, because a firewall, NAT gateway,
-or load balancer can drop an idle connection without notice.
+(`MULTI`/`EXEC`), or as several with `max_transaction_size`, on one long-lived
+connection. It opens a new connection only after an error, after it sent a
+value larger than about 16 MiB, or when the connection was idle for more than
+60 seconds, because a firewall, NAT gateway, or load balancer can drop an idle
+connection without notice.
 
 The connector sends a large batch in parts of about 8 MiB, and Redis replies to
 each part. Redis replies to the last part only after it runs the full
@@ -266,5 +271,22 @@ server version with `INFO server`, and the limit with
 | The batch is within the limit, or Redis is older than 7.4 | Retries the batch, as after any lost connection. |
 | Refused, for example because the user cannot run `CONFIG` | Retries the batch. If the batch is too large, each retry fails the same way. The error gives the size of the batch. |
 
-To write such a batch, raise `client-query-buffer-limit` on the Redis server,
-for example with `CONFIG SET client-query-buffer-limit 2gb`.
+To write such a batch, do one of these:
+
+* Raise `client-query-buffer-limit` on the Redis server, for example with
+  `CONFIG SET client-query-buffer-limit 2gb`. Each batch stays one Redis
+  transaction.
+* Set `max_transaction_size` below the server's limit, for example to
+  `"256Mi"`. The connector then writes a larger batch as several Redis
+  transactions, each bounded by this size. An update that is larger than this
+  size gets a transaction of its own.
+
+With `max_transaction_size`, a large batch does not reach Redis all at once:
+
+| | One transaction (default) | Several transactions |
+|---|---|---|
+| What a reader can see | All of a batch, or none of it | A part of a batch, while the connector writes it |
+| A key that the batch updates | Changes from the old value to the new value | The same. The key is never missing between two transactions (see [Updates](#updates)). |
+| A key that the batch deletes | Deleted with the rest of the batch | Deleted by the last transactions of the batch |
+| A retry | Writes the batch again | Writes only the failed transaction again |
+| All retries fail | The batch is lost | Redis keeps the earlier transactions of the batch, and the rest is lost. The error gives the number of updates that Redis applied. |
