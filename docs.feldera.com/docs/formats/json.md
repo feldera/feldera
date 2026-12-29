@@ -82,7 +82,8 @@ the JSON encoding of a row would look like this:
 |-----------------------------------------|---------------------------------------------------------|
 | BOOLEAN                                 | `true`, `false`                                         |
 | TINYINT,SMALLINT, INTEGER, BIGINT       |  `1`, `-9`                                              |
-| FLOAT, DOUBLE, DECIMAL                  | `-1.40`, `"-1.40"`, `12.53`, `"12.53"`, `1e20`, `"1e20"`|
+| REAL, DOUBLE                            | `-1.40`, `12.53`, `1e20`                                |
+| DECIMAL                                 | `-1.40`, `"-1.40"`, `12.53`, `"12.53"`, `1e20`, `"1e20"`|
 | VARCHAR, CHAR, STRING                   | `abc`                                                   |
 | TIME                                    | `12:12:33`, `23:59:29.483`, `23:59:09.483221092`        |
 | TIMESTAMP                               | `2024-02-25 12:12:33`                                   |
@@ -104,15 +105,13 @@ Types](../sql/types.md)), otherwise an error is returned on ingress.
 
 Both the scientific notation (e.g., `3e234`) and standard floating point numbers
 (`1.23`) are valid. The parser will accept decimals formatted as JSON numbers
-(`1.234`) or strings (`"1.234"`).  The latter representation is more robust as it
-avoids loss of precision during parsing (the Rust JSON parser we use represents all
-fractional numbers as 64-bit floating point numbers internally,  which can cause loss
-of precision for decimal numbers that cannot be accurately represented in that way).
+(`1.234`) or strings (`"1.234"`).  Both forms give the same value.
 
-### Floating point numbers (`FLOAT`, `DOUBLE`)
+### Floating point numbers (`REAL`, `DOUBLE`)
 
 Both the scientific notation (e.g., `3e234`) and standard floating point numbers
-(`1.23`) are valid.
+(`1.23`) are valid.  The value must be a JSON number, not a string.  The result is
+the value of the type that is nearest to the number.
 
 :::note
 

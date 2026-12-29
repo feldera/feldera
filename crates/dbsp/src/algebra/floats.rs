@@ -548,6 +548,26 @@ mod tests {
         );
     }
 
+    /// A JSON number becomes the nearest floating point value.
+    #[test]
+    fn exact_from_json() {
+        for text in [
+            "0.9452706955539223",
+            "0.38120423768821243",
+            "-0.21659939713061338",
+            "0.30000000000000004",
+            "1.7976931348623157e308",
+            "5e-324",
+        ] {
+            let value: F64 = serde_json::from_str(text).unwrap();
+            assert_eq!(value, F64::from_str(text).unwrap(), "{text}");
+        }
+        // Rounds to a different value if it becomes a F64 first
+        let text = "1.0000000596046448";
+        let value: F32 = serde_json::from_str(text).unwrap();
+        assert_eq!(value, F32::from_str(text).unwrap(), "{text}");
+    }
+
     #[test]
     fn f32_decode_encode() {
         for input in [

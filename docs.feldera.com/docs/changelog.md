@@ -61,6 +61,11 @@ Source edition can be found on github.
   If a Postgres statement causes a lost transaction, `record` includes the
   server reason.
 
+- Behavior change (JSON input): a number for a `DOUBLE` column becomes the
+  nearest `DOUBLE` value. Before, some numbers with more than 15 digits became
+  a value that differs in the last digit. A delete of a row with such a number
+  may not match a row that was inserted before the upgrade.
+
 ## v0.401.0
 
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and
