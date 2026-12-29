@@ -4343,7 +4343,7 @@ mod tests {
             .push(test_message(1000))
             .expect("an overfull channel hands out a wait");
 
-        let mut drained = Box::pin(drained);
+        let mut drained = std::pin::pin!(drained);
         let mut context = Context::from_waker(Waker::noop());
 
         assert_eq!(current_park_reason(), ParkReason::Unattributed);

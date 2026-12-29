@@ -1609,11 +1609,7 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
             return true;
         };
 
-        if version >= Version::parse("0.164.0").unwrap() {
-            return true;
-        }
-
-        false
+        version >= Version::parse("0.164.0").unwrap()
     }
 
     /// Transits from `Provisioning` towards `Provisioned` when it has called `provision()` and is

@@ -1865,11 +1865,7 @@ impl ControllerStatus {
         // All received records have been processed by the circuit.
         let total_input_records = self.num_total_input_records();
 
-        if self.num_total_completed_records() != total_input_records {
-            return false;
-        }
-
-        true
+        self.num_total_completed_records() == total_input_records
     }
 
     /// Convert from internal `ControllerStatus` to the public API type in `feldera_types`.
