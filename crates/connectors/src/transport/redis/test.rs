@@ -63,20 +63,36 @@ fn record() -> Value {
 #[engine_test(services(Redis))]
 pub fn redis_output(engine: &dyn PipelineTestEngine) {
     let temp_input_file1 = NamedTempFile::new().unwrap();
+    let temp_update_file = NamedTempFile::new().unwrap();
     let temp_input_file2 = NamedTempFile::new().unwrap();
 
     let serialized = record();
+    // The same key as `serialized`, with a new value in a column that is not
+    // part of the key.
+    let mut updated = record();
+    updated["int"] = json!(2);
 
     let insert_records = json!([{
       "insert": serialized
     }]);
+    // An update in one step: the deletion of the old row and the insertion of
+    // the new row.
+    let update_records = json!([
+      { "delete": serialized },
+      { "insert": updated }
+    ]);
     let delete_records = json!([{
-      "delete": serialized
+      "delete": updated
     }]);
 
     temp_input_file1
         .as_file()
         .write_all(&serde_json::to_vec(&insert_records).unwrap())
+        .unwrap();
+
+    temp_update_file
+        .as_file()
+        .write_all(&serde_json::to_vec(&update_records).unwrap())
         .unwrap();
 
     temp_input_file2
@@ -95,6 +111,23 @@ pub fn redis_output(engine: &dyn PipelineTestEngine) {
             "name": "file_input",
             "config": {
               "path": temp_input_file1.path(),
+            }
+          },
+          "format": {
+            "name": "json",
+            "config": {
+              "update_format": "insert_delete",
+              "array": true
+            }
+          }
+        },
+        "update": {
+          "paused": true,
+          "stream": "test_input1",
+          "transport": {
+            "name": "file_input",
+            "config": {
+              "path": temp_update_file.path(),
             }
           },
           "format": {
@@ -200,6 +233,22 @@ pub fn redis_output(engine: &dyn PipelineTestEngine) {
             serde_json::from_str::<serde_json::Value>(&s).unwrap()
         );
     }
+
+    // The connector writes the update as a `SET` of the key. A `DEL` of the
+    // key after the `SET` would leave the key missing.
+    controller.start_input_endpoint("update").unwrap();
+
+    let key = format!("{}:{}", updated["struct1"], updated["decimal_10_3"]);
+    wait(
+        || {
+            let value: Option<String> = conn.get(&key).unwrap();
+            value.is_some_and(|s| serde_json::from_str::<Value>(&s).unwrap() == updated)
+                || !err_receiver.is_empty()
+        },
+        5_000,
+    )
+    .expect("timeout while waiting for redis entry to update");
+    assert!(err_receiver.is_empty(), "{:?}", err_receiver.try_recv());
 
     controller.start_input_endpoint("file2").unwrap();
 
