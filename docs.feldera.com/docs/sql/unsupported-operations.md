@@ -78,6 +78,16 @@ aggregate over a whole partition,
 such as `COUNT(DISTINCT x) OVER (PARTITION BY p)`, can be computed with
 `GROUP BY p` and joined back on `p`.
 
+### `ORDER BY` and `FILTER` in window functions
+
+The arguments of a window aggregate cannot have an `ORDER BY`; for
+example, `ARRAY_AGG(x ORDER BY x) OVER (PARTITION BY p)` is rejected.
+The aggregate can be computed with `GROUP BY p` and joined back on `p`.
+
+Aggregates such as `SUM(x) FILTER (WHERE x > 0) OVER (PARTITION BY p)`
+can have a `FILTER`.  The functions `ROW_NUMBER`, `RANK`, `DENSE_RANK`,
+`LAG`, `LEAD`, `FIRST_VALUE`, and `LAST_VALUE` cannot.
+
 ### Constant Window Boundaries
 
 Window boundaries must be constant expressions. For example, `RANGE

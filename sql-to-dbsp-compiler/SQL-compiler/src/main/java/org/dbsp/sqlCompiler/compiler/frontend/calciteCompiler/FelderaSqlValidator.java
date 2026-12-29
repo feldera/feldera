@@ -9,6 +9,7 @@ import org.apache.calcite.sql.SqlIntervalQualifier;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlLiteral;
 import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlNodeList;
 import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.SqlOperatorTable;
 import org.apache.calcite.sql.SqlSelectKeyword;
@@ -30,6 +31,7 @@ import org.dbsp.sqlCompiler.compiler.errors.UnimplementedException;
 import org.dbsp.sqlCompiler.compiler.errors.UnsupportedException;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer.RejectUnsupportedPlans;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
+import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
 import java.util.List;
@@ -49,11 +51,14 @@ import java.util.function.UnaryOperator;
  * </ul>
  *
  * <p>Also rejects {@code SIMILAR TO}, {@code MODE(DISTINCT ...)}, {@code WITHIN DISTINCT},
- * {@code DISTINCT} in window aggregates, data types with a charset other than UTF-8, and
+ * window functions with {@code DISTINCT}, {@code ORDER BY}, or {@code FILTER} where a window does
+ * not support them, data types with a charset other than UTF-8, and
  * operations that need the date of a TIME value. */
 public class FelderaSqlValidator extends SqlValidatorImpl {
     public static final Documentation.Link DISTINCT_WINDOW_DOCUMENTATION =
             new Documentation.Link("sql/unsupported-operations", "distinct-in-window-aggregates");
+    public static final Documentation.Link WINDOW_CLAUSES_DOCUMENTATION =
+            new Documentation.Link("sql/unsupported-operations", "order-by-and-filter-in-window-functions");
     public static final Documentation.Link WITHIN_DISTINCT_DOCUMENTATION =
             new Documentation.Link("sql/unsupported-operations", "within-distinct-not-supported");
 
@@ -173,9 +178,30 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
         return function;
     }
 
-    /** Throw if 'call' applies SIMILAR TO, MODE(DISTINCT), WITHIN DISTINCT, or DISTINCT
-     * in a window aggregate.  The conversion drops DISTINCT from the aggregates that
-     * ignore it, such as MIN, so these are accepted in a window. */
+    /** Throw if the function of the OVER call has DISTINCT, ORDER BY, or FILTER where a window does not
+     * support them.  The conversion drops DISTINCT from the aggregates that ignore it, such as MIN, so
+     * these are accepted in a window. */
+    private void checkWindowFunction(SqlCall over) {
+        if (!(windowFunction(over) instanceof SqlCall call)
+                || !(call.getOperator() instanceof SqlAggFunction function))
+            return;
+        if (this.isDistinct(call) && function.getDistinctOptionality() != Optionality.IGNORED)
+            throw new UnsupportedException("Window aggregates do not support DISTINCT.\n" +
+                    DISTINCT_WINDOW_DOCUMENTATION.citation(), this.getPositionRange(call));
+        // The parser represents ORDER BY as a list after the arguments of ARRAY_AGG and similar functions,
+        // and as a SET_SEMANTICS_TABLE call around the last argument of the other functions
+        if (Linq.any(call.getOperandList(), operand -> operand instanceof SqlNodeList ||
+                (operand != null && operand.getKind() == SqlKind.SET_SEMANTICS_TABLE)))
+            throw new UnsupportedException("Window aggregates do not support ORDER BY in their arguments.\n" +
+                    WINDOW_CLAUSES_DOCUMENTATION.citation(), this.getPositionRange(call));
+        if (function.requiresOver() && over.operand(0).getKind() == SqlKind.FILTER)
+            throw new UnsupportedException("Window function " + Utilities.singleQuote(function.getName()) +
+                    " does not support FILTER.\n" +
+                    WINDOW_CLAUSES_DOCUMENTATION.citation(), this.getPositionRange(call));
+    }
+
+    /** Throw if 'call' applies SIMILAR TO, MODE(DISTINCT), WITHIN DISTINCT, or a window function
+     * with a clause that windows do not support. */
     private void checkUnsupported(SqlCall call) {
         switch (call.getKind()) {
             case SIMILAR -> throw new UnimplementedException("Function " +
@@ -188,14 +214,7 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
                 if (this.isDistinct(call))
                     throw new UnsupportedException("MODE does not support DISTINCT", this.getPositionRange(call));
             }
-            case OVER -> {
-                if (windowFunction(call) instanceof SqlCall aggregate
-                        && this.isDistinct(aggregate)
-                        && aggregate.getOperator() instanceof SqlAggFunction function
-                        && function.getDistinctOptionality() != Optionality.IGNORED)
-                    throw new UnsupportedException("Window aggregates do not support DISTINCT.\n" +
-                            DISTINCT_WINDOW_DOCUMENTATION.citation(), this.getPositionRange(aggregate));
-            }
+            case OVER -> this.checkWindowFunction(call);
             default -> {}
         }
     }

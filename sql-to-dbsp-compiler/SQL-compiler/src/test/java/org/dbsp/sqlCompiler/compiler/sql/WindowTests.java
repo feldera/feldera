@@ -1015,6 +1015,29 @@ public class WindowTests extends ScottBaseTests {
                  30 | 12 | 1""");
     }
 
+    /** A window aggregate with ORDER BY and a window function with FILTER are rejected */
+    @Test
+    public void issue8547() {
+        for (String call : List.of(
+                "ARRAY_AGG(x ORDER BY x)",
+                "ARRAY_AGG(x ORDER BY x) FILTER (WHERE x > 3)",
+                "SUM(x ORDER BY x)",
+                "FIRST_VALUE(x ORDER BY x)"))
+            this.statementsFailingInCompilation(
+                    "CREATE TABLE t (x INT); CREATE VIEW v AS SELECT " + call + " OVER () FROM t;",
+                    "Not supported: Window aggregates do not support ORDER BY in their arguments.");
+        for (String function : List.of("FIRST_VALUE", "LAST_VALUE", "LAG", "LEAD"))
+            this.statementsFailingInCompilation(
+                    "CREATE TABLE t (x INT); CREATE VIEW v AS SELECT " + function +
+                            "(x) FILTER (WHERE x > 3) OVER (ORDER BY x) FROM t;",
+                    "Not supported: Window function '" + function + "' does not support FILTER.");
+        for (String function : List.of("ROW_NUMBER", "RANK", "DENSE_RANK"))
+            this.statementsFailingInCompilation(
+                    "CREATE TABLE t (x INT); CREATE VIEW v AS SELECT " + function +
+                            "() FILTER (WHERE x > 3) OVER (ORDER BY x) FROM t;",
+                    "Not supported: Window function '" + function + "' does not support FILTER.");
+    }
+
     /** A window frame with EXCLUDE is rejected for all window functions */
     @Test
     public void issue8538() {
