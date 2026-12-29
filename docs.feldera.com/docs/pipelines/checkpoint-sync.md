@@ -631,8 +631,7 @@ one host lost its storage, each host pulls from the bucket:
 This behavior needs a pipeline runtime in which every host can pull a
 checkpoint that the coordinator resolved.  With an older runtime, each host
 finds the latest checkpoint in the bucket by itself, so the hosts can restore
-different checkpoints.  Also, a pipeline that cannot read the bucket then
-starts from scratch, unless `fail_if_no_checkpoint` is `true`.
+different checkpoints.  A bucket that cannot be read still fails the start.
 
 :::important
 The remote bucket must contain checkpoints written by a pipeline with the
