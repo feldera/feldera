@@ -222,11 +222,44 @@ impl MemberSpec {
         command
             .current_dir(&self.cwd)
             .args(&self.args)
+            // A `RUST_LOG` the manager's own process inherited is for the
+            // manager, not for pipelines it spawns: it would otherwise
+            // silently override each pipeline's own `logging` setting (users
+            // cannot set `RUST_LOG` through a pipeline's `env`).
+            .env_remove("RUST_LOG")
             .envs(self.envs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         command
+    }
+}
+
+#[cfg(test)]
+mod member_spec_tests {
+    use super::MemberSpec;
+    use std::path::PathBuf;
+
+    /// A member process must not inherit the manager's own `RUST_LOG`: that
+    /// would silently override the pipeline's `logging` setting.
+    #[test]
+    fn command_removes_rust_log() {
+        let spec = MemberSpec {
+            name: "host-0".to_string(),
+            program: PathBuf::from("true"),
+            cwd: PathBuf::from("."),
+            args: Vec::new(),
+            envs: Vec::new(),
+        };
+        let command = spec.command();
+        assert_eq!(
+            command
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == "RUST_LOG")
+                .map(|(_, value)| value),
+            Some(None)
+        );
     }
 }
 
@@ -1334,6 +1367,11 @@ impl PipelineExecutor for LocalRunner {
                 // they cannot require client certificates even if the manager does.
                 .env_remove(feldera_mtls::REQUIRE_CLIENT_CERTIFICATES_ENV)
                 .env_remove(feldera_mtls::EXTRA_CLIENT_CERTIFICATE_URIS_ENV)
+                // A `RUST_LOG` the manager's own process inherited is for the
+                // manager, not for pipelines it spawns: it would otherwise
+                // silently override each pipeline's own `logging` setting
+                // (users cannot set `RUST_LOG` through a pipeline's `env`).
+                .env_remove("RUST_LOG")
                 .env(
                     "TOKIO_WORKER_THREADS",
                     deployment_config
