@@ -1948,12 +1948,12 @@ pub mod tests {
 
     #[cfg(test)]
     use super::PostgresOutputEndpoint;
-    #[cfg(test)]
-    use crate::controller::EndpointId;
     use crate::{
         catalog::SerBatchReader,
         test::{published_schema, read},
     };
+    #[cfg(test)]
+    use crate::{controller::EndpointId, test::postgres::postgres_url};
     #[cfg(test)]
     use feldera_adapterlib::errors::journal::ControllerError;
     use feldera_adapterlib::test::{ConnectorTestEngine, Updates};
@@ -2030,11 +2030,6 @@ pub mod tests {
             properties: BTreeMap::new(),
             primary_key: Some(vec!["id".into()]),
         }
-    }
-
-    fn postgres_url() -> String {
-        std::env::var("POSTGRES_URL")
-            .unwrap_or("postgres://postgres:password@localhost:5432".to_string())
     }
 
     pub(super) const TEST_TABLE: &str = "test_parallel_pg_output";
@@ -2478,10 +2473,14 @@ pub mod tests {
             controller::EndpointId,
             format::Encoder,
             integrated::postgres::output::tests::{
-                TEST_TABLE, build_batch, id, key_relation, numbered_record, postgres_url, record,
-                value_relation, with_extra_columns,
+                TEST_TABLE, build_batch, id, key_relation, numbered_record, record, value_relation,
+                with_extra_columns,
             },
-            test::{engine_test, pipeline::PipelineTestEngine},
+            test::{
+                engine_test,
+                pipeline::PipelineTestEngine,
+                postgres::{SELECT_BLOCKED_PIDS, postgres_url},
+            },
         };
         use chrono::NaiveDateTime;
         use feldera_adapterlib::{
@@ -4324,13 +4323,7 @@ pub mod tests {
             let mut waiters = Vec::new();
             wait(
                 || {
-                    waiters = lock
-                        .query(
-                            "SELECT pid FROM pg_locks WHERE NOT granted \
-                             AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
-                            &[],
-                        )
-                        .unwrap();
+                    waiters = lock.query(SELECT_BLOCKED_PIDS, &[]).unwrap();
                     waiters.len() == 2
                 },
                 60_000,
@@ -4383,6 +4376,7 @@ pub mod tests {
                 let aborted = format!(
                     "SELECT count(*) FROM pg_stat_activity \
                      WHERE state = 'idle in transaction (aborted)' \
+                     AND datname = current_database() \
                      AND pid <> pg_backend_pid() AND query LIKE '%{TEST_TABLE}%'"
                 );
                 let rejected = wait(

@@ -15,9 +15,13 @@ use crate::{
             wait_for_etl_sync_completed, wait_for_slots_released,
         },
         pg::pg_connect,
-        postgres_url, unique_pg_name,
+        unique_pg_name,
     },
-    test::{engine_test, pipeline::PipelineTestEngine},
+    test::{
+        engine_test,
+        pipeline::PipelineTestEngine,
+        postgres::{drop_database, postgres_url},
+    },
 };
 use feldera_adapterlib::test::wait;
 use serde_json::json;
@@ -188,39 +192,8 @@ impl Database {
 
 impl Drop for Database {
     fn drop(&mut self) {
-        // Stop any remaining connections before dropping logical slots. FORCE
-        // alone cannot drop a database with active logical replication slots.
         let cleanup = (|| -> anyhow::Result<()> {
-            self.admin.query(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1",
-                &[&self.name],
-            )?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            loop {
-                let slots = self.admin.query(
-                    "SELECT slot_name::text FROM pg_replication_slots WHERE database = $1 AND active",
-                    &[&self.name],
-                )?;
-                if slots.is_empty() {
-                    break;
-                }
-                anyhow::ensure!(
-                    std::time::Instant::now() < deadline,
-                    "timed out after 60 s waiting for replication slots in database {}: {:?}",
-                    self.name,
-                    slots
-                        .iter()
-                        .map(|row| row.get::<_, String>(0))
-                        .collect::<Vec<_>>()
-                );
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            self.admin.query(
-                "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE database = $1",
-                &[&self.name],
-            )?;
-            self.admin
-                .batch_execute(&format!("DROP DATABASE {} WITH (FORCE)", self.name))?;
+            drop_database(&mut self.admin, &self.name)?;
             // Dropping the database removes its grants before dropping roles.
             self.admin.batch_execute(&format!(
                 "DROP ROLE IF EXISTS {}; DROP ROLE IF EXISTS {};",

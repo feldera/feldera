@@ -37,6 +37,7 @@ pub mod kafka;
 #[cfg(test)]
 pub(crate) mod log_capture;
 pub mod pipeline;
+pub mod postgres;
 pub mod read;
 pub mod relations;
 pub mod render;

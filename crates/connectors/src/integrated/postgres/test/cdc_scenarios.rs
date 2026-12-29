@@ -37,9 +37,9 @@ use crate::{
             wait_for_etl_sync_completed,
         },
         pg::pg_connect,
-        postgres_url, unique_pg_name,
+        unique_pg_name,
     },
-    test::{engine_test, pipeline::PipelineTestEngine},
+    test::{engine_test, pipeline::PipelineTestEngine, postgres::postgres_url},
 };
 use crossbeam::channel::Receiver;
 use feldera_adapterlib::test::wait;

@@ -4255,7 +4255,7 @@ pub mod test_with_kafka {
     pub fn kafka_server(engine: &dyn PipelineTestEngine) {
         actix_web::rt::System::new().block_on(async {
             use crate::controller::MAX_API_CONNECTIONS;
-            use crate::test::kafka::{BufferConsumer, KafkaResources, TestProducer};
+            use crate::test::kafka::{BufferConsumer, KafkaResources, TestProducer, unique_topic};
 
             ensure_default_crypto_provider();
 
@@ -4271,20 +4271,14 @@ pub mod test_with_kafka {
             //log::set_max_level(LevelFilter::Debug);
 
             // Create topics.
-            let kafka_resources = KafkaResources::create_topics(&[
-                ("test_server_input_topic", 1),
-                ("test_server_output_topic", 1),
-            ]);
+            let input_topic = unique_topic("test_server_input_topic");
+            let output_topic = unique_topic("test_server_output_topic");
+            let kafka_resources =
+                KafkaResources::create_topics(&[(&input_topic, 1), (&output_topic, 1)]);
 
             // Create buffer consumer
-            let buffer_consumer = BufferConsumer::new(
-                engine,
-                &relation(),
-                "test_server_output_topic",
-                "csv",
-                json!({}),
-                None,
-            );
+            let buffer_consumer =
+                BufferConsumer::new(engine, &relation(), &output_topic, "csv", json!({}), None);
 
             // Config string
             let config_json = json!({
@@ -4297,7 +4291,7 @@ pub mod test_with_kafka {
                             "name": "kafka_input",
                             "config": {
                                 "auto.offset.reset": "earliest",
-                                "topics": ["test_server_input_topic"],
+                                "topics": [&input_topic],
                                 "log_level": "debug",
                             },
                         },
@@ -4309,7 +4303,7 @@ pub mod test_with_kafka {
                         "stream": "test_output1",
                         "transport": {
                             "name": "kafka_output",
-                            "config": {"topic": "test_server_output_topic"},
+                            "config": {"topic": &output_topic},
                         },
                         "format": {"name": "csv"},
                     },
@@ -4320,7 +4314,7 @@ pub mod test_with_kafka {
             // Write data to Kafka.
             println!("Send test data");
             let producer = TestProducer::new();
-            producer.send_to_topic(&csv_messages(&data), "test_server_input_topic");
+            producer.send_to_topic(&csv_messages(&data), &input_topic);
 
             sleep(Duration::from_millis(2000));
             assert!(buffer_consumer.is_empty());
@@ -4352,7 +4346,7 @@ pub mod test_with_kafka {
             sleep(Duration::from_millis(1000));
 
             // Send more data, receive none
-            producer.send_to_topic(&csv_messages(&data), "test_server_input_topic");
+            producer.send_to_topic(&csv_messages(&data), &input_topic);
             sleep(Duration::from_millis(2000));
             assert_eq!(buffer_consumer.len(), 0);
 
@@ -4369,7 +4363,7 @@ pub mod test_with_kafka {
             buffer_consumer.clear();
 
             println!("Testing invalid input");
-            producer.send_string("invalid\n", "test_server_input_topic");
+            producer.send_string("invalid\n", &input_topic);
             loop {
                 let stats = get_stats(&server).await;
                 // println!("stats: {stats:#}");
@@ -8725,7 +8719,7 @@ pub mod test_http {
     pub fn multihost_distributed_kafka_output(engine: &dyn PipelineTestEngine) {
         actix_web::rt::System::new().block_on(async {
             ensure_default_crypto_provider();
-            let topic = "multihost_distributed_kafka_output";
+            let topic = &crate::test::kafka::unique_topic("multihost_distributed_kafka_output");
             let kafka = crate::test::kafka::KafkaResources::create_topics(&[(topic, 3)]);
             let config = distributed_kafka_config(topic);
             let mut pipeline = MultihostTestPipeline::serve_circuit(
@@ -8799,7 +8793,9 @@ pub mod test_http {
     pub fn multihost_distributed_kafka_output_old_coordinator(engine: &dyn PipelineTestEngine) {
         actix_web::rt::System::new().block_on(async {
             ensure_default_crypto_provider();
-            let topic = "multihost_distributed_kafka_output_old_coordinator";
+            let topic = &crate::test::kafka::unique_topic(
+                "multihost_distributed_kafka_output_old_coordinator",
+            );
             let kafka = crate::test::kafka::KafkaResources::create_topics(&[(topic, 3)]);
             let config = distributed_kafka_config(topic);
             let mut hosts = MultihostTestPipeline::serve_circuit(
