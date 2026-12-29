@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::duration::ConfigDuration;
+use crate::size::ConfigSize;
 
 /// Default time limit for each network operation of the Redis output connector.
 pub const DEFAULT_REDIS_TIMEOUT: ConfigDuration = ConfigDuration::from_secs(10);
@@ -93,6 +94,30 @@ pub struct RedisOutputConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>, default = default_timeout)]
     pub timeout: Option<ConfigDuration>,
+
+    /// Largest size of one Redis transaction, such as `"256Mi"`. Not set by
+    /// default.
+    ///
+    /// Without this setting, the connector writes each batch as one transaction
+    /// (`MULTI`/`EXEC`), so a reader sees all of a batch or none of it. Redis
+    /// 7.4 and later do not accept a transaction that is larger than the
+    /// server's `client-query-buffer-limit` (1 GiB by default), so a batch that
+    /// is larger than that limit is lost.
+    ///
+    /// With this setting, the connector writes a larger batch as several
+    /// transactions, each bounded by this size. A reader can then see a part of
+    /// a batch. A key that the batch updates never disappears between two
+    /// transactions: the connector sends no `DEL` for a key that the batch
+    /// sets, and sends the other `DEL` commands after every `SET` of the batch.
+    /// An update that is larger than this size gets a transaction of its own.
+    ///
+    /// Redis counts each `SET` as the length of its key and value plus 27
+    /// bytes, and each `DEL` as the length of its key plus 19 bytes. Set this
+    /// below the server's `client-query-buffer-limit`. It must be greater
+    /// than 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub max_transaction_size: Option<ConfigSize>,
 }
 
 impl RedisOutputConfig {
@@ -231,6 +256,28 @@ mod tests {
             Some("/client.crt")
         );
         config.validate().unwrap();
+    }
+
+    /// `max_transaction_size` is not set by default, and takes a size string
+    /// only, as other size settings do.
+    #[test]
+    fn max_transaction_size_parses() {
+        let url = "redis://localhost:6379/0";
+        assert_eq!(
+            config(json!({"connection_string": url})).max_transaction_size,
+            None
+        );
+        assert_eq!(
+            config(json!({"connection_string": url, "max_transaction_size": "256Mi"}))
+                .max_transaction_size,
+            Some(ConfigSize::from_mib(256))
+        );
+        assert!(
+            serde_json::from_value::<RedisOutputConfig>(
+                json!({"connection_string": url, "max_transaction_size": 1024})
+            )
+            .is_err()
+        );
     }
 
     #[test]

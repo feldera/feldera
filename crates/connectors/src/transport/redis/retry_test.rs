@@ -11,6 +11,7 @@ use feldera_adapterlib::transport::OutputBatchType;
 use feldera_types::adapter_stats::{ConnectorHealth, ConnectorHealthStatus};
 use feldera_types::duration::ConfigDuration;
 use feldera_types::secret_redaction::SecretRedactor;
+use feldera_types::size::ConfigSize;
 use feldera_types::transport::redis::RedisOutputConfig;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
@@ -42,6 +43,12 @@ struct Behavior {
     max_connections: Option<usize>,
     /// Replies to `EXEC` with an error.
     reject_exec: bool,
+    /// Replies with an error to `EXEC` number this and later ones. The server
+    /// counts the `EXEC`s of all connections, from 1.
+    reject_exec_from: Option<usize>,
+    /// Closes the connection when `EXEC` number this arrives, and discards the
+    /// transaction.
+    drop_at_exec: Option<usize>,
     /// Replies to `AUTH` with a wrong-password error.
     reject_auth: bool,
     /// How long `EXEC` keeps the server busy. A slow `EXEC` sends its reply
@@ -222,8 +229,14 @@ fn serve(
             return;
         }
         let _busy = busy.lock().unwrap();
+        let mut exec_number = 0;
         if command[0].eq_ignore_ascii_case(b"EXEC") {
-            state.lock().unwrap().transactions += 1;
+            let mut state = state.lock().unwrap();
+            state.transactions += 1;
+            exec_number = state.transactions;
+            if behavior.drop_at_exec == Some(exec_number) {
+                return;
+            }
         }
         if command[0].eq_ignore_ascii_case(b"SET") || command[0].eq_ignore_ascii_case(b"DEL") {
             queued_bytes += command.iter().map(|arg| arg.len() + 8).sum::<usize>();
@@ -293,7 +306,16 @@ fn serve(
                 transaction.clear();
                 "-EXECABORT Transaction discarded because of previous errors.\r\n".to_string()
             }
-            b"EXEC" if behavior.reject_exec => "-ERR rejected by the test\r\n".to_string(),
+            b"EXEC"
+                if behavior.reject_exec
+                    || behavior
+                        .reject_exec_from
+                        .is_some_and(|from| exec_number >= from) =>
+            {
+                queued.clear();
+                transaction.clear();
+                "-ERR rejected by the test\r\n".to_string()
+            }
             b"EXEC" => {
                 if behavior.stall {
                     // Keep the server busy until the test process ends.
@@ -373,6 +395,18 @@ impl OutputEndpointCallbacks for RecordingCallbacks {
     fn set_custom_metrics(&self, _metrics: Arc<dyn ConnectorMetrics>) {}
 }
 
+/// The configuration of an endpoint for `url`.
+fn test_config(url: String, max_retries: Option<u32>, timeout: Duration) -> RedisOutputConfig {
+    RedisOutputConfig {
+        connection_string: url,
+        key_separator: ":".to_string(),
+        max_retries,
+        tls: Default::default(),
+        timeout: Some(ConfigDuration::from_millis(timeout.as_millis() as u64)),
+        max_transaction_size: None,
+    }
+}
+
 /// Returns an endpoint for `url` that is not connected yet.
 fn new_endpoint(
     url: String,
@@ -380,15 +414,8 @@ fn new_endpoint(
     timeout: Duration,
     shutdown: CancellationToken,
 ) -> RedisOutputEndpoint {
-    let config = RedisOutputConfig {
-        connection_string: url,
-        key_separator: ":".to_string(),
-        max_retries,
-        tls: Default::default(),
-        timeout: Some(ConfigDuration::from_millis(timeout.as_millis() as u64)),
-    };
     RedisOutputEndpoint::new(
-        config,
+        test_config(url, max_retries, timeout),
         "redis-test",
         shutdown,
         Arc::new(SecretRedactor::new()),
@@ -1242,6 +1269,322 @@ fn counts_the_deletions_in_the_size_of_a_transaction() {
     );
 }
 
+/// Returns an endpoint for `server`, connected, that writes transactions of at
+/// most `max_transaction_size` bytes.
+fn split_endpoint(server: &FakeRedis, max_transaction_size: u64) -> RedisOutputEndpoint {
+    let mut config = test_config(server.url(), Some(10), Duration::from_secs(5));
+    config.max_transaction_size = Some(ConfigSize::from_bytes(max_transaction_size));
+    let mut endpoint = RedisOutputEndpoint::new(
+        config,
+        "redis-test",
+        CancellationToken::new(),
+        Arc::new(SecretRedactor::new()),
+    )
+    .unwrap();
+    endpoint
+        .connect(Arc::new(RecordingCallbacks::default()))
+        .unwrap();
+    endpoint
+}
+
+/// Writes one batch of `changes` as the controller does: it pushes every change
+/// also after an error. Returns the errors of all calls, in order.
+fn write_all_changes(
+    endpoint: &mut RedisOutputEndpoint,
+    changes: &[(&str, Option<&str>)],
+) -> Vec<String> {
+    endpoint.batch_start(0, OutputBatchType::Delta).unwrap();
+    let mut results: Vec<_> = changes
+        .iter()
+        .map(|(key, value)| endpoint.push_key(Some(key.as_bytes()), value.map(str::as_bytes), &[]))
+        .collect();
+    results.push(endpoint.batch_end());
+    results
+        .into_iter()
+        .filter_map(|result| Some(result.err()?.to_string()))
+        .collect()
+}
+
+/// Five sets of 29 bytes in a transaction: `SET`, a key of one byte, and a
+/// value of one byte, each with 8 bytes for its pointer. Two of them fit in 60
+/// bytes.
+const FIVE_SETS: &[(&str, Option<&str>)] = &[
+    ("a", Some("1")),
+    ("b", Some("2")),
+    ("c", Some("3")),
+    ("d", Some("4")),
+    ("e", Some("5")),
+];
+
+#[test]
+fn splits_a_large_batch_into_transactions() {
+    let server = FakeRedis::start(Behavior::default());
+    let mut endpoint = split_endpoint(&server, 60);
+
+    write_changes(&mut endpoint, FIVE_SETS).unwrap();
+    // The next batch does not go into the last transaction of this one.
+    write_changes(&mut endpoint, &[("f", Some("6"))]).unwrap();
+
+    assert_eq!(
+        server.applied(),
+        vec![
+            vec!["SET a 1", "SET b 2"],
+            vec!["SET c 3", "SET d 4"],
+            vec!["SET e 5"],
+            vec!["SET f 6"],
+        ]
+    );
+}
+
+/// The endpoint can also send each of the transactions in parts.
+#[test]
+fn splits_a_batch_into_transactions_of_many_parts() {
+    let server = FakeRedis::start(Behavior::default());
+    let mut endpoint = split_endpoint(&server, 60);
+    // One command in each part.
+    endpoint.set_part_bytes(1);
+
+    write_changes(&mut endpoint, FIVE_SETS).unwrap();
+
+    assert_eq!(
+        server.applied(),
+        vec![
+            vec!["SET a 1", "SET b 2"],
+            vec!["SET c 3", "SET d 4"],
+            vec!["SET e 5"],
+        ]
+    );
+}
+
+/// The reason for `max_transaction_size`: a batch over the server's limit gets
+/// through, because each transaction is under it.
+#[test]
+fn a_split_batch_stays_under_the_query_buffer_limit() {
+    let server = FakeRedis::start(Behavior {
+        query_buffer_limit: Some(100),
+        config_limit: Some(100),
+        ..Default::default()
+    });
+    let mut endpoint = split_endpoint(&server, 60);
+
+    write_changes(&mut endpoint, FIVE_SETS).unwrap();
+
+    assert_eq!(server.committed().len(), 5);
+    assert_eq!(server.connections(), 1);
+}
+
+#[test]
+fn an_update_over_the_size_gets_its_own_transaction() {
+    let server = FakeRedis::start(Behavior::default());
+    let mut endpoint = split_endpoint(&server, 60);
+    let large = "x".repeat(100);
+
+    // Also as the first update of the batch, where the transaction is empty.
+    write_changes(
+        &mut endpoint,
+        &[("a", Some(&large)), ("b", Some("2")), ("c", Some(&large))],
+    )
+    .unwrap();
+
+    assert_eq!(
+        server.applied(),
+        vec![
+            vec![format!("SET a {large}")],
+            vec!["SET b 2".to_string()],
+            vec![format!("SET c {large}")],
+        ]
+    );
+}
+
+/// The deletions that no set cancels go after the last set, and count toward
+/// the size of a transaction: a set of 29 bytes and one deletion of 20 bytes
+/// fit in 60 bytes, and a second deletion does not.
+#[test]
+fn a_split_batch_deletes_last() {
+    let server = FakeRedis::start(Behavior::default());
+    let mut endpoint = split_endpoint(&server, 60);
+
+    write_changes(
+        &mut endpoint,
+        &[
+            ("a", None),
+            ("b", None),
+            ("c", None),
+            ("e", None),
+            ("a", Some("1")),
+            ("c", Some("3")),
+            ("d", Some("4")),
+        ],
+    )
+    .unwrap();
+
+    let applied = server.applied();
+    assert_eq!(applied.len(), 3, "{applied:?}");
+    assert_eq!(applied[0], vec!["SET a 1", "SET c 3"]);
+    assert_eq!(applied[1][0], "SET d 4");
+    // The order of the deletions does not matter.
+    let mut deletes = [&applied[1][1..], &applied[2][..]].concat();
+    deletes.sort();
+    assert_eq!(deletes, vec!["DEL b", "DEL e"]);
+}
+
+/// A retry does not send the transactions of the batch that Redis already
+/// applied.
+#[test]
+fn retries_only_the_transaction_that_failed() {
+    let server = FakeRedis::start(Behavior {
+        drop_at_exec: Some(2),
+        ..Default::default()
+    });
+    let mut endpoint = split_endpoint(&server, 60);
+
+    write_changes(&mut endpoint, FIVE_SETS).unwrap();
+
+    assert_eq!(
+        server.applied(),
+        vec![
+            vec!["SET a 1", "SET b 2"],
+            vec!["SET c 3", "SET d 4"],
+            vec!["SET e 5"],
+        ]
+    );
+    assert_eq!(server.transactions(), 4);
+    assert_eq!(server.connections(), 2);
+}
+
+/// After a transaction fails, the endpoint drops the rest of the batch. It
+/// gives one error, which tells how much of the batch Redis has. The next batch
+/// is not affected.
+#[test]
+fn drops_the_rest_of_the_batch_after_a_failure() {
+    let server = FakeRedis::start(Behavior {
+        reject_exec_from: Some(2),
+        ..Default::default()
+    });
+    let mut endpoint = split_endpoint(&server, 60);
+
+    // The second transaction fails when `e` arrives. The updates after it would
+    // fill two more transactions.
+    let after = [
+        ("f", Some("6")),
+        ("g", Some("7")),
+        ("h", Some("8")),
+        ("a", None),
+    ];
+    let errors = write_all_changes(&mut endpoint, &[FIVE_SETS, &after].concat());
+
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains("Redis applied 2 updates of the batch in earlier transactions, and the connector drops the rest of the batch"),
+        "{errors:?}"
+    );
+    assert_eq!(server.applied(), vec![vec!["SET a 1", "SET b 2"]]);
+    assert_eq!(server.transactions(), 2);
+
+    // The endpoint tries to write the next batch, and does not drop it.
+    let errors = write_all_changes(&mut endpoint, &[("f", Some("6"))]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(!errors[0].contains("Redis applied"), "{errors:?}");
+    assert_eq!(server.transactions(), 3);
+}
+
+/// The last transaction of a batch goes out in `batch_end`, which then returns
+/// the error.
+#[test]
+fn reports_a_failure_of_the_last_transaction() {
+    let server = FakeRedis::start(Behavior {
+        reject_exec_from: Some(2),
+        ..Default::default()
+    });
+    let mut endpoint = split_endpoint(&server, 60);
+
+    let errors = write_all_changes(
+        &mut endpoint,
+        &[("a", Some("1")), ("b", Some("2")), ("z", None)],
+    );
+
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("Redis applied 2 updates"), "{errors:?}");
+    assert_eq!(server.applied(), vec![vec!["SET a 1", "SET b 2"]]);
+}
+
+/// The error for a transaction over the server's limit says what the user can
+/// do, which depends on the setting and on whether the batch can be split.
+#[test]
+fn the_size_error_gives_advice_that_can_help() {
+    let behavior = Behavior {
+        query_buffer_limit: Some(LIMIT),
+        config_limit: Some(LIMIT),
+        ..Default::default()
+    };
+    let half = "v".repeat(LIMIT / 2);
+    let two_updates = [("a", Some(half.as_str())), ("b", Some(half.as_str()))];
+    let whole = "v".repeat(LIMIT);
+    let one_update = [("a", Some(whole.as_str()))];
+    let (set, lower) = (
+        "or set `max_transaction_size` below it",
+        "or lower `max_transaction_size` below it",
+    );
+
+    let server = FakeRedis::start(behavior);
+    let (mut unlimited, _) = endpoint(&server, Some(10), CancellationToken::new());
+    let error = write_all_changes(&mut unlimited, &two_updates).remove(0);
+    assert!(error.contains(set), "{error}");
+    let error = write_all_changes(&mut unlimited, &one_update).remove(0);
+    assert!(
+        error.contains("raise `client-query-buffer-limit`"),
+        "{error}"
+    );
+    assert!(!error.contains("max_transaction_size"), "{error}");
+
+    let mut split = split_endpoint(&server, 10 * LIMIT as u64);
+    let error = write_all_changes(&mut split, &two_updates).remove(0);
+    assert!(error.contains(lower), "{error}");
+}
+
+/// A `max_transaction_size` over the server's limit cannot help. The endpoint
+/// warns when it connects, and not only when it loses the first large batch.
+#[test]
+fn warns_about_a_max_transaction_size_over_the_limit() {
+    let server = FakeRedis::start(Behavior {
+        config_limit: Some(100),
+        ..Default::default()
+    });
+    let warning = "`max_transaction_size` (101 bytes) is larger than the server's `client-query-buffer-limit` (100 bytes)";
+    let log = Log::default();
+    let _guard = log.set_default();
+
+    split_endpoint(&server, 100);
+    assert!(!log.info_and_above().contains("is larger than the server's"));
+
+    split_endpoint(&server, 101);
+    let logged = log.info_and_above();
+    assert!(logged.contains(warning), "{logged}");
+}
+
+#[test]
+fn rejects_a_max_transaction_size_of_0() {
+    let mut config = test_config(
+        "redis://127.0.0.1:1/0".to_string(),
+        Some(10),
+        Duration::from_secs(5),
+    );
+    config.max_transaction_size = Some(ConfigSize::ZERO);
+    let Err(error) = RedisOutputEndpoint::new(
+        config,
+        "redis-test",
+        CancellationToken::new(),
+        Arc::new(SecretRedactor::new()),
+    ) else {
+        panic!("a max_transaction_size of 0 was accepted");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("`max_transaction_size` must be greater than 0")
+    );
+}
+
 /// Retries wait from 0.5s up to 32s, also after many retries with no limit.
 #[test]
 fn retry_delays_stay_within_bounds() {
@@ -1263,6 +1606,7 @@ fn rejects_a_timeout_of_0() {
         max_retries: Some(10),
         tls: Default::default(),
         timeout: Some(ConfigDuration::from_secs(0)),
+        max_transaction_size: None,
     };
     let Err(error) = RedisOutputEndpoint::new(
         config,

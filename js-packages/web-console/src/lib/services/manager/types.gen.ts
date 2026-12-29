@@ -6079,6 +6079,29 @@ export type RedisOutputConfig = {
    */
   max_retries?: number | null
   /**
+   * Largest size of one Redis transaction, such as `"256Mi"`. Not set by
+   * default.
+   *
+   * Without this setting, the connector writes each batch as one transaction
+   * (`MULTI`/`EXEC`), so a reader sees all of a batch or none of it. Redis
+   * 7.4 and later do not accept a transaction that is larger than the
+   * server's `client-query-buffer-limit` (1 GiB by default), so a batch that
+   * is larger than that limit is lost.
+   *
+   * With this setting, the connector writes a larger batch as several
+   * transactions, each bounded by this size. A reader can then see a part of
+   * a batch. A key that the batch updates never disappears between two
+   * transactions: the connector sends no `DEL` for a key that the batch
+   * sets, and sends the other `DEL` commands after every `SET` of the batch.
+   * An update that is larger than this size gets a transaction of its own.
+   *
+   * Redis counts each `SET` as the length of its key and value plus 27
+   * bytes, and each `DEL` as the length of its key plus 19 bytes. Set this
+   * below the server's `client-query-buffer-limit`. It must be greater
+   * than 0.
+   */
+  max_transaction_size?: string | null
+  /**
    * Time limit for each network operation, for example `10s`.
    *
    * The connector waits at most this long to connect to Redis, and to send
