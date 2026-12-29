@@ -61,6 +61,10 @@ Source edition can be found on github.
   If a Postgres statement causes a lost transaction, `record` includes the
   server reason.
 
+- Behavior change (SQL): `DISTINCT` in the window functions `FIRST_VALUE`,
+  `LAST_VALUE`, `LAG`, and `LEAD` is an error also with `IGNORE NULLS` or
+  `RESPECT NULLS`; it was ignored.
+
 ## v0.401.0
 
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and
