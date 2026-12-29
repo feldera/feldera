@@ -16,8 +16,9 @@ use redis::{
     AsyncConnectionConfig, Client, ClientTlsConfig, ConnectionAddr, ConnectionInfo, ErrorKind,
     InfoDict, Pipeline, RedisError, RetryMethod, TlsCertificates,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
+use std::mem::take;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -137,6 +138,8 @@ struct RedisBatch {
     /// commands in one write, and waits for all of their replies together. No
     /// part is empty.
     parts: Vec<Pipeline>,
+    /// The keys to delete on the server.
+    deletes: HashSet<Vec<u8>>,
     /// The size of the last part.
     last_part_bytes: u64,
     /// The size of the largest part.
@@ -1020,7 +1023,19 @@ impl OutputEndpoint for RedisOutputEndpoint {
         let batch = self.batch.as_mut().ok_or_else(|| {
             ConnectorDiagnostic::fixed("redis: push_key called before batch_start")
         })?;
-        batch.append(key, val, self.part_bytes);
+
+        // The encoder sends each update of a row as the deletion of the old
+        // row and the insertion of the new row, so a batch often deletes a
+        // key and then sets it. In one transaction, the `SET` alone gives the
+        // same result, so a `SET` cancels a `DEL` of its key that comes
+        // before it. A `DEL` that no `SET` follows goes at the end of the
+        // transaction, after every `SET`, so that it still deletes the key.
+        if val.is_some() {
+            batch.deletes.remove(key);
+            batch.append(key, val, self.part_bytes);
+        } else {
+            batch.deletes.insert(key.to_vec());
+        }
 
         Ok(())
     }
@@ -1033,6 +1048,10 @@ impl OutputEndpoint for RedisOutputEndpoint {
         let mut batch = self.batch.take().ok_or_else(|| {
             ConnectorDiagnostic::fixed("redis: batch_end called before batch_start")
         })?;
+
+        for key in take(&mut batch.deletes) {
+            batch.append(&key, None, self.part_bytes);
+        }
 
         match batch.parts.as_mut_slice() {
             [] => {
