@@ -19,7 +19,7 @@ jobs:
     runs-on: [gke-runners-amd64]
 
     container:
-      image: us-central1-docker.pkg.dev/feldera-ci/ghcr-remote/feldera/feldera-dev:sha-6b55e7712dc63d4bef432a1468e360209a32c2e3
+      image: us-central1-docker.pkg.dev/feldera-ci/ghcr-remote/feldera/feldera-dev:sha-394361c9afa2783acfe33b815faea47fcdc8ef1c
 
     steps:
       - name: Checkout repository
