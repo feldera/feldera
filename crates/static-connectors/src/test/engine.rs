@@ -270,6 +270,13 @@ impl StaticTestEngine {
                 delta_merge::value_relation(),
                 |row| records::DeltaMergeKey { id: row.id },
             );
+            engine.serve_index::<records::DeltaMergeTextKey, records::DeltaMergeRow>(
+                delta_merge::text_key_relation(),
+                delta_merge::value_relation(),
+                |row| records::DeltaMergeTextKey {
+                    payload: row.payload.clone(),
+                },
+            );
         }
         #[cfg(feature = "with-iceberg")]
         {
