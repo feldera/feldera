@@ -5,6 +5,7 @@ use crate::{
     test::{
         engine_test,
         pipeline::{PipelineTestEngine, TestCircuit},
+        postgres::{SELECT_BLOCKED_PIDS, postgres_url},
         published_schema, read, relations,
     },
 };
@@ -287,11 +288,6 @@ fn check_cdc_times(rows: Vec<Row>, run_of: impl Fn(&Value, &str) -> RangeInclusi
 /// same rows, as SQL compares them.
 fn same_rows(got: &[Value], expected: &[Value]) -> bool {
     rows_zset(&relation(), got) == rows_zset(&relation(), expected)
-}
-
-pub(super) fn postgres_url() -> String {
-    std::env::var("POSTGRES_URL")
-        .unwrap_or("postgres://postgres:password@localhost:5432".to_string())
 }
 
 pub(super) fn unique_pg_name(prefix: &str) -> String {
@@ -660,10 +656,8 @@ pub fn reconnect_survives_repeated_drops(engine: &dyn PipelineTestEngine) {
 /// `ALTER DATABASE ... ALLOW_CONNECTIONS false` turns away even a superuser, so
 /// it stands in for a server that is restarting or under maintenance.
 ///
-/// It turns away every connection to the database, not only the connector's,
-/// and the tests here share one database. So a test that closes the database
-/// fails any test that happens to be connecting, which is why every test that
-/// reaches postgres is `#[serial]`.
+/// It turns away every connection to the database, not only the connector's.
+/// The harness gives each case a database of its own, so no other case fails.
 struct RefusedConnections {
     admin: postgres::Client,
     database: String,
@@ -1449,11 +1443,7 @@ fn progress_counts_before_and_after_retry(
         wait(
             || {
                 writer_pid = lock
-                    .query_opt(
-                        "SELECT pid FROM pg_locks WHERE NOT granted \
-                         AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
-                        &[],
-                    )
+                    .query_opt(SELECT_BLOCKED_PIDS, &[])
                     .unwrap()
                     .map(|row| row.get::<_, i32>(0));
                 writer_pid.is_some()

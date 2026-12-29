@@ -28,7 +28,8 @@ pub enum Service {
     /// A Kafka broker: one of the brokers in `REDPANDA_BROKERS`, by default `localhost:9092`.
     Kafka,
     /// A Postgres server at `POSTGRES_URL`, by default
-    /// `postgres://postgres:password@localhost:5432`.
+    /// `postgres://postgres:password@localhost:5432`, on which each case gets a database of its
+    /// own.
     Postgres,
     /// A Postgres server that takes TLS connections at `POSTGRES_SSL_URL`, by default
     /// `postgres://postgres:secret@localhost:5432/postgres`, whose CA certificate
