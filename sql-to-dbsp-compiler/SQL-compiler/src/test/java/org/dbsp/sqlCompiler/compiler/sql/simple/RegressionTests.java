@@ -1673,7 +1673,7 @@ public class RegressionTests extends SqlIoTest {
         DBSPCompiler compiler = this.testCompiler();
         compiler.options.languageOptions.throwOnError = false;
         compiler.submitStatementsForCompilation(sql);
-        TestUtil.assertMessagesContain(compiler, "OVER must be applied to aggregate function");
+        TestUtil.assertMessagesContain(compiler, "Window aggregates do not support DISTINCT");
     }
 
     @Test
