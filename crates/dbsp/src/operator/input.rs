@@ -918,10 +918,11 @@ where
 
     /// Send the same value to all workers.
     fn set_for_all(&self, v: T) {
-        for i in 0..self.mailbox.len() - 1 {
-            self.mailbox[i].set(v.clone());
+        let (last, rest) = self.mailbox.split_last().unwrap();
+        for mailbox in rest {
+            mailbox.set(v.clone());
         }
-        self.mailbox[self.mailbox.len() - 1].set(v);
+        last.set(v);
     }
 
     fn clear_for_all(&self) {

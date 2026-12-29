@@ -2843,7 +2843,7 @@ mod tests {
     #[test]
     fn a_handed_out_wait_declares_merge_backpressure() {
         let (wait, _report) = backpressure_wait().split();
-        let mut wait = Box::pin(wait);
+        let mut wait = std::pin::pin!(wait);
         let mut context = Context::from_waker(Waker::noop());
 
         assert_eq!(current_park_reason(), ParkReason::Unattributed);

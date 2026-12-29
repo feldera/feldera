@@ -2682,7 +2682,7 @@ fn a_fetch_waiting_for_a_block_read_declares_the_read() {
             // and the test is about the wait for the read.
             let wanted = build_file_wset_u32(&keys);
 
-            let mut fetch = Box::pin(batch.fetch(&wanted));
+            let mut fetch = std::pin::pin!(batch.fetch(&wanted));
             let mut context = Context::from_waker(Waker::noop());
 
             assert!(

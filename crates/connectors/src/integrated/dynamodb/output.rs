@@ -974,8 +974,8 @@ impl DynamoDBOutputEndpoint {
         }
 
         let mut errors = Vec::new();
-        for i in 0..workers_dispatched {
-            match self.handles[i].result_rx.recv() {
+        for handle in &self.handles[..workers_dispatched] {
+            match handle.result_rx.recv() {
                 Ok(WorkerResult::Ok { .. }) => {}
                 Ok(WorkerResult::Err(e)) => errors.push(e),
                 Err(_) => errors.push(anyhow!("worker thread disconnected")),

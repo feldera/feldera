@@ -216,11 +216,7 @@ where
             }
         }
 
-        if delta_cursor.val_valid() || trace_cursor.val_valid() {
-            return true;
-        }
-
-        false
+        delta_cursor.val_valid() || trace_cursor.val_valid()
     }
 }
 

@@ -459,7 +459,7 @@ pub mod test {
         let batch = batches.first()?;
         let ticks = batch.column(0).as_primitive::<Int64Type>().value(0) as usize;
         let last = batch.column(1).as_primitive::<TimestampMicrosecondType>();
-        let last = (!last.is_null(0)).then(|| last.value(0) / 1000);
+        let last = (!last.is_null(0)).then_some(last.value(0) / 1000);
         Some((ticks, last))
     }
 

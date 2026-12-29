@@ -291,7 +291,7 @@ pub struct CommonConfig {
     pub compiler_host: String,
 
     /// Port used by the compiler to both bind its HTTP server, and on which it can be reached.
-    #[arg(long, long, default_value_t = 8085)]
+    #[arg(long, default_value_t = 8085)]
     pub compiler_port: u16,
 
     /// Maximum time in seconds the API server waits for the compiler to validate
