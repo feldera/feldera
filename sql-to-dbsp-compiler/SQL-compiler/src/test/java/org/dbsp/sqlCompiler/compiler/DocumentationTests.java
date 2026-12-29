@@ -22,6 +22,7 @@ public class DocumentationTests {
             RejectUnsupportedPlans.ROW_DOCUMENTATION,
             RejectUnsupportedPlans.WINDOW_DOCUMENTATION,
             FelderaSqlValidator.DISTINCT_WINDOW_DOCUMENTATION,
+            FelderaSqlValidator.WINDOW_CLAUSES_DOCUMENTATION,
             FelderaSqlValidator.WITHIN_DISTINCT_DOCUMENTATION,
             SqlToRelCompiler.RECURSION_DOCUMENTATION,
             SqlToRelCompiler.QUANTIFIED_DISTINCT_DOCUMENTATION,
