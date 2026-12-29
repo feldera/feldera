@@ -163,6 +163,16 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
         return quantifier != null && quantifier.getValue() == SqlSelectKeyword.DISTINCT;
     }
 
+    /** The function that the OVER call computes, without the FILTER, IGNORE NULLS, or RESPECT NULLS around it */
+    private static SqlNode windowFunction(SqlCall over) {
+        SqlNode function = over.operand(0);
+        while (function.getKind() == SqlKind.FILTER
+                || function.getKind() == SqlKind.IGNORE_NULLS
+                || function.getKind() == SqlKind.RESPECT_NULLS)
+            function = ((SqlCall) function).operand(0);
+        return function;
+    }
+
     /** Throw if 'call' applies SIMILAR TO, MODE(DISTINCT), WITHIN DISTINCT, or DISTINCT
      * in a window aggregate.  The conversion drops DISTINCT from the aggregates that
      * ignore it, such as MIN, so these are accepted in a window. */
@@ -179,7 +189,7 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
                     throw new UnsupportedException("MODE does not support DISTINCT", this.getPositionRange(call));
             }
             case OVER -> {
-                if (call.operand(0) instanceof SqlCall aggregate
+                if (windowFunction(call) instanceof SqlCall aggregate
                         && this.isDistinct(aggregate)
                         && aggregate.getOperator() instanceof SqlAggFunction function
                         && function.getDistinctOptionality() != Optionality.IGNORED)
