@@ -198,16 +198,31 @@ public final class ConfigDuration {
     }
 
     /**
-     * Checks a duration setting that has no deprecated spelling, reporting a malformed value.
+     * Checks a duration setting that has one spelling, a duration string.  A value
+     * that is not a string is reported as an error, and so is a malformed string.
      *
      * @param reporter Reporter used to emit the error.
-     * @param path     Relative JSON Pointer suffix of the setting.
-     * @param value    Value of the setting, or {@code null} if absent.
+     * @param path     Relative JSON Pointer suffix of the field.
+     * @param value    Value of the field, or {@code null} if absent.
      * @return {@code true} if there is nothing to report.
      */
     public static boolean check(ConfigReporter reporter, String path, @Nullable JsonNode value) {
-        // No deprecated value exists, so its path is never reported.
-        return check(reporter, path, value, path, null);
+        if (!Utilities.isNotNull(value))
+            return true;
+        if (!value.isTextual()) {
+            reporter.warnPath(path, "Invalid configuration",
+                    "\"" + ConfigReporter.fieldName(path) + "\": " + value
+                            + " is not a string; expected a duration such as \"30s\"; "
+                            + EXPECTED_UNITS);
+            return false;
+        }
+        try {
+            parseNanos(value.asText());
+            return true;
+        } catch (ParseException e) {
+            ConfigQuantity.reportMalformed(reporter, path, e);
+            return false;
+        }
     }
 
     /**

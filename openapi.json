@@ -15509,6 +15509,12 @@
                 "type": "boolean",
                 "description": "Specifies how the connector handles conflicts when executing an `INSERT`\ninto a table with a primary key. By default, an existing row with the same\nkey is overwritten. Setting this flag to `true` preserves the existing row\nand ignores the new insert.\n\nThis setting does not affect `UPDATE` statements, which always replace the\nvalue associated with the key.\n\nThis setting is not supported when `mode = \"cdc\"`, since all operations\nare performed as append-only `INSERT`s into the target table.\nAny conflict in CDC mode will result in an error.\n\nDefault: `false`"
               },
+              "response_timeout": {
+                "type": "string",
+                "description": "How long the connector waits for PostgreSQL to respond to a login, a\nstatement, or the `COMMIT` of a batch, for example `5m`. The default is\n`5m`.\n\nThe connector measures this time itself, so the limit also ends a wait that\nthe server cannot end. For example, a pooler can lose its connection to the\nserver while a `COMMIT` is in flight. When a statement times out, the\nconnector asks the server to cancel it and closes the connection. Unless the\nstatement is a `COMMIT` that the server completed, the connector then writes\nthe batch again through a new connection, as it does after any transient\nfailure.\n\nSet this longer than the slowest statement and the slowest `COMMIT` on the\ntable. Time spent waiting for a lock counts, so also keep it longer than\n`lock_timeout`. If a `COMMIT` times out and the server completes it without\na response that reaches the connector, the connector writes the batch a\nsecond time. In `cdc` mode, the table then contains duplicate rows.\n\n`0s` disables the limit.",
+                "default": "5m",
+                "nullable": true
+              },
               "table": {
                 "type": "string",
                 "description": "The table to write the output to."

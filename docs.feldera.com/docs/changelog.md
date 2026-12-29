@@ -161,6 +161,18 @@ Source edition can be found on github.
   `idle_in_transaction_timeout`. Otherwise a restarted pipeline can drop the
   batch before the server ends the session of the dead pod.
 
+- Behavior change (PostgreSQL output connector): the connector now waits at
+  most 5 minutes for PostgreSQL to respond to a login, a statement, or a
+  `COMMIT`. Before, it waited indefinitely, for example 15 minutes or more
+  when a pooler lost its connection to the server while a `COMMIT` was in
+  flight ([#8307](https://github.com/feldera/feldera/issues/8307)). When a
+  statement times out, the connector cancels it and writes the batch again
+  through a new connection. The new `response_timeout` field sets the limit,
+  and `"0s"` disables it. Set a longer limit if a statement or a `COMMIT` on
+  the table can take more than 5 minutes, or if the server uses synchronous
+  replication. See
+  [Calls that hang](/connectors/sinks/postgresql#calls-that-hang).
+
 ## v0.401.0
 
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and

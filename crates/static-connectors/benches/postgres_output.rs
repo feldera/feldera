@@ -75,6 +75,7 @@ fn make_config(threads: usize) -> PostgresWriterConfig {
         lock_timeout: None,
         idle_in_transaction_timeout: None,
         threads,
+        response_timeout: None,
     }
 }
 

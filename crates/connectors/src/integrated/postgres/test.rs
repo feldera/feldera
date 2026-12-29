@@ -23,7 +23,7 @@ use postgres::Row;
 use rand::Rng;
 use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io::{Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     ops::RangeInclusive,
@@ -1285,6 +1285,17 @@ fn pg_transmitted_totals(controller: &Controller) -> (u64, u64) {
     )
 }
 
+/// The description of the health of the output endpoint, if it reports
+/// itself as unhealthy.
+fn pg_unhealthy_because(controller: &Controller) -> Option<String> {
+    let status = controller.status();
+    let outputs = status.output_status();
+    let endpoint = outputs.values().next().expect("output endpoint");
+    let health = endpoint.health.lock().unwrap().clone()?;
+    matches!(health.status, ConnectorHealthStatus::Unhealthy)
+        .then(|| health.description.unwrap_or_default())
+}
+
 fn pg_total_processed_input_records(controller: &Controller) -> u64 {
     let status = controller.status();
     let outputs = status.output_status();
@@ -1880,6 +1891,18 @@ enum PoolerFault {
     HoldStatement(Receiver<()>),
     /// Close the session at the next statement and hold the next login.
     DisconnectThenIgnoreLogin(Receiver<()>),
+    /// The server connection is dead under a `COMMIT`: the pooler takes the
+    /// `COMMIT` and sends no answer, as PgBouncer does while the kernel sends
+    /// the statement again to a server that is gone. This fault holds one
+    /// session until the client closes it, for 90 seconds at most, and then
+    /// clears itself.
+    UnansweredCommit,
+    /// The pooler sends the simple query that has this text to the server and
+    /// holds the answer until a cancel request comes, for 90 seconds at most.
+    /// A server that waits for a synchronous standby answers a `COMMIT` in
+    /// this way: a cancel request ends the wait, and the answer is a success.
+    /// This fault holds one answer and then clears itself.
+    AnsweredAfterCancel(&'static str),
 }
 
 /// The state of one session of a [`FaultyPooler`].
@@ -1920,6 +1943,12 @@ struct PoolerCounts {
     unanswered_requests: AtomicUsize,
     /// Sessions with a server connection that have ended.
     ended_sessions: AtomicUsize,
+    /// Requests to cancel the call of a different session, which the proxy
+    /// sent to the server.
+    cancel_requests: AtomicUsize,
+    /// The number of the last session that logged in, from 1, and the
+    /// numbers of the sessions that are logged in and not ended.
+    sessions: Mutex<(usize, HashSet<usize>)>,
 }
 
 /// A TCP proxy between the connector and postgres that fails in the way
@@ -1943,6 +1972,9 @@ struct FaultyPooler {
 impl FaultyPooler {
     /// The protocol version that opens the startup message.
     const PROTOCOL_3_0: [u8; 4] = 196608u32.to_be_bytes();
+    /// The code that opens a cancel request, which has the form of a startup
+    /// message.
+    const CANCEL_REQUEST: [u8; 4] = 80877102u32.to_be_bytes();
 
     /// Starts a proxy in front of the server at `url`.
     fn start(url: &str) -> Self {
@@ -2143,12 +2175,42 @@ impl FaultyPooler {
                 let _ = client.read(&mut [0u8; 1]);
                 return Ok(());
             }
+            if body.starts_with(&Self::CANCEL_REQUEST) {
+                // A pooler drops a cancel request for a client that is gone:
+                // PgBouncer then logs "failed cancel request". It can also see
+                // the end of the client session before a cancel request that
+                // the client sent first, because the two use different
+                // connections. So wait, and then look for the session. The
+                // tests that cancel a call have one session at a time, so the
+                // request is for the last session that logged in.
+                let session = counts.sessions.lock().unwrap().0;
+                std::thread::sleep(Duration::from_millis(100));
+                if !counts.sessions.lock().unwrap().1.contains(&session) {
+                    return Ok(());
+                }
+                counts.cancel_requests.fetch_add(1, Ordering::Relaxed);
+            }
             server.write_all(&length)?;
             server.write_all(&body)?;
             if body.starts_with(&Self::PROTOCOL_3_0) {
                 break;
             }
         }
+
+        /// Keeps a session in the open sessions until it drops.
+        struct OpenSession<'a>(&'a Mutex<(usize, HashSet<usize>)>, usize);
+        impl Drop for OpenSession<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().1.remove(&self.1);
+            }
+        }
+        let _open = {
+            let mut sessions = counts.sessions.lock().unwrap();
+            sessions.0 += 1;
+            let number = sessions.0;
+            sessions.1.insert(number);
+            OpenSession(&counts.sessions, number)
+        };
 
         let mut transaction_permit = None;
 
@@ -2238,8 +2300,43 @@ impl FaultyPooler {
                 }
             }
 
+            if header[0] == b'Q'
+                && body.as_slice() == b"COMMIT\0"
+                && Self::takes_fault(fault, |fault| {
+                    matches!(fault, PoolerFault::UnansweredCommit)
+                })
+            {
+                counts.unanswered_requests.fetch_add(1, Ordering::Relaxed);
+                // The server does not get the `COMMIT`, and rolls the
+                // transaction back when the client closes the session. The
+                // hold has a limit, so that a test that fails can drop its
+                // table, which the open transaction locks.
+                client.set_read_timeout(Some(Duration::from_secs(90)))?;
+                while matches!(client.read(&mut [0u8; 64]), Ok(read) if read > 0) {}
+                return Ok(());
+            }
+
+            // The lock keeps the answer of the server from the client.
+            let held_answer = (header[0] == b'Q'
+                && Self::takes_fault(fault, |fault| {
+                    matches!(fault, PoolerFault::AnsweredAfterCancel(sql)
+                        if body.strip_suffix(b"\0") == Some(sql.as_bytes()))
+                }))
+            .then(|| relay_client.lock().unwrap());
+            let cancel_requests = counts.cancel_requests.load(Ordering::Relaxed);
+
             server.write_all(&header)?;
             server.write_all(&body)?;
+            if let Some(socket) = held_answer {
+                counts.unanswered_requests.fetch_add(1, Ordering::Relaxed);
+                let end = Instant::now() + Duration::from_secs(90);
+                while counts.cancel_requests.load(Ordering::Relaxed) == cancel_requests
+                    && Instant::now() < end
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                drop(socket);
+            }
             if header[0] == b'Q' && matches!(body.as_slice(), b"COMMIT\0" | b"ROLLBACK\0") {
                 drop(transaction_permit.take());
             }
@@ -2247,6 +2344,17 @@ impl FaultyPooler {
                 counts.forwarded_prepares.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Whether the fault is the one that `selects`. If it is, this clears
+    /// the fault, so that it applies one time.
+    fn takes_fault(fault: &Mutex<PoolerFault>, selects: impl Fn(&PoolerFault) -> bool) -> bool {
+        let mut fault = fault.lock().unwrap();
+        let selected = selects(&fault);
+        if selected {
+            *fault = PoolerFault::None;
+        }
+        selected
     }
 
     /// The fields of the error for this login, if the fault refuses it.
@@ -2513,7 +2621,7 @@ impl PoolerTest {
         records: usize,
         threads: usize,
     ) -> Self {
-        Self::build(engine, name, records, threads, None, None)
+        Self::build(engine, name, records, threads, None, &[])
     }
 
     /// Builds the pipeline and does not start it. The connector has one
@@ -2524,18 +2632,43 @@ impl PoolerTest {
         records: usize,
         max_retries: u32,
     ) -> Self {
-        Self::build(engine, name, records, 1, None, Some(max_retries))
+        Self::build(
+            engine,
+            name,
+            records,
+            1,
+            None,
+            &[("max_retries", json!(max_retries))],
+        )
+    }
+
+    /// Builds the pipeline and does not start it. The connector has one
+    /// writer thread, the given `response_timeout`, and the given
+    /// `max_retries`, if any.
+    fn with_response_timeout(
+        engine: &dyn PipelineTestEngine,
+        name: &str,
+        records: usize,
+        response_timeout: &str,
+        max_retries: Option<u32>,
+    ) -> Self {
+        let mut settings = vec![("response_timeout", json!(response_timeout))];
+        if let Some(max_retries) = max_retries {
+            settings.push(("max_retries", json!(max_retries)));
+        }
+        Self::build(engine, name, records, 1, None, &settings)
     }
 
     /// Builds the pipeline and does not start it. With a `role`, the
-    /// connector logs in as that role.
+    /// connector logs in as that role. `settings` are fields of the connector
+    /// configuration.
     fn build(
         engine: &dyn PipelineTestEngine,
         name: &str,
         records: usize,
         threads: usize,
         role: Option<&OneConnectionRole>,
-        max_retries: Option<u32>,
+        settings: &[(&str, Value)],
     ) -> Self {
         let url = postgres_url();
         let mut pooler = FaultyPooler::start(&url);
@@ -2571,10 +2704,11 @@ impl PoolerTest {
             threads,
             Some(records),
         );
-        if let Some(max_retries) = max_retries {
+        if !settings.is_empty() {
             let mut json = serde_json::to_value(&config).unwrap();
-            json["outputs"]["test_output1"]["transport"]["config"]["max_retries"] =
-                json!(max_retries);
+            for (field, value) in settings {
+                json["outputs"]["test_output1"]["transport"]["config"][field] = value.clone();
+            }
             config = serde_json::from_value(json).unwrap();
         }
 
@@ -2615,12 +2749,7 @@ impl PoolerTest {
     /// The description of the health of the endpoint, if it reports itself
     /// as unhealthy.
     fn unhealthy_because(&self) -> Option<String> {
-        let status = self.controller.status();
-        let outputs = status.output_status();
-        let endpoint = outputs.values().next().expect("output endpoint");
-        let health = endpoint.health.lock().unwrap().clone()?;
-        matches!(health.status, ConnectorHealthStatus::Unhealthy)
-            .then(|| health.description.unwrap_or_default())
+        pg_unhealthy_because(&self.controller)
     }
 
     /// The fatal error of the endpoint, if any.
@@ -2973,14 +3102,7 @@ pub fn read_only_session_does_not_lose_the_batch(engine: &dyn PipelineTestEngine
 #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
 pub fn reconnect_needs_no_second_connection_slot(engine: &dyn PipelineTestEngine) {
     let role = OneConnectionRole::new(&postgres_url());
-    let test = PoolerTest::build(
-        engine,
-        "test_pg_pooler_one_slot",
-        3000,
-        1,
-        Some(&role),
-        None,
-    );
+    let test = PoolerTest::build(engine, "test_pg_pooler_one_slot", 3000, 1, Some(&role), &[]);
 
     test.pooler.set_fault(PoolerFault::ReadOnlySession);
     test.controller.start();
@@ -3219,6 +3341,327 @@ pub fn unknown_setting_error_names_the_field(engine: &dyn PipelineTestEngine) {
         error.contains("E42704") && error.contains("set `idle_in_transaction_timeout` to \"0s\""),
         "{error}"
     );
+}
+
+/// The `response_timeout` of the tests below. A call to a server that is
+/// there must stay below it, also on a machine with a high load.
+const LIMIT: &str = "5s";
+
+/// A `COMMIT` that gets no answer ends at `response_timeout`, and the
+/// connector writes the batch again through a new session.
+///
+/// A pooler whose server connection is dead takes the `COMMIT` and does not
+/// answer for as long as the kernel sends the statement again, about 15
+/// minutes. The connection of the connector to the pooler is healthy, so no
+/// setting of the server and no TCP setting of the connector ends that wait
+/// (issue 8307).
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn commit_with_no_answer_does_not_hold_the_batch(engine: &dyn PipelineTestEngine) {
+    let test =
+        PoolerTest::with_response_timeout(engine, "test_pg_commit_no_answer", 3000, LIMIT, None);
+
+    test.pooler.set_fault(PoolerFault::UnansweredCommit);
+    test.controller.start();
+
+    let counts = &test.pooler.counts;
+    wait(
+        || counts.unanswered_requests.load(Ordering::Relaxed) > 0,
+        60_000,
+    )
+    .expect("the proxy held no COMMIT, so this test proves nothing");
+    // A connector with no limit waits until the proxy ends the session.
+    wait(|| test.batch_processed(), 60_000)
+        .expect("timeout: the connector still waits for the answer to the COMMIT");
+    assert!(
+        counts.cancel_requests.load(Ordering::Relaxed) >= 1,
+        "the connector must ask the server to cancel the call before it closes the session"
+    );
+
+    test.assert_batch_arrived("a COMMIT with no answer");
+}
+
+/// A `COMMIT` that gets no answer uses one of the attempts that `max_retries`
+/// allows, and the error for the dropped batch tells the user what to do.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn commit_with_no_answer_uses_a_write_attempt(engine: &dyn PipelineTestEngine) {
+    let test = PoolerTest::with_response_timeout(
+        engine,
+        "test_pg_commit_no_answer_no_retry",
+        100,
+        LIMIT,
+        Some(0),
+    );
+
+    test.pooler.set_fault(PoolerFault::UnansweredCommit);
+    test.controller.start();
+
+    wait(|| test.batch_processed(), 60_000)
+        .expect("timeout: the connector still waits for the answer to the COMMIT");
+
+    let fatal_error = test.fatal_error();
+    let batch_error = test.last_error("pg_batch_end");
+    let _ = test.controller.stop();
+
+    assert_eq!(
+        test.pooler
+            .counts
+            .unanswered_requests
+            .load(Ordering::Relaxed),
+        1
+    );
+    // The connector writes the next batch, so the error is not fatal.
+    assert_eq!(fatal_error, None);
+    let batch_error = batch_error.expect("the connector must report the batch that it dropped");
+    assert!(
+        batch_error.contains("after 1 attempt")
+            && batch_error.contains(&format!("did not answer (COMMIT) in {LIMIT}"))
+            && batch_error.contains("possible that the server committed the batch")
+            && batch_error.contains("`response_timeout`"),
+        "the error must give the call, the limit and the setting: {batch_error}"
+    );
+    // The proxy did not send the COMMIT to the server.
+    assert_eq!(pg_row_count(&test.url, &test.table.name), 0);
+}
+
+/// A login that gets no answer ends at `response_timeout`, and the connector
+/// logs in again.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn login_with_no_answer_is_tried_again(engine: &dyn PipelineTestEngine) {
+    let test =
+        PoolerTest::with_response_timeout(engine, "test_pg_login_no_answer", 100, LIMIT, None);
+
+    let (release, held) = crossbeam::channel::bounded(0);
+    test.pooler
+        .set_fault(PoolerFault::DisconnectThenIgnoreLogin(held));
+    test.controller.start();
+
+    // The proxy holds each login. A second login shows that the connector
+    // gave up on the first one.
+    wait(
+        || {
+            test.pooler
+                .counts
+                .unanswered_requests
+                .load(Ordering::Relaxed)
+                >= 2
+        },
+        60_000,
+    )
+    .expect("timeout: the connector still waits for the answer to its first login");
+    test.pooler.set_fault(PoolerFault::None);
+    drop(release);
+
+    test.assert_batch_arrived("a login with no answer");
+}
+
+/// A call that the connector gave up on does not stay in the server.
+///
+/// The server does not look at the socket while a statement waits for a
+/// lock. A session that the connector only closed stays there until it gets
+/// the lock, with the locks of its transaction. So the connector first asks
+/// the server to cancel the call, and waits for the answer.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn call_with_no_answer_does_not_stay_in_the_server(engine: &dyn PipelineTestEngine) {
+    /// How many calls the connector must give up on, one after the other,
+    /// before the test releases the lock.
+    const CALLS: usize = 4;
+
+    let test =
+        PoolerTest::with_response_timeout(engine, "test_pg_no_answer_lock", 100, LIMIT, None);
+    // `PoolerTest` gives the sessions of the connector the name of the table.
+    let name = test.table.name.clone();
+
+    // The lock holds the first statement of the batch, and then each
+    // statement that a new session of the connector prepares.
+    let mut locker = pg_connect(&test.url, &None);
+    let mut lock = locker.transaction().unwrap();
+    lock.batch_execute(&format!("LOCK TABLE {name}")).unwrap();
+    test.controller.start();
+
+    let mut monitor = pg_connect(&test.url, &None);
+    let mut seen = HashSet::new();
+    let mut most_at_one_time = 0;
+    let mut reported = None;
+    wait(
+        || {
+            let waiting = monitor
+                .query(
+                    "SELECT pid FROM pg_stat_activity \
+                     WHERE application_name = $1 AND wait_event_type = 'Lock'",
+                    &[&name],
+                )
+                .expect("failed to read pg_stat_activity");
+            most_at_one_time = most_at_one_time.max(waiting.len());
+            seen.extend(waiting.iter().map(|row| row.get::<_, i32>(0)));
+            if reported.is_none() {
+                reported = test
+                    .unhealthy_because()
+                    .filter(|health| health.contains("did not answer"));
+            }
+            // Each call that the connector gives up on has a server process
+            // of its own, or a cancel request: a pooler in front of the
+            // server gives the same server process to the next session.
+            seen.len() >= CALLS
+                || test.pooler.counts.cancel_requests.load(Ordering::Relaxed) >= CALLS
+        },
+        120_000,
+    )
+    .expect("timeout: the connector did not give up on the calls that wait for the lock");
+
+    // Without the cancel request, each of the sessions still waits here.
+    assert!(
+        most_at_one_time <= 2,
+        "{most_at_one_time} sessions of the connector waited for the lock at one time: only the \
+         session in use can wait, and one more while the server ends it"
+    );
+    let reported = reported.expect("the connector must report the calls that got no answer");
+    assert!(
+        reported.contains("`response_timeout`"),
+        "the health must name the setting: {reported}"
+    );
+
+    lock.rollback().unwrap();
+    test.assert_batch_arrived("a statement with no answer");
+}
+
+/// A `COMMIT` that the server answers only after the cancel request is a
+/// success, so the connector does not write the batch again. In `cdc` mode, a
+/// second write gives duplicate rows.
+///
+/// A server that waits for a synchronous standby answers a `COMMIT` in this
+/// way.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn commit_answered_after_the_cancel_request_is_not_written_again(
+    engine: &dyn PipelineTestEngine,
+) {
+    let test =
+        PoolerTest::with_response_timeout(engine, "test_pg_commit_late_answer", 100, LIMIT, None);
+
+    test.pooler
+        .set_fault(PoolerFault::AnsweredAfterCancel("COMMIT"));
+    test.controller.start();
+
+    let counts = &test.pooler.counts;
+    wait(
+        || counts.unanswered_requests.load(Ordering::Relaxed) > 0,
+        60_000,
+    )
+    .expect("the proxy held the answer to no COMMIT, so this test proves nothing");
+    wait(|| test.batch_processed(), 60_000)
+        .expect("timeout: the connector still waits for the answer to the COMMIT");
+
+    assert_eq!(counts.cancel_requests.load(Ordering::Relaxed), 1);
+    // The connector writes a batch again only through a new session.
+    let sessions = counts.sessions.lock().unwrap().0;
+    assert_eq!(
+        sessions, 1,
+        "the server committed the batch, so the connector must not write it again"
+    );
+    assert_eq!(test.unhealthy_because(), None);
+    test.assert_batch_arrived("no failure");
+}
+
+/// A call other than `COMMIT` that the server answers only after the cancel
+/// request is a failure, and the connector writes the batch through a new
+/// session. The cancel request can reach the server after the answer, and
+/// then cancels the next call of a session that stays in use.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn call_answered_after_the_cancel_request_is_written_through_a_new_session(
+    engine: &dyn PipelineTestEngine,
+) {
+    let test =
+        PoolerTest::with_response_timeout(engine, "test_pg_begin_late_answer", 100, LIMIT, None);
+
+    test.pooler
+        .set_fault(PoolerFault::AnsweredAfterCancel("START TRANSACTION"));
+    test.controller.start();
+
+    let counts = &test.pooler.counts;
+    wait(
+        || counts.unanswered_requests.load(Ordering::Relaxed) > 0,
+        60_000,
+    )
+    .expect("the proxy held the answer to no call, so this test proves nothing");
+    wait(|| test.batch_processed(), 60_000)
+        .expect("timeout: the connector did not write the batch");
+
+    assert_eq!(counts.cancel_requests.load(Ordering::Relaxed), 1);
+    let sessions = counts.sessions.lock().unwrap().0;
+    assert_eq!(
+        sessions, 2,
+        "the connector must not use a session again after a cancel request"
+    );
+    test.assert_batch_arrived("a call with an answer after the cancel request");
+}
+
+/// The cancel request of a session with TLS uses TLS too. A server that
+/// accepts only TLS drops a cancel request without it, and the call then
+/// stays in the server with its locks.
+#[engine_test(serial, requires(PostgresRendering), services(PostgresTls))]
+pub fn call_with_no_answer_is_cancelled_over_tls(engine: &dyn PipelineTestEngine) {
+    const RECORDS: usize = 100;
+
+    let (url, tls) = postgres_ssl_config();
+    let tls = Some(tls);
+    let name = unique_pg_name("test_pg_no_answer_tls");
+    let mut data: Vec<Value> = random_records(RECORDS);
+    for (i, datum) in data.iter_mut().enumerate() {
+        datum["bigint_"] = Value::from(i as i64);
+    }
+    let input = write_records_to_temp_file(&data);
+
+    let config = pg_output_test_config(input.path(), &url, &name, 1, Some(RECORDS));
+    let mut config = serde_json::to_value(&config).unwrap();
+    let connector = config["outputs"]["test_output1"]["transport"]["config"]
+        .as_object_mut()
+        .unwrap();
+    connector.insert("response_timeout".to_owned(), json!(LIMIT));
+    connector.extend(
+        serde_json::to_value(&tls)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let _table = TempPgTable::new(&name, url.clone(), true, &tls);
+    let (controller, _errors) = test_circuit(engine, serde_json::from_value(config).unwrap());
+
+    // The lock holds the first statement of the batch.
+    let mut locker = pg_connect(&url, &tls);
+    let mut lock = locker.transaction().unwrap();
+    lock.batch_execute(&format!("LOCK TABLE {name}")).unwrap();
+    controller.start();
+
+    let mut reported = None;
+    wait(
+        || {
+            reported = pg_unhealthy_because(&controller)
+                .filter(|health| health.contains("did not answer"));
+            reported.is_some()
+        },
+        120_000,
+    )
+    .expect("timeout: the connector did not give up on the call that waits for the lock");
+    let reported = reported.unwrap();
+    // Without the answer to the cancel request, the connector closes the
+    // connection, and says so.
+    assert!(
+        reported.contains("so the connector cancelled the call"),
+        "the server did not cancel the call, so the cancel request did not get to it: {reported}"
+    );
+
+    lock.rollback().unwrap();
+    wait(
+        || pg_total_processed_input_records(&controller) >= RECORDS as u64,
+        180_000,
+    )
+    .expect("timeout: connector did not finish handling the input");
+    let _ = controller.stop();
+    let rows: i64 = pg_connect(&url, &tls)
+        .query_one(&format!("SELECT count(*) FROM {name}"), &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, RECORDS as i64);
 }
 
 /// After a new session did not prepare the statements, for a cause that
@@ -7161,5 +7604,107 @@ __feldera_ts  BIGINT
             )
             .unwrap();
         (controller, err_receiver)
+    }
+}
+
+/// Tests of a [`Session`] on the thread of the test, which can read the log
+/// of the session.
+///
+/// [`Session`]: super::session::Session
+#[cfg(test)]
+mod session_tests {
+    use super::{FaultyPooler, LIMIT, PoolerFault};
+    use crate::integrated::postgres::error::{BackoffError, ConnectionPhase};
+    use crate::integrated::postgres::session::Session;
+    use crate::test::log_capture::Log;
+    use crate::test::postgres::postgres_url;
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+
+    fn ok<T>(result: Result<T, BackoffError>) -> T {
+        result.map_err(BackoffError::inner).unwrap()
+    }
+
+    /// A `COMMIT` that the server answers only after the cancel request is a
+    /// success. The log then tells the user that a synchronous standby
+    /// possibly does not have the batch.
+    #[test]
+    fn commit_answered_after_the_cancel_request_gives_a_warning() {
+        let log = Log::default();
+        let _guard = log.set_default();
+        let warnings = || {
+            log.info_and_above()
+                .lines()
+                .filter(|line| line.trim_start().starts_with("WARN"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let pooler = FaultyPooler::start(&postgres_url());
+        let config = serde_json::from_value(json!({
+            "uri": pooler.url, "table": "not_used", "response_timeout": LIMIT
+        }))
+        .unwrap();
+        let mut session = ok(Session::connect(&config, "out", ConnectionPhase::Start));
+
+        ok(session.begin());
+        ok(session.commit());
+        assert_eq!(
+            warnings(),
+            "",
+            "a COMMIT with an answer in time is not news"
+        );
+
+        pooler.set_fault(PoolerFault::AnsweredAfterCancel("COMMIT"));
+        ok(session.begin());
+        ok(session.commit());
+        assert_eq!(pooler.counts.cancel_requests.load(Ordering::Relaxed), 1);
+        let warnings = warnings();
+        assert!(
+            warnings.contains(&format!(
+                "postgres out: PostgreSQL answered a COMMIT only after {LIMIT} and a cancel request"
+            )) && warnings.contains("synchronous replication")
+                && warnings.contains("`response_timeout`"),
+            "the warning must give the cause and the setting: {warnings}"
+        );
+
+        // The cancel request can reach the server late, so the session is at
+        // its end: the request must not cancel a call of the next batch.
+        assert!(
+            session.begin().is_err(),
+            "a session must not run a call after its cancel request"
+        );
+    }
+
+    /// A call other than `COMMIT` that the server answers only after the
+    /// cancel request fails with an error that can go away, and the session is
+    /// at its end.
+    #[test]
+    fn call_answered_after_the_cancel_request_ends_the_session() {
+        let pooler = FaultyPooler::start(&postgres_url());
+        let config = serde_json::from_value(json!({
+            "uri": pooler.url, "table": "not_used", "response_timeout": LIMIT
+        }))
+        .unwrap();
+        let mut session = ok(Session::connect(&config, "out", ConnectionPhase::Start));
+
+        pooler.set_fault(PoolerFault::AnsweredAfterCancel("START TRANSACTION"));
+        let error = session
+            .begin()
+            .expect_err("a call with an answer after the cancel request must fail");
+        assert_eq!(pooler.counts.cancel_requests.load(Ordering::Relaxed), 1);
+        assert!(error.should_retry(), "the batch must be written again");
+        let message = error.message();
+        assert!(
+            message.contains(&format!(
+                "PostgreSQL answered (BEGIN) only after {LIMIT} and a cancel request"
+            )) && message.contains("`response_timeout`"),
+            "the error must give the cause and the setting: {message}"
+        );
+        assert!(!session.in_transaction());
+        assert!(
+            session.begin().is_err(),
+            "a session must not run a call after its cancel request"
+        );
     }
 }

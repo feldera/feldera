@@ -5,6 +5,7 @@ mod notice;
 pub(crate) mod output;
 mod output_macros;
 mod prepared_statements;
+mod session;
 mod tls;
 
 #[cfg(feature = "with-postgres-cdc")]
