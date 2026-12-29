@@ -97,6 +97,19 @@ public class MultiCrateTests extends BaseSQLTests {
         compileProgramToMultiCrate(sql, true);
     }
 
+    /** Each function declares its own static values, also the function that computes the result of a
+     * DECIMAL SUM.  The compiler merges the two aggregates. */
+    @Test
+    public void issue8566() throws SQLException, IOException, InterruptedException {
+        String sql = """
+                CREATE TABLE t (n INT, c VARCHAR, d DECIMAL(10, 2));
+                CREATE VIEW v1 AS SELECT n, SUM(CASE WHEN c || 'x' = 'yx' THEN d ELSE 0 END) AS s
+                    FROM t GROUP BY n;
+                CREATE VIEW v2 AS SELECT n, SUM(CASE WHEN c || CAST('x' AS VARCHAR) = 'yx' THEN d ELSE 0 END) AS s
+                    FROM t GROUP BY n;""";
+        compileProgramToMultiCrate(sql, true);
+    }
+
     @Test
     public void testJsonString() throws IOException, SQLException, InterruptedException {
         String sql = """

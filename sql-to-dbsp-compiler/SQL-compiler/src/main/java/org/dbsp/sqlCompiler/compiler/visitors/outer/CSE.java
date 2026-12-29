@@ -95,10 +95,18 @@ public class CSE extends Repeat {
             return true;
         }
 
+        /** True if two operators compute the same result.
+         * @param candidate       Representative that could replace {@code operator}.
+         * @param operator        Operator that is visited.
+         * @param afterRemoveCSE  {@code operator} with the inputs of {@code candidate}. */
+        protected boolean equivalent(DBSPOperator candidate, DBSPOperator operator, DBSPOperator afterRemoveCSE) {
+            return candidate.equivalent(afterRemoveCSE);
+        }
+
         /** Maps 'operator' to an earlier constant of the same class with the same rows */
         void constant(DBSPSimpleOperator operator) {
             for (DBSPSimpleOperator op: this.constants) {
-                if (op.getClass() == operator.getClass() && (op.equivalent(operator) || sameRows(op, operator))) {
+                if (op.getClass() == operator.getClass() && (this.equivalent(op, operator, operator) || sameRows(op, operator))) {
                     this.setCanonical(operator, op);
                     return;
                 }
@@ -257,7 +265,7 @@ public class CSE extends Repeat {
                     afterRemoveCSE = operator.withInputs(candidate.inputs, false);
                 }
                 // The GC operators come later; they merge when visited
-                if (candidate.equivalent(afterRemoveCSE) &&
+                if (this.equivalent(candidate, operator, afterRemoveCSE) &&
                         this.sameOutputGc(this.outputGcSuccessors(candidate), gc)) {
                     this.setCanonical(operator, candidate);
                     return;

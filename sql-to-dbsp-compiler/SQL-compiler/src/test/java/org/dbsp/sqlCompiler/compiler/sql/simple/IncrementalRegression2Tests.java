@@ -1369,4 +1369,48 @@ public class IncrementalRegression2Tests extends SqlIoTest {
                  const | 3  | 30 |NULL|NULL| 1
                  const | 3  | 30 | 1  | 10 | -1""");
     }
+
+    /** The operators of two views have the same Rust code but not the same IR: the types of the literals are
+     * CHAR(1) and VARCHAR, BINARY(1) and VARBINARY.  The compiler merges the operators, which otherwise have
+     * the same persistent id. */
+    @Test
+    public void issue8566() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (n INT, c VARCHAR);
+                CREATE LOCAL VIEW v1 AS SELECT n, MAX(c || 'x') AS m FROM t GROUP BY n;
+                CREATE LOCAL VIEW v2 AS SELECT n, MAX(c || CAST('x' AS VARCHAR)) AS m FROM t GROUP BY n;
+                CREATE VIEW v AS SELECT 1 AS k, * FROM v1 UNION ALL SELECT 2, * FROM v2;""")
+                .withStringTrim();
+        ccs.step("INSERT INTO t VALUES (1, 'a'), (1, 'b'), (2, NULL);", """
+                 k | n | m  | weight
+                ---------------------
+                 1 | 1 | bx | 1
+                 1 | 2 |NULL| 1
+                 2 | 1 | bx | 1
+                 2 | 2 |NULL| 1""");
+        ccs.step("REMOVE FROM t VALUES (1, 'b');", """
+                 k | n | m  | weight
+                ---------------------
+                 1 | 1 | bx | -1
+                 1 | 1 | ax | 1
+                 2 | 1 | bx | -1
+                 2 | 1 | ax | 1""");
+        // Literals inside other expressions
+        this.getCC("""
+                CREATE TABLE t (n INT, c VARCHAR, b VARBINARY);
+                CREATE VIEW v1 AS SELECT c || 'x' AS c FROM t UNION ALL SELECT c || CAST('x' AS VARCHAR(5)) FROM t;
+                CREATE VIEW v2 AS SELECT b || x'01' AS b FROM t UNION ALL SELECT b || CAST(x'01' AS VARBINARY) FROM t;
+                CREATE VIEW v3 AS SELECT MAP['x', n]['x'] AS m FROM t
+                    UNION ALL SELECT MAP[CAST('x' AS VARCHAR), n]['x'] FROM t;
+                CREATE VIEW v4 AS SELECT n FROM t WHERE c || 'x' > 'b'
+                    UNION ALL SELECT n FROM t WHERE c || CAST('x' AS VARCHAR) > 'b';""");
+        // An aggregate with a second function that contains constants
+        this.getCC("""
+                CREATE TABLE t (n INT, c VARCHAR, d DECIMAL(10, 2));
+                CREATE VIEW v1 AS SELECT n, SUM(CASE WHEN c || 'x' = 'yx' THEN d ELSE 0 END) AS s
+                    FROM t GROUP BY n;
+                CREATE VIEW v2 AS SELECT n, SUM(CASE WHEN c || CAST('x' AS VARCHAR) = 'yx' THEN d ELSE 0 END) AS s
+                    FROM t GROUP BY n;""");
+    }
 }

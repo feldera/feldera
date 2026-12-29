@@ -87,6 +87,13 @@ public class MerkleOuter extends CircuitVisitor {
         this.recursiveOutputs = new HashSet<>();
     }
 
+    @Override
+    public Token startVisit(IDBSPOuterNode node) {
+        this.operatorHash.clear();
+        this.recursiveOutputs.clear();
+        return super.startVisit(node);
+    }
+
     void setHashedString(DBSPOperator operator, String string) {
         // A stream that leaves a recursive circuit gets an id that depends on the format
         // in which its state is stored.  Only the global hash becomes a persistent id;
