@@ -3563,9 +3563,13 @@ mod test {
             serde_json::to_string(&[&in_use]).unwrap(),
         )
         .unwrap();
-        // The retention of the other crate ended.
-        let cleanup_state =
-            BTreeMap::from([(expired.clone(), SystemTime::now() - 2 * CLEANUP_RETENTION)]);
+        // The retention of both crates ended; only the one in use must survive that.
+        let long_ago = SystemTime::now() - 2 * CLEANUP_RETENTION;
+        let cleanup_state = BTreeMap::from([
+            (expired.clone(), long_ago),
+            (in_use.clone(), long_ago),
+            (format!("lib{in_use}"), long_ago),
+        ]);
         std::fs::write(
             rust_compilation_dir.join("target_cleanup.json"),
             serde_json::to_string(&cleanup_state).unwrap(),
@@ -3618,6 +3622,12 @@ mod test {
         for (path, _) in &removed {
             assert!(!path.exists(), "{} is removed", path.display());
         }
+        // The crate in use is no longer due for removal, and nothing of the other one is left.
+        let cleanup_state: BTreeMap<String, SystemTime> = serde_json::from_str(
+            &std::fs::read_to_string(rust_compilation_dir.join("target_cleanup.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(cleanup_state.is_empty(), "{cleanup_state:?}");
     }
 
     /// Tests the cleanup decision helper function.
