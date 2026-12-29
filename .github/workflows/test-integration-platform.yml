@@ -229,7 +229,7 @@ jobs:
       FELDERA_HOST: https://pipeline-manager:8080
 
     container:
-      image: us-central1-docker.pkg.dev/feldera-ci/ghcr-remote/feldera/feldera-dev:sha-6b55e7712dc63d4bef432a1468e360209a32c2e3
+      image: us-central1-docker.pkg.dev/feldera-ci/ghcr-remote/feldera/feldera-dev:sha-394361c9afa2783acfe33b815faea47fcdc8ef1c
     services:
       pipeline-manager:
         # pinned by digest in the merge queue; a manual run may still pass a tag
@@ -301,7 +301,7 @@ jobs:
       FELDERA_HOST: https://pipeline-manager:8080
 
     container:
-      image: us-central1-docker.pkg.dev/feldera-ci/ghcr-remote/feldera/feldera-dev:sha-6b55e7712dc63d4bef432a1468e360209a32c2e3
+      image: us-central1-docker.pkg.dev/feldera-ci/ghcr-remote/feldera/feldera-dev:sha-394361c9afa2783acfe33b815faea47fcdc8ef1c
     services:
       pipeline-manager:
         # pinned by digest in the merge queue; a manual run may still pass a tag
