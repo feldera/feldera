@@ -5,6 +5,7 @@ import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.sql.SqlAggFunction;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDataTypeSpec;
+import org.apache.calcite.sql.SqlIdentifier;
 import org.apache.calcite.sql.SqlIntervalQualifier;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlLiteral;
@@ -13,6 +14,7 @@ import org.apache.calcite.sql.SqlNodeList;
 import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.SqlOperatorTable;
 import org.apache.calcite.sql.SqlSelectKeyword;
+import org.apache.calcite.sql.SqlWindow;
 import org.apache.calcite.sql.fun.SqlDatePartFunction;
 import org.apache.calcite.sql.fun.SqlInOperator;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
@@ -34,6 +36,7 @@ import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -61,6 +64,9 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
             new Documentation.Link("sql/unsupported-operations", "order-by-and-filter-in-window-functions");
     public static final Documentation.Link WITHIN_DISTINCT_DOCUMENTATION =
             new Documentation.Link("sql/unsupported-operations", "within-distinct-not-supported");
+
+    /** Index of the EXCLUDE clause in the operands of a {@link SqlWindow} */
+    private static final int WINDOW_EXCLUDE_OPERAND = 8;
 
     /** The functions that extract a part of a TIME value */
     private static final Set<SqlOperator> TIME_PARTS = Set.of(
@@ -176,6 +182,36 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
                 || function.getKind() == SqlKind.RESPECT_NULLS)
             function = ((SqlCall) function).operand(0);
         return function;
+    }
+
+    /** Replace the names in a window such as OVER (w ROWS CURRENT ROW) with the definitions of the named
+     * windows.  Differs from Calcite, which loses the frame of a window that refers to a named window, and
+     * the PARTITION BY and ORDER BY of a window that is two or more references away. */
+    // TODO: fix in Calcite, then remove this method; see https://github.com/feldera/feldera/issues/8531
+    @Override
+    public SqlWindow resolveWindow(SqlNode windowOrName, SqlValidatorScope scope) {
+        SqlWindow window = windowOrName instanceof SqlIdentifier name ?
+                this.getWindowByName(name, scope) : (SqlWindow) windowOrName;
+        // The window, the window that it refers to, and so on
+        List<SqlWindow> chain = new ArrayList<>();
+        chain.add(window);
+        while (window.getRefName() != null) {
+            SqlIdentifier reference = window.getRefName();
+            window = this.getWindowByName(reference, scope);
+            if (chain.contains(window))
+                throw new CompilationError("Window " + Utilities.singleQuote(reference.getSimple()) +
+                        " is defined in terms of itself", CalciteObject.create(reference));
+            chain.add(window);
+        }
+        SqlWindow result = window;
+        for (int i = chain.size() - 2; i >= 0; i--) {
+            SqlWindow current = chain.get(i);
+            result = current.overlay(result, this);
+            result.setLowerBound(current.getLowerBound());
+            result.setUpperBound(current.getUpperBound());
+            result.setOperand(WINDOW_EXCLUDE_OPERAND, current.getExclude());
+        }
+        return result;
     }
 
     /** Throw if the function of the OVER call has DISTINCT, ORDER BY, or FILTER where a window does not
