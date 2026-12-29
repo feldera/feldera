@@ -73,9 +73,11 @@ down`.
 
 - The dev container takes its Rust version from the `RUST_VERSION` build
   argument in `Dockerfile`. That argument governs this container only. A
-  version bump also has to reach `Cargo.toml` (`rust-version`),
-  `.pre-commit-config.yaml`, `deploy/Dockerfile` and `deploy/build.Dockerfile`,
-  or local builds drift from the pre-commit hook and the release images.
+  version bump also has to reach `rust-toolchain.toml`, which
+  `deploy/Dockerfile` and `deploy/build.Dockerfile` read, and
+  `.pre-commit-config.yaml`, or local builds drift from the pre-commit hook
+  and the release images. `rust-version` in `Cargo.toml` is the minimum
+  supported version and moves on its own.
 - `docker compose` works too, but it names the container
   `devcontainer-workspace-1` with hyphens.
 - Rust links with mold, configured in `~/.cargo/config.toml` inside the image.
