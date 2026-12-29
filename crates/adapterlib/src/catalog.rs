@@ -607,12 +607,23 @@ impl<'a> SerCursor for SerCursorFlattened<'a> {
     }
 }
 
+/// The bytes of appended rows at which an [`ArrowRowSink`] is full.
+///
+/// An Arrow array of texts holds at most 2 GiB. The limit is far below that, because a value can
+/// take several times more bytes as text, such as the JSON text of a VARIANT.
+pub const ARROW_SINK_BYTES: usize = 128 * 1024 * 1024;
+
 /// Rows that cursors append one at a time, which finish into an Arrow batch of the sink's
 /// schema.
 ///
 /// [`SerCursor::arrow_sink`] creates a sink; [`SerCursor::append_key_to_arrow`] and
-/// [`SerCursor::append_val_to_arrow`] append the cursor's current row to it.
+/// [`SerCursor::append_val_to_arrow`] append the cursor's current row to it. After each row, the
+/// caller finishes the batch if the sink is full.
 pub trait ArrowRowSink: Send {
+    /// Returns whether the appended rows take [`ARROW_SINK_BYTES`] or more in the engine's own
+    /// form.
+    fn is_full(&self) -> bool;
+
     /// Returns the rows appended since the sink was created or last finished, as a batch,
     /// and leaves the sink empty.
     fn finish(&mut self) -> AnyResult<RecordBatch>;

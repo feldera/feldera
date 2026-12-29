@@ -2,7 +2,7 @@
 //! serializers that convert strongly typed output records into byte streams.
 
 use crate::catalog::{
-    ArrowRowSink, SerBatchReader, SerBatchReaderHandle, SerTrace, SnapshotReaders,
+    ARROW_SINK_BYTES, ArrowRowSink, SerBatchReader, SerBatchReaderHandle, SerTrace, SnapshotReaders,
 };
 #[cfg(feature = "with-avro")]
 use crate::format::avro::serializer::{AvroSchemaSerializer, AvroSerializerError, avro_ser_config};
@@ -55,6 +55,7 @@ use feldera_types::{
 use serde::Serialize;
 use serde_arrow::ArrayBuilder;
 use serde_arrow::schema::SerdeArrowSchema;
+use size_of::SizeOf;
 #[cfg(feature = "with-dynamodb")]
 use std::collections::HashMap;
 use std::{any::Any, collections::HashSet, fmt::Debug, iter::once};
@@ -142,12 +143,22 @@ where
     }
 }
 
-/// The rows that the static engine's cursors append, in a serde_arrow builder.
-struct ArrowBuilderSink(ArrayBuilder);
+/// The rows that the static engine's cursors append.
+struct ArrowBuilderSink {
+    /// The rows.
+    builder: ArrayBuilder,
+    /// The bytes that the rows take in memory.
+    bytes: usize,
+}
 
 impl ArrowRowSink for ArrowBuilderSink {
+    fn is_full(&self) -> bool {
+        self.bytes >= ARROW_SINK_BYTES
+    }
+
     fn finish(&mut self) -> AnyResult<RecordBatch> {
-        Ok(self.0.to_record_batch()?)
+        self.bytes = 0;
+        Ok(self.builder.to_record_batch()?)
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -155,12 +166,17 @@ impl ArrowRowSink for ArrowBuilderSink {
     }
 }
 
-/// Returns the builder of `sink`, which a cursor of the static engine created.
-fn builder_of(sink: &mut dyn ArrowRowSink) -> AnyResult<&mut ArrayBuilder> {
-    sink.as_any_mut()
+/// Returns the builder of `sink`, which a cursor of the static engine created, to append `row`.
+fn builder_for<'a>(
+    sink: &'a mut dyn ArrowRowSink,
+    row: &(impl SizeOf + ?Sized),
+) -> AnyResult<&'a mut ArrayBuilder> {
+    let sink = sink
+        .as_any_mut()
         .downcast_mut::<ArrowBuilderSink>()
-        .map(|sink| &mut sink.0)
-        .ok_or_else(|| anyhow!("the Arrow row sink belongs to another engine"))
+        .ok_or_else(|| anyhow!("the Arrow row sink belongs to another engine"))?;
+    sink.bytes += row.size_of().total_bytes();
+    Ok(&mut sink.builder)
 }
 
 /// A serializer that encodes values to a byte array.
@@ -1027,20 +1043,20 @@ where
             .map_err(|e| anyhow!("Unable to convert schema to parquet/arrow: {e}"))?;
         let builder =
             ArrayBuilder::new(schema).map_err(|e| anyhow!("error creating array builder: {e}"))?;
-        Ok(Box::new(ArrowBuilderSink(builder)))
+        Ok(Box::new(ArrowBuilderSink { builder, bytes: 0 }))
     }
 
     fn append_key_to_arrow(&mut self, sink: &mut dyn ArrowRowSink) -> AnyResult<()> {
         self.serializer.serialize_arrow(
             &SerializeWithContextWrapper::new(self.key.as_ref().unwrap(), &self.serde_config),
-            builder_of(sink)?,
+            builder_for(sink, self.cursor.key())?,
         )
     }
 
     fn append_val_to_arrow(&mut self, sink: &mut dyn ArrowRowSink) -> AnyResult<()> {
         self.serializer.serialize_arrow(
             &SerializeWithContextWrapper::new(self.val.as_ref().unwrap(), &self.serde_config),
-            builder_of(sink)?,
+            builder_for(sink, self.cursor.val())?,
         )
     }
 

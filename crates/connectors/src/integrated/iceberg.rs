@@ -1869,6 +1869,44 @@ pub mod tests {
         assert_eq!(all, ["d", "d", "i", "i", "i"]);
     }
 
+    /// A `fill` call ends when the texts of its rows fill the sink, with an index and without.
+    #[engine_test]
+    pub fn long_texts_end_a_chunk(engine: &dyn ConnectorTestEngine) {
+        let warehouse = TOKIO.block_on(TestWarehouse::new());
+        let relation = value_relation();
+        let key = key_relation();
+        let (sink, _) = TOKIO.block_on(warehouse.flaky_sink("t", &relation, Faults::default()));
+        let layout = TOKIO.block_on(sink.begin()).unwrap();
+        let rows = rows::with_long_texts(&sample_rows(160), "string");
+        let few = rows.slice(0, 2);
+        let batches = [
+            (engine.output_batch(&relation, &few, &[100, -60]), None),
+            (
+                engine.indexed_output_batch(&key, &relation, &rows, &[1; 160]),
+                Some(&key),
+            ),
+        ];
+        for (batch, key) in batches {
+            let format = RecordFormat::Parquet(iceberg_output_serde_config());
+            let range = batch.unwrap().split(1, format).unwrap().remove(0);
+            let cursor = range.cursor().unwrap();
+            let mut rows = cursor.arrow_sink(layout.row_schema()).unwrap();
+            let mut change_log = ChangeLog::new(cursor, &relation.name, key, key.is_some());
+            let mut counts = Vec::new();
+            loop {
+                let mut ops = Vec::new();
+                let more =
+                    change_log.fill(rows.as_mut(), &mut ops, usize::MAX, &mut |e| panic!("{e}"));
+                assert_eq!(rows.finish().unwrap().num_rows(), ops.len());
+                counts.push(ops.len());
+                if !matches!(more, Ok(true)) {
+                    break;
+                }
+            }
+            rows::check_byte_limit(&counts, 160);
+        }
+    }
+
     /// With an index, each key is one operation, also when each `fill` call holds only one.
     #[engine_test]
     pub fn indexed_changes_can_span_chunks(engine: &dyn ConnectorTestEngine) {

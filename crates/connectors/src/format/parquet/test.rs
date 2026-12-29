@@ -1,6 +1,7 @@
 //! Unit tests of the Parquet format that need no engine. The `parquet` connector suite in
 //! `tests` covers the format with an engine.
 
+use crate::test::rows::{check_byte_limit, with_long_texts};
 use crate::test::{encoder, engine_test, input_pipeline, published_schema, read, relations};
 #[cfg(test)]
 use arrow::datatypes::Schema as ArrowSchema;
@@ -341,6 +342,43 @@ pub fn output_in_buffers(engine: &dyn ConnectorTestEngine) {
             .unwrap()
             .zset()
             .unwrap()
+    );
+}
+
+/// A batch with more text than one Arrow array holds safely becomes several files, although the
+/// buffer has room for more records.
+#[engine_test]
+pub fn long_texts_become_several_files(engine: &dyn ConnectorTestEngine) {
+    let relation = relation();
+    let rows = with_long_texts(rows().rows(), "nAmE");
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let mut encoder = encoder(
+        &FormatConfig {
+            name: Cow::from("parquet"),
+            config: json!({ "buffer_size_records": usize::MAX }),
+        },
+        None,
+        &relation,
+        Box::new(MockOutputConsumer::with_buffer(buffer.clone())),
+    );
+    encoder.consumer().batch_start(0, OutputBatchType::Delta);
+    encoder
+        .encode(engine.output_batch(&relation, &rows, &[100, 60]).unwrap())
+        .unwrap();
+    encoder.consumer().batch_end();
+
+    let files = std::mem::take(&mut *buffer.lock().unwrap());
+    let mut counts = Vec::new();
+    let mut written = ZSet::empty(published_schema(&relation)).unwrap();
+    for (_key, file, _headers) in files {
+        let rows = read::parquet_updates(&relation, file.unwrap()).unwrap();
+        counts.push(rows.len());
+        written.add(&rows.zset().unwrap()).unwrap();
+    }
+    check_byte_limit(&counts, 160);
+    assert_eq!(
+        written,
+        Updates::new(rows, vec![100, 60]).unwrap().zset().unwrap()
     );
 }
 

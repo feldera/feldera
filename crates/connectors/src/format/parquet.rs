@@ -544,7 +544,7 @@ impl Encoder for ParquetEncoder {
                     num_records += 1;
                 }
 
-                if num_records >= self.config.buffer_size_records || buffer_full {
+                if num_records >= self.config.buffer_size_records || buffer_full || rows.is_full() {
                     let buffer_cursor = Cursor::new(&mut buffer);
                     let mut writer =
                         ArrowWriter::try_new(buffer_cursor, schema.clone(), Some(props.clone()))?;

@@ -7,8 +7,11 @@
 //! characters without control characters. A nullable column is NULL in one row of two.
 
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
+use arrow::array::{RecordBatch, StringArray};
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta};
+use feldera_adapterlib::catalog::ARROW_SINK_BYTES;
 use feldera_adapterlib::test::Updates;
 use feldera_types::program_schema::{ColumnType, Relation, SqlType};
 use proptest::collection::{btree_map, vec};
@@ -248,6 +251,29 @@ fn timestamp(micros: i64) -> chrono::NaiveDateTime {
 /// Returns `bytes` as lowercase hex digits.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The bytes of each text of [`with_long_texts`].
+pub const LONG_TEXT_BYTES: usize = 1024 * 1024;
+
+/// Returns `rows` with a different text of [`LONG_TEXT_BYTES`] in each row of its text column
+/// `column`.
+pub fn with_long_texts(rows: &RecordBatch, column: &str) -> RecordBatch {
+    let end = "x".repeat(LONG_TEXT_BYTES - 8);
+    let texts = (0..rows.num_rows()).map(|row| format!("{row:08}{end}"));
+    let mut columns = rows.columns().to_vec();
+    columns[rows.schema().index_of(column).unwrap()] =
+        Arc::new(StringArray::from_iter_values(texts));
+    RecordBatch::try_new(rows.schema(), columns).unwrap()
+}
+
+/// Checks that `counts`, the rows of successive batches with a text of [`LONG_TEXT_BYTES`] in
+/// each row, add up to `total`, and that each batch ended at the byte limit of its sink.
+pub fn check_byte_limit(counts: &[usize], total: usize) {
+    assert_eq!(counts.iter().sum::<usize>(), total);
+    assert!(counts.len() > 1, "{total} rows in one batch");
+    let most = ARROW_SINK_BYTES / LONG_TEXT_BYTES + 1;
+    assert!(counts.iter().all(|&count| count <= most), "{counts:?}");
 }
 
 #[cfg(test)]

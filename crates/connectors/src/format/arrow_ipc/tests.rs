@@ -13,7 +13,7 @@ use arrow::ipc::reader::StreamReader;
 use arrow::ipc::writer::StreamWriter;
 use feldera_adapterlib::format::{InputBuffer, ParseError, Parser};
 use feldera_adapterlib::test::{
-    ConnectorTestEngine, InputOptions, MockOutputConsumer, TestCollection, Updates,
+    ConnectorTestEngine, InputOptions, MockOutputConsumer, TestCollection, Updates, ZSet,
 };
 use feldera_adapterlib::transport::OutputBatchType;
 use feldera_types::config::{ConnectorConfig, FormatConfig};
@@ -45,7 +45,7 @@ fn format() -> FormatConfig {
 }
 
 /// Returns `n` distinct rows of `relation`, numbered by its column `numbered`.
-fn sample_rows(relation: &Relation, numbered: &str, n: usize) -> RecordBatch {
+pub fn sample_rows(relation: &Relation, numbered: &str, n: usize) -> RecordBatch {
     let batches = rows::batches(relation, numbered, 1..=1, n)
         .prop_filter("exactly n rows", move |batches| batches[0].len() == n)
         .new_tree(&mut TestRunner::deterministic())
@@ -214,6 +214,30 @@ pub fn reads_every_stream_of_a_message(engine: &dyn ConnectorTestEngine) {
         .zset()
         .unwrap();
     assert_eq!(collection.zset().unwrap(), expected);
+}
+
+/// A step with more text than one Arrow array holds safely becomes several batches of one
+/// stream.
+#[engine_test]
+pub fn long_texts_become_several_batches(engine: &dyn ConnectorTestEngine) {
+    let relation = assorted_relation();
+    let rows = rows::with_long_texts(&sample_rows(&relation, "id", 160), "nAmE");
+    let weights = vec![1; rows.num_rows()];
+    let bytes = encode(engine, &relation, &[(&rows, &weights)]);
+    let streams = streams(&bytes);
+    assert_eq!(streams.len(), 1);
+    let (_, batches) = &streams[0];
+    let counts: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
+    rows::check_byte_limit(&counts, rows.num_rows());
+
+    let mut written = ZSet::empty(rows.schema()).unwrap();
+    for batch in batches {
+        written.add(&weighted(batch).zset().unwrap()).unwrap();
+    }
+    assert_eq!(
+        written,
+        Updates::new(rows, weights).unwrap().zset().unwrap()
+    );
 }
 
 /// A weight of 2 inserts its row twice, -1 deletes it once, and 0 drops it; a stream

@@ -635,7 +635,7 @@ impl MergeWriter {
                 buffered_rows += 1;
                 metrics.rows_appended += 1;
 
-                if buffered_rows >= budget.chunk_rows {
+                if buffered_rows >= budget.chunk_rows || rows.is_full() {
                     timed(
                         &mut metrics.timings.append,
                         write_rows(rows.as_mut(), &mut appends),
@@ -934,7 +934,7 @@ impl KeyChunk {
         self.buffered += 1;
         metrics.keys_probed += 1;
 
-        if self.buffered >= KEY_BATCH_ROWS {
+        if self.buffered >= KEY_BATCH_ROWS || self.keys.is_full() {
             self.encode_buffered()?;
             if self.chunk.is_full() {
                 self.run_lookup(metrics).await?;

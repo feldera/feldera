@@ -14,6 +14,7 @@
 use std::borrow::Cow;
 use std::io::Cursor;
 use std::iter::repeat_n;
+use std::mem::take;
 use std::sync::Arc;
 
 use anyhow::Result as AnyResult;
@@ -32,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use super::parquet::{ArrowSchemaOptions, default_arrow_serde_config, relation_to_arrow_fields};
 use super::{InputBuffer, SpongeSplitter};
-use crate::catalog::{InputCollectionHandle, RecordFormat, SerBatchReader};
+use crate::catalog::{ArrowRowSink, InputCollectionHandle, RecordFormat, SerBatchReader};
 use crate::{
     ControllerError, OutputConsumer, SerCursor,
     format::{Encoder, InputFormat, OutputFormat, ParseError, Parser},
@@ -298,30 +299,58 @@ impl Encoder for ArrowIpcEncoder {
         };
         let mut rows = cursor.arrow_sink(self.row_schema.clone())?;
         let mut weights = Vec::new();
+        self.buffer.clear();
+        let mut writer = StreamWriter::try_new(&mut self.buffer, &self.stream_schema)?;
+        let mut num_rows = 0;
         while cursor.key_valid() {
             while cursor.val_valid() {
                 let weight = cursor.weight();
                 if weight != 0 {
                     cursor.append_key_to_arrow(rows.as_mut())?;
                     weights.push(weight);
+                    if rows.is_full() {
+                        num_rows += weights.len();
+                        write_batch(
+                            &mut writer,
+                            &self.stream_schema,
+                            rows.as_mut(),
+                            &mut weights,
+                        )?;
+                    }
                 }
                 cursor.step_val();
             }
             cursor.step_key()?;
         }
-        if weights.is_empty() {
+        if !weights.is_empty() {
+            num_rows += weights.len();
+            write_batch(
+                &mut writer,
+                &self.stream_schema,
+                rows.as_mut(),
+                &mut weights,
+            )?;
+        }
+        if num_rows == 0 {
             return Ok(());
         }
-
-        let mut columns = rows.finish()?.columns().to_vec();
-        columns.push(Arc::new(Int64Array::from(weights)) as ArrayRef);
-        let stream = RecordBatch::try_new(self.stream_schema.clone(), columns)?;
-        self.buffer.clear();
-        let mut writer = StreamWriter::try_new(&mut self.buffer, &self.stream_schema)?;
-        writer.write(&stream)?;
         writer.finish()?;
         drop(writer);
-        self.consumer.push_buffer(&self.buffer, stream.num_rows());
+        self.consumer.push_buffer(&self.buffer, num_rows);
         Ok(())
     }
+}
+
+/// Writes the rows of `rows` and their `weights` to `writer`, a stream of `schema`, as one
+/// batch, and leaves both empty.
+fn write_batch(
+    writer: &mut StreamWriter<&mut Vec<u8>>,
+    schema: &SchemaRef,
+    rows: &mut dyn ArrowRowSink,
+    weights: &mut Vec<i64>,
+) -> AnyResult<()> {
+    let mut columns = rows.finish()?.columns().to_vec();
+    columns.push(Arc::new(Int64Array::from(take(weights))) as ArrayRef);
+    writer.write(&RecordBatch::try_new(schema.clone(), columns)?)?;
+    Ok(())
 }
