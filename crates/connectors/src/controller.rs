@@ -3818,11 +3818,11 @@ impl CircuitThread {
         // What the circuit rebuilds, if it is bootstrapping.
         let bootstrap_info = circuit.bootstrap_info();
 
-        // An engine that keeps the progress of its transactions may have resumed the
-        // transaction that was open at the stop, with the input that it holds of each input
-        // endpoint.  Each endpoint resumes after that input, and the transaction is the next
-        // one.  A transaction whose input had ended takes no more input, so it commits now,
-        // before the endpoints start.
+        // An engine that keeps the progress of its transactions may hold the transaction that
+        // was open at the stop, with the input that it took from each input endpoint.  The
+        // controller either drops the transaction or resumes it.  To resume it, each endpoint
+        // resumes after that input, and the transaction is the next one.  A transaction whose
+        // input had ended takes no more input, so it commits now, before the endpoints start.
         let (mut input_metadata, mut input_statistics) = (input_metadata, input_statistics);
         let (mut step, mut transaction_number, mut processed_records) =
             (step, transaction_number, processed_records);
@@ -3830,18 +3830,25 @@ impl CircuitThread {
         let mut resumed_input = BufferSize::empty();
         let mut resumed_initiators = BTreeSet::new();
         let mut committed_state = None;
-        let open = circuit.open_transaction();
-        if open.as_ref().is_some_and(|open| open.initiators.api) {
+        let resumed = match circuit.open_transaction() {
             // The client that started the transaction learns of the restart when its commit
             // fails, and runs the transaction again, so none of the transaction may commit.
-            info!(
-                "The pipeline stopped during a transaction that the API started: the \
-                 transaction is rolled back, and each input endpoint starts at its position \
-                 at the last commit"
-            );
-            circuit.roll_back()?;
-        }
-        if let Some(open) = open.filter(|open| !open.initiators.api) {
+            Some(open) if open.initiators.api => {
+                info!(
+                    "The pipeline stopped during a transaction that the API started: the \
+                     transaction is rolled back, and each input endpoint starts at its position \
+                     at the last commit"
+                );
+                circuit.roll_back()?;
+                None
+            }
+            Some(open) => {
+                circuit.resume()?;
+                Some(open)
+            }
+            None => None,
+        };
+        if let Some(open) = resumed {
             resume_open_input(&open, &mut input_metadata, &mut input_statistics);
             if open.input_ended {
                 step += 1;

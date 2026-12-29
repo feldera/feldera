@@ -251,20 +251,28 @@ pub trait CircuitDriver {
         false
     }
 
-    /// The transaction that was open when an earlier process of the pipeline stopped, which
-    /// the engine resumed with the input that the earlier process had made durable; `None`
-    /// if the engine resumed no transaction. The controller asks once, when the circuit is
-    /// built, and resumes each input endpoint just after the input that the transaction holds
-    /// of it. The transaction is the controller's next one.
+    /// The transaction that was open when an earlier process of the pipeline stopped, with the
+    /// input that the process had made durable; `None` if there is none that the engine can
+    /// resume. The controller asks once, when the circuit is built. If there is one, it then
+    /// calls either [`Self::resume`] or [`Self::roll_back`], once, before any input endpoint
+    /// starts and before any other call that starts a transaction.
     fn open_transaction(&self) -> Option<OpenTransaction> {
         None
     }
 
-    /// Drops the transaction that the engine resumed ([`Self::open_transaction`]), with all of
+    /// Goes on with the transaction that was open at the stop ([`Self::open_transaction`]). It
+    /// becomes the controller's next transaction, and each input endpoint resumes just after
+    /// the input that the transaction holds of it.
+    ///
+    /// By default it does nothing, for an engine that is ready to go on before the call.
+    fn resume(&mut self) -> Result<(), ControllerError> {
+        Ok(())
+    }
+
+    /// Drops the transaction that was open at the stop ([`Self::open_transaction`]), with all of
     /// its input, and goes back to the last transaction that committed: the next transaction
-    /// starts with no input. The controller calls it when the circuit is built, before any
-    /// transaction starts, instead of resuming a transaction that the API started, and then
-    /// starts each input endpoint at its position in the checkpoint.
+    /// starts with no input. The controller calls it for a transaction that the API started,
+    /// and then starts each input endpoint at its position in the checkpoint.
     ///
     /// By default it fails: an engine that resumes a transaction can also drop it.
     fn roll_back(&mut self) -> Result<(), ControllerError> {
@@ -371,7 +379,7 @@ pub trait CircuitDriver {
 }
 
 /// The transaction that was open when an earlier process of a pipeline stopped, as an engine
-/// resumed it ([`CircuitDriver::open_transaction`]).
+/// can resume it ([`CircuitDriver::open_transaction`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpenTransaction {
     /// What the transaction holds of the input of each input endpoint that wrote into it, by
