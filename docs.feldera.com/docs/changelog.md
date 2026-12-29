@@ -61,6 +61,17 @@ Source edition can be found on github.
   If a Postgres statement causes a lost transaction, `record` includes the
   server reason.
 
+- Behavior change (PostgreSQL sink): the connector fails at startup when an
+  `extra_columns` entry with `"on_update": "default"` names a table column
+  for which the PostgreSQL catalog has no default
+  ([#8408](https://github.com/feldera/feldera/issues/8408)). Before, each
+  update set such a column to `NULL`, or failed if the column is `NOT NULL`,
+  unless a trigger gave the column a value. Add a default to the column. If
+  you remove the entry instead, the connector leaves the column out of each
+  `UPDATE`, and an `UPDATE OF` trigger on the column does not fire. The
+  connector does not check a view. See
+  [PostgreSQL defaults on update](/connectors/sinks/postgresql#postgresql-defaults-on-update).
+
 ## v0.401.0
 
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and

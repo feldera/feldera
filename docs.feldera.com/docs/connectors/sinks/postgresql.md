@@ -133,8 +133,24 @@ applies the default on insert when the view omits the column.
 
 Note the following behavior:
 
-- **The column must declare a default.** Without one, `SET column = DEFAULT`
-  writes `NULL`, and the update fails if the column is `NOT NULL`.
+- **The column must declare a default.** When the connector starts, it reads
+  the PostgreSQL catalog and fails with an error if the catalog has no default
+  for the column. A `DEFAULT` clause, an identity column, a generated column,
+  and a domain type that has a default all count. PostgreSQL usually does not
+  store a `DEFAULT NULL` clause, and it then does not count. The check has
+  these limits:
+  - It runs only when the connector starts. If you drop the default later,
+    `SET column = DEFAULT` can write `NULL`, and the update then fails if the
+    column is `NOT NULL`.
+  - It does not cover a view. An update through a view uses the default of
+    the view column (`ALTER VIEW ... ALTER COLUMN ... SET DEFAULT`), not the
+    default of the base table.
+  - If the role cannot read the catalog, the connector logs a warning and
+    starts without the check.
+  - It does not see a trigger. If a trigger gives the column its value, add a
+    default to the column also. Do not remove the entry: the connector then
+    leaves the column out of each `UPDATE`, and an `UPDATE OF` trigger on the
+    column does not fire.
 - **A replayed update also resets the column.** With `DEFAULT now()`,
   PostgreSQL uses the start time of the transaction. A retry can give the
   row a new timestamp even if none of the view values changed.

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
@@ -10,7 +10,7 @@ use std::{
 
 use super::{
     error::{BackoffError, ConnectionPhase},
-    prepared_statements::PreparedStatements,
+    prepared_statements::{PreparedStatements, quote_identifier},
     tls::make_tls_connector,
 };
 use crate::{ControllerError, util::indexed_operation_type};
@@ -40,7 +40,9 @@ use feldera_types::{
     format::json::JsonFlavor,
     library_error::LibraryError,
     program_schema::{Relation, SqlIdentifier},
-    transport::postgres::{PostgresWriteMode, PostgresWriterConfig},
+    transport::postgres::{
+        PostgresColumnUpdate, PostgresExtraColumn, PostgresWriteMode, PostgresWriterConfig,
+    },
 };
 use parking_lot::{Mutex, RwLock};
 use postgres::{Client, NoTls, Statement};
@@ -509,6 +511,26 @@ impl PostgresWorker {
             value_schema: value_schema.to_owned(),
             records_written,
         })
+    }
+
+    /// Fails the start when PostgreSQL has no default for a column that the
+    /// connector sets to `DEFAULT` on update.
+    fn check_update_defaults(&mut self) -> Result<(), ControllerError> {
+        let Some(client) = self.client.as_mut() else {
+            return Ok(());
+        };
+        let result = {
+            let _call = self.health.call("check column defaults");
+            update_defaults(client, &self.config, UPDATE_DEFAULTS_QUERY)
+        };
+        if let Some(reason) = update_defaults_decision(&self.endpoint_name, &self.table, result)? {
+            tracing::warn!(
+                "postgres: endpoint '{}' cannot check that the 'on_update' columns of table \"{}\" have a default: {reason}. The connector starts without this check",
+                self.endpoint_name,
+                self.table
+            );
+        }
+        Ok(())
     }
 
     /// Rolls back and releases the transaction, if there is one.
@@ -1673,6 +1695,197 @@ fn validate_extra_columns_against_value_schema(
     Ok(())
 }
 
+/// What the PostgreSQL catalog says about the columns that the connector sets
+/// to `DEFAULT` on update.
+#[derive(Debug, PartialEq, Eq)]
+enum UpdateDefaults {
+    /// Each column has a default, or the configuration has no such column.
+    Present,
+    /// These columns have no default, in the order of `extra_columns`.
+    Missing(Vec<String>),
+    /// The catalog gives no answer, for the reason in the text.
+    Unknown(String),
+}
+
+/// One row for each column name in `$2`: the kind of the relation `$1`, the
+/// name, and whether `SET column = DEFAULT` has a value to use. The last
+/// field is NULL when the relation has no such column. The query returns no
+/// row when the session does not find the relation.
+///
+/// The server compares the names, with its own length limit and encoding.
+/// Each name has its schema, so that the `search_path` cannot change it.
+///
+/// | Source of the value | Catalog field |
+/// |---|---|
+/// | `DEFAULT`, `serial`, generation expression | `atthasdef` |
+/// | Identity | `attidentity` |
+/// | Default of the type, for a domain | `typdefault`, `typdefaultbin` |
+const UPDATE_DEFAULTS_QUERY: &str = "\
+    SELECT c.relkind::pg_catalog.text, p.column_name, \
+           CASE WHEN a.attnum IS NOT NULL THEN \
+               a.atthasdef OR a.attidentity <> '' \
+               OR t.typdefault IS NOT NULL OR t.typdefaultbin IS NOT NULL \
+           END \
+    FROM pg_catalog.pg_class c \
+    CROSS JOIN pg_catalog.unnest($2::pg_catalog.text[]) AS p(column_name) \
+    LEFT JOIN pg_catalog.pg_attribute a \
+        ON a.attrelid = c.oid AND a.attname = p.column_name::pg_catalog.name \
+           AND a.attnum > 0 AND NOT a.attisdropped \
+    LEFT JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
+    WHERE c.oid = pg_catalog.to_regclass($1::pg_catalog.text)";
+
+/// SQLSTATEs of a server that is there and cannot run [`UPDATE_DEFAULTS_QUERY`]:
+/// the role cannot read the catalog, or the database only resembles PostgreSQL.
+///
+/// | SQLSTATE | Meaning |
+/// |---|---|
+/// | 0A000 | Feature not supported |
+/// | 3F000 | No such schema |
+/// | 42501 | Insufficient privilege |
+/// | 42601 | Syntax error |
+/// | 42703 | No such column, for example `attidentity` before PostgreSQL 10 |
+/// | 42704 | No such object |
+/// | 42883 | No such function or operator |
+/// | 42P01 | No such catalog table |
+const CATALOG_UNAVAILABLE: [&str; 8] = [
+    "0A000", "3F000", "42501", "42601", "42703", "42704", "42883", "42P01",
+];
+
+/// Whether an error of the catalog query means that the catalog gives no
+/// answer, while the server and the session are in order.
+fn catalog_unavailable(session_stays_open: bool, sqlstate: &str) -> bool {
+    session_stays_open && CATALOG_UNAVAILABLE.contains(&sqlstate)
+}
+
+/// Reads from the catalog, with `query`, whether PostgreSQL has a default for
+/// each column that the connector sets to `DEFAULT` on update. Runs no query
+/// when the configuration has no such column.
+fn update_defaults(
+    client: &mut Client,
+    config: &PostgresWriterConfig,
+    query: &str,
+) -> Result<UpdateDefaults, BackoffError> {
+    let columns: Vec<&str> = config
+        .extra_columns
+        .iter()
+        .filter_map(|column| match column {
+            PostgresExtraColumn::Policy(policy)
+                if matches!(policy.on_update, Some(PostgresColumnUpdate::Default)) =>
+            {
+                Some(policy.name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    if columns.is_empty() {
+        return Ok(UpdateDefaults::Present);
+    }
+
+    // The spelling of the prepared statements, so that the session resolves
+    // it to the same table.
+    let table = format!(r#""{}""#, config.table);
+    let mut kind = String::new();
+    let mut has_default = HashMap::new();
+    for row in client.query(query, &[&table, &columns])? {
+        kind = row.try_get(0)?;
+        has_default.insert(
+            row.try_get::<_, String>(1)?,
+            row.try_get::<_, Option<bool>>(2)?,
+        );
+    }
+
+    // PostgreSQL takes the default of the relation that the statement names.
+    // A view can pass the write on to a rule or a trigger, which decides.
+    match kind.as_str() {
+        "r" | "p" | "f" => (),
+        "v" => return Ok(UpdateDefaults::Unknown("the target is a view".to_owned())),
+        // The statements of this session name the table, so it was there.
+        "" => {
+            return Err(BackoffError::Permanent(anyhow!(
+                "PostgreSQL does not find the table {table} any more"
+            )));
+        }
+        kind => {
+            return Ok(UpdateDefaults::Unknown(format!(
+                "the target is a relation of kind '{kind}'"
+            )));
+        }
+    }
+
+    let (mut missing, mut unlisted) = (Vec::new(), Vec::new());
+    for name in columns {
+        match has_default.get(name).copied().flatten() {
+            Some(true) => (),
+            Some(false) => missing.push(name.to_owned()),
+            None => unlisted.push(quote_identifier(name)),
+        }
+    }
+    Ok(if !missing.is_empty() {
+        UpdateDefaults::Missing(missing)
+    } else if !unlisted.is_empty() {
+        UpdateDefaults::Unknown(format!("the catalog does not list {}", unlisted.join(", ")))
+    } else {
+        UpdateDefaults::Present
+    })
+}
+
+/// What the connector does at startup with the `result` of [`update_defaults`].
+///
+/// | Result | Decision |
+/// |---|---|
+/// | Each column has a default | `Ok(None)`: start |
+/// | A column has no default | `Err`: configuration error |
+/// | The catalog gives no answer | `Ok(Some(reason))`: start, and log the reason |
+/// | Any other error | `Err`: transport error |
+///
+/// The check must not stop a connector that can write, so only a confirmed
+/// missing default and a failure of the server or the session stop it.
+fn update_defaults_decision(
+    endpoint_name: &str,
+    table: &str,
+    result: Result<UpdateDefaults, BackoffError>,
+) -> Result<Option<String>, ControllerError> {
+    match result {
+        Ok(UpdateDefaults::Present) => Ok(None),
+        Ok(UpdateDefaults::Missing(columns)) => {
+            Err(ControllerError::invalid_transport_configuration(
+                endpoint_name,
+                &missing_defaults_message(table, &columns),
+            ))
+        }
+        Ok(UpdateDefaults::Unknown(reason)) => Ok(Some(reason)),
+        Err(error) if catalog_unavailable(error.session_stays_open(), &sqlstate(&error)) => {
+            Ok(Some(format!(
+                "the catalog query failed with SQLSTATE {}",
+                sqlstate(&error)
+            )))
+        }
+        Err(error) => {
+            let context = "cannot check the defaults of the 'on_update' columns".to_owned();
+            Err(ControllerError::output_transport_error(
+                endpoint_name,
+                true,
+                error.context(context).inner(),
+            ))
+        }
+    }
+}
+
+/// The configuration error for `columns` of `table` that have no default.
+fn missing_defaults_message(table: &str, columns: &[String]) -> String {
+    let names: Vec<String> = columns.iter().map(|name| quote_identifier(name)).collect();
+    format!(
+        "connector config 'extra_columns' sets \"on_update\": \"default\" for columns that \
+         have no default in the PostgreSQL table \"{table}\": {all}. PostgreSQL uses NULL for \
+         such a column. Add a default, for example \
+         ALTER TABLE \"{table}\" ALTER COLUMN {first} SET DEFAULT now(). \
+         For more details, see: \
+         https://docs.feldera.com/connectors/sinks/postgresql#postgresql-defaults-on-update",
+        all = names.join(", "),
+        first = names.first().map_or("", String::as_str),
+    )
+}
+
 impl PostgresOutputEndpoint {
     pub fn new(
         endpoint_id: EndpointId,
@@ -1725,7 +1938,7 @@ impl PostgresOutputEndpoint {
         )));
 
         for i in 0..num_threads {
-            let worker = PostgresWorker::new(
+            let mut worker = PostgresWorker::new(
                 WorkerHealth {
                     endpoint: health.clone(),
                     worker: i,
@@ -1739,6 +1952,11 @@ impl PostgresOutputEndpoint {
                 records_written.clone(),
             )
             .map_err(|e| ControllerError::output_transport_error(endpoint_name, true, e.inner()))?;
+
+            // All workers write to the same table: one check is sufficient.
+            if i == 0 {
+                worker.check_update_defaults()?;
+            }
 
             // Queue the whole batch so a worker can commit while another waits for a lock.
             let (cmd_tx, cmd_rx) = crossbeam::channel::bounded(3);
@@ -2410,6 +2628,296 @@ pub mod tests {
             error.code(),
             Some(&postgres::error::SqlState::NOT_NULL_VIOLATION)
         );
+    }
+
+    /// A table with one column for each way that PostgreSQL can have, or not
+    /// have, a default. The name of the table needs quotes.
+    #[cfg(test)]
+    const DEFAULTS_TABLE: &str = r#"
+        CREATE DOMAIN pg_temp.labelled AS text DEFAULT 'label';
+        CREATE DOMAIN pg_temp.relabelled AS pg_temp.labelled;
+        CREATE TEMP TABLE "Sales.Q1" (
+            id int PRIMARY KEY, s text, batch_label text,
+            no_default_nullable text,
+            by_default timestamptz DEFAULT now(),
+            by_serial serial,
+            by_identity int GENERATED ALWAYS AS IDENTITY,
+            by_optional_identity int GENERATED BY DEFAULT AS IDENTITY,
+            by_generation int GENERATED ALWAYS AS (id * 2) STORED,
+            by_domain pg_temp.relabelled,
+            by_null_expression text DEFAULT NULLIF('a', 'a'),
+            no_default_required text NOT NULL,
+            null_default text DEFAULT NULL,
+            "Review""State" text DEFAULT 'pending',
+            "a_name_that_is_longer_than_the_sixty_three_bytes_that_postgres_keeps" text DEFAULT 'x'
+        )"#;
+
+    /// The columns of [`DEFAULTS_TABLE`] for which `SET column = DEFAULT` has
+    /// a value to use.
+    #[cfg(test)]
+    const DEFAULTED_COLUMNS: [&str; 9] = [
+        "a_name_that_is_longer_than_the_sixty_three_bytes_that_postgres_keeps",
+        "Review\"State",
+        "by_null_expression",
+        "by_domain",
+        "by_generation",
+        "by_optional_identity",
+        "by_identity",
+        "by_serial",
+        "by_default",
+    ];
+
+    #[cfg(test)]
+    fn update_defaults(table: &str, policy_columns: &[&str]) -> super::UpdateDefaults {
+        let mut client = postgres_client();
+        client.batch_execute(DEFAULTS_TABLE).unwrap();
+        let config = config_with_update_defaults(table, policy_columns);
+        super::update_defaults(&mut client, &config, super::UPDATE_DEFAULTS_QUERY)
+            .map_err(super::BackoffError::inner)
+            .unwrap()
+    }
+
+    /// The decision at startup for `result`: `Ok` with the reason of a
+    /// warning, or the text of the error that stops the start.
+    #[cfg(test)]
+    fn decision(
+        result: Result<super::UpdateDefaults, super::BackoffError>,
+    ) -> Result<Option<String>, String> {
+        super::update_defaults_decision("blah", "t", result).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn update_defaults_accepts_each_source_of_a_default() {
+        assert_eq!(
+            update_defaults("Sales.Q1", &DEFAULTED_COLUMNS),
+            super::UpdateDefaults::Present
+        );
+    }
+
+    // A session finds a type of its temporary schema before `pg_catalog.text`.
+    #[test]
+    fn update_defaults_ignores_a_type_that_hides_text() {
+        let mut client = postgres_client();
+        client.batch_execute(DEFAULTS_TABLE).unwrap();
+        client
+            .batch_execute("CREATE DOMAIN pg_temp.text AS pg_catalog.text")
+            .unwrap();
+        let config = config_with_update_defaults("Sales.Q1", &["by_default"]);
+        assert_eq!(
+            decision(super::update_defaults(
+                &mut client,
+                &config,
+                super::UPDATE_DEFAULTS_QUERY
+            )),
+            Ok(None)
+        );
+    }
+
+    // PostgreSQL does not store `DEFAULT NULL`, so the catalog has no default.
+    #[test]
+    fn update_defaults_reports_the_columns_without_a_default() {
+        let mut columns = vec!["null_default", "no_default_required"];
+        columns.extend(DEFAULTED_COLUMNS);
+        columns.push("no_default_nullable");
+        assert_eq!(
+            update_defaults("Sales.Q1", &columns),
+            super::UpdateDefaults::Missing(vec![
+                "null_default".to_owned(),
+                "no_default_required".to_owned(),
+                "no_default_nullable".to_owned(),
+            ])
+        );
+    }
+
+    // Cannot occur at startup: the statements do not prepare without the column.
+    #[test]
+    fn update_defaults_gives_no_answer_for_a_column_that_is_not_there() {
+        assert_eq!(
+            update_defaults("Sales.Q1", &["by_default", "no_such_column"]),
+            super::UpdateDefaults::Unknown(
+                r#"the catalog does not list "no_such_column""#.to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn update_defaults_runs_no_query_without_an_on_update_column() {
+        let mut client = postgres_client();
+        // A query fails: the table does not exist.
+        let mut check = |policy_columns: &[&str]| {
+            let config = config_with_update_defaults("no_such_table", policy_columns);
+            decision(super::update_defaults(
+                &mut client,
+                &config,
+                super::UPDATE_DEFAULTS_QUERY,
+            ))
+        };
+        assert_eq!(check(&[]), Ok(None));
+
+        // The connector does not start when the table of its statements is gone.
+        let error = check(&["stamp"]).unwrap_err();
+        assert!(
+            error.contains(r#"does not find the table "no_such_table""#),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn catalog_unavailable_needs_an_open_session_and_a_listed_sqlstate() {
+        assert!(super::catalog_unavailable(true, "42501"));
+        assert!(!super::catalog_unavailable(false, "42501"));
+        assert!(!super::catalog_unavailable(true, "57014"));
+        assert!(!super::catalog_unavailable(true, "none"));
+    }
+
+    // A function raises the error, in place of the catalog query.
+    #[test]
+    fn an_error_of_the_catalog_query_decides_the_start() {
+        let mut client = postgres_client();
+        client
+            .batch_execute(
+                "CREATE FUNCTION pg_temp.fail(code text, relation text, names text[])
+                 RETURNS text LANGUAGE plpgsql
+                 AS $$ BEGIN RAISE EXCEPTION 'test' USING ERRCODE = code; END $$",
+            )
+            .unwrap();
+        let config = config_with_update_defaults("t", &["stamp"]);
+        let mut check = |code: &str| {
+            let query = format!("SELECT pg_temp.fail('{code}', $1::text, $2::text[])");
+            decision(super::update_defaults(&mut client, &config, &query))
+        };
+
+        // The catalog gives no answer: the connector starts with a warning.
+        for code in super::CATALOG_UNAVAILABLE {
+            let reason = check(code).unwrap().unwrap();
+            assert!(reason.contains(code), "{reason}");
+        }
+        // A cancelled query and a full disk say nothing about the catalog.
+        for code in ["57014", "53100"] {
+            let error = check(code).unwrap_err();
+            assert!(error.contains("cannot check the defaults"), "{error}");
+        }
+    }
+
+    #[test]
+    fn update_defaults_takes_the_default_of_the_named_table() {
+        let mut client = postgres_client();
+        client
+            .batch_execute(
+                "CREATE TEMP TABLE parent (id int PRIMARY KEY, stamp text DEFAULT 'parent');
+                 CREATE TEMP TABLE child () INHERITS (parent);
+                 ALTER TABLE child ALTER COLUMN stamp DROP DEFAULT;
+                 CREATE TEMP VIEW parent_view AS SELECT * FROM parent",
+            )
+            .unwrap();
+        let mut check = |table: &str| {
+            let config = config_with_update_defaults(table, &["stamp"]);
+            super::update_defaults(&mut client, &config, super::UPDATE_DEFAULTS_QUERY)
+                .map_err(super::BackoffError::inner)
+                .unwrap()
+        };
+        assert_eq!(check("parent"), super::UpdateDefaults::Present);
+        assert_eq!(
+            check("child"),
+            super::UpdateDefaults::Missing(vec!["stamp".to_owned()])
+        );
+        // An update through the view writes NULL, or a rule or a trigger of
+        // the view decides: the catalog cannot tell.
+        assert_eq!(
+            check("parent_view"),
+            super::UpdateDefaults::Unknown("the target is a view".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_lost_session_stops_the_start() {
+        let mut client = postgres_client();
+        client.batch_execute(DEFAULTS_TABLE).unwrap();
+        let _ = client.batch_execute("SELECT pg_terminate_backend(pg_backend_pid())");
+        let config = config_with_update_defaults("Sales.Q1", &["by_default"]);
+        let error = decision(super::update_defaults(
+            &mut client,
+            &config,
+            super::UPDATE_DEFAULTS_QUERY,
+        ))
+        .unwrap_err();
+        assert!(error.contains("cannot check the defaults"), "{error}");
+    }
+
+    #[test]
+    fn missing_defaults_message_names_the_table_and_the_columns() {
+        let message = super::missing_defaults_message(
+            "Sales.Q1",
+            &["Review\"State".to_owned(), "stamp".to_owned()],
+        );
+        assert!(
+            message.contains(r#"table "Sales.Q1": "Review""State", "stamp". "#),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                r#"ALTER TABLE "Sales.Q1" ALTER COLUMN "Review""State" SET DEFAULT now()"#
+            ),
+            "{message}"
+        );
+    }
+
+    /// Creates the table `name` with the column `stamp`, declared as `stamp`,
+    /// and starts an endpoint that sets that column to `DEFAULT` on update.
+    #[cfg(test)]
+    fn endpoint_with_update_default(
+        name: &str,
+        stamp: &str,
+        target: &str,
+    ) -> Result<PostgresOutputEndpoint, ControllerError> {
+        postgres_client()
+            .batch_execute(&format!(
+                "CREATE TABLE {name} (id int PRIMARY KEY, s text, batch_label text, stamp {stamp});
+                 CREATE VIEW {name}_view AS SELECT * FROM {name}"
+            ))
+            .unwrap();
+        let result = PostgresOutputEndpoint::new(
+            EndpointId::default(),
+            "blah",
+            &config_with_update_defaults(target, &["stamp"]),
+            &Some(relation("v1_idx", vec![int_field("id")], false)),
+            &relation("v1", vec![int_field("id"), varchar_field("s")], true),
+            Weak::new(),
+            true,
+        );
+        postgres_client()
+            .batch_execute(&format!("DROP TABLE {name} CASCADE"))
+            .unwrap();
+        result
+    }
+
+    #[test]
+    fn endpoint_start_fails_for_an_on_update_column_without_a_default() {
+        let name = crate::integrated::postgres::test::unique_pg_name("pg_no_default");
+        let Err(error) = endpoint_with_update_default(&name, "text", &name) else {
+            panic!("the endpoint must not start");
+        };
+        assert!(matches!(error, ControllerError::Config { .. }), "{error:?}");
+        let error = error.to_string();
+        assert!(
+            error.contains("blah")
+                && error.contains(&format!(r#"table "{name}": "stamp""#))
+                && error.contains("ALTER TABLE"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn endpoint_starts_for_an_on_update_column_with_a_default() {
+        let name = crate::integrated::postgres::test::unique_pg_name("pg_with_default");
+        endpoint_with_update_default(&name, "text DEFAULT 'fresh'", &name).unwrap();
+    }
+
+    // The catalog gives no answer for a view, and that does not stop the start.
+    #[test]
+    fn endpoint_starts_when_the_catalog_gives_no_answer() {
+        let name = crate::integrated::postgres::test::unique_pg_name("pg_view_target");
+        endpoint_with_update_default(&name, "text", &format!("{name}_view")).unwrap();
     }
 
     #[test]
