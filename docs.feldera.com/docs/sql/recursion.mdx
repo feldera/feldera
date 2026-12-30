@@ -72,10 +72,10 @@ match the type of the declared view, including the column names.
   (i.e., no further changes occur). This is the least fixed point semantics, which is common in programming
   languages but differs from recursion in standard SQL.
 
-- All mutually recursive views are automatically treated as `DISTINCT` (e.g., as if they have a `SELECT DISTINCT` in their
-  definition) to avoid infinite growth due to duplicate rows. Without these restrictions (and if we replace `UNION`
-  with `UNION ALL` in the view definition), the program that computes `CLOSURE` above would never terminate and the
-  `CLOSURE` table would keep growing, accumulating duplicate edges.
+- All mutually recursive views, and all views declared with `DECLARE RECURSIVE VIEW`, are automatically treated as
+  `DISTINCT` (e.g., as if they have a `SELECT DISTINCT` in their definition) to avoid infinite growth due to duplicate
+  rows. Without these restrictions (and if we replace `UNION` with `UNION ALL` in the view definition), the program that
+  computes `CLOSURE` above would never terminate and the `CLOSURE` table would keep growing, accumulating duplicate edges.
 
 We can verify this using our previous program and using the [Feldera Shell](/interface/cli)
 

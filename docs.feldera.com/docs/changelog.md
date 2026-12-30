@@ -208,6 +208,11 @@ Source edition can be found on github.
   replication. See
   [Calls that hang](/connectors/sinks/postgresql#calls-that-hang).
 
+- Behavior change (SQL): a view declared with `DECLARE RECURSIVE VIEW` is
+  always [`DISTINCT`](/sql/recursion#semantics), even when the program does
+  not use it recursively.  Before, a view that was not used recursively
+  could contain duplicate rows.
+
 ## v0.401.0
 
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and

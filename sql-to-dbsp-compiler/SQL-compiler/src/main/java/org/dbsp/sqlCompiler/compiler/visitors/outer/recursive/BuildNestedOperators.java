@@ -9,6 +9,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPNestedOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamDistinctOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPViewDeclarationOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPViewOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
@@ -92,6 +93,15 @@ class BuildNestedOperators extends CircuitCloneWithGraphsVisitor {
                             "View " + decl.originalViewName().singleQuote() + " is declared" +
                                     " recursive, but is not used in any recursive computation");
                 }
+            }
+            DBSPViewOperator view = operator.as(DBSPViewOperator.class);
+            if (view != null && view.metadata.recursive) {
+                // A recursive view is DISTINCT, even when the optimizer has removed the recursion
+                DBSPStreamDistinctOperator distinct =
+                        new DBSPStreamDistinctOperator(view.getRelNode(), this.mapped(view.input()));
+                this.addOperator(distinct);
+                this.map(view, view.withInputs(List.of(distinct.outputPort()), false).to(DBSPSimpleOperator.class));
+                return;
             }
             super.replace(operator);
             return;
