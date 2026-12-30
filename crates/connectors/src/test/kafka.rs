@@ -6,13 +6,13 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle, sleep};
-use std::time::{Duration, Instant};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use anyhow::{Result as AnyResult, anyhow, bail};
 use feldera_adapterlib::format::{InputBuffer, Parser};
 use feldera_adapterlib::test::{
-    ConnectorTestEngine, InputOptions, TestCollection, Updates, ZSet, default_timeout_ms, wait,
+    ConnectorTestEngine, InputOptions, TestCollection, Updates, ZSet, default_timeout, wait,
 };
 use feldera_types::config::FormatConfig;
 use feldera_types::program_schema::Relation;
@@ -25,6 +25,7 @@ use rdkafka::{
     client::{Client, DefaultClientContext},
     config::{FromClientConfig, RDKafkaLogLevel},
     consumer::{BaseConsumer, Consumer},
+    error::{KafkaError, RDKafkaErrorCode},
     producer::{BaseRecord, DefaultProducerContext, Producer, ThreadedProducer},
     util::Timeout,
 };
@@ -34,7 +35,12 @@ use uuid::Uuid;
 
 use crate::test::parser;
 
-static MAX_TOPIC_PROBE_TIMEOUT: Duration = Duration::from_millis(20_000);
+/// The `initialization_timeout` of a test's connector: a slow broker does not end its start.
+pub const INITIALIZATION_TIMEOUT: &str = "600s";
+
+/// The time limit of one broker call. The tests repeat a call that fails, so this only ends a
+/// call whose request or answer is lost.
+const BROKER_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct KafkaResources {
     admin_client: AdminClient<DefaultClientContext>,
@@ -48,7 +54,7 @@ fn check_topics<C: ClientContext>(consumer: &Client<C>, topics: &[(&str, i32)]) 
     // configured to automatically create topics, then asking for each of them
     // individually will create them, which is no good for topics we want to
     // delete.
-    let metadata = consumer.fetch_metadata(None, Duration::from_secs(1))?;
+    let metadata = consumer.fetch_metadata(None, BROKER_CALL_TIMEOUT)?;
 
     for &(topic, partitions) in topics.iter() {
         let cur_partitions = metadata
@@ -63,7 +69,7 @@ fn check_topics<C: ClientContext>(consumer: &Client<C>, topics: &[(&str, i32)]) 
         if partitions > 0 {
             for partition in 0..partitions {
                 consumer
-                    .fetch_watermarks(topic, partition, Duration::from_secs(1))
+                    .fetch_watermarks(topic, partition, BROKER_CALL_TIMEOUT)
                     .map_err(|e| anyhow!("topic {topic}: {e}"))?;
             }
         }
@@ -71,32 +77,116 @@ fn check_topics<C: ClientContext>(consumer: &Client<C>, topics: &[(&str, i32)]) 
     Ok(())
 }
 
-fn wait_for_completion<C: ClientContext>(admin_client: &AdminClient<C>, topics: &[(&str, i32)]) {
-    let topic_names = topics
-        .iter()
-        .map(|(topic_name, _partitions)| &**topic_name)
-        .collect::<Vec<_>>();
-
-    let start = Instant::now();
-    let mut backoff = 100;
-    let mut n_retries = 0;
-    while let Err(err) = check_topics(admin_client.inner(), topics) {
-        info!(
-            "KafkaResources::create_topics {topic_names:?}: unable to connect to newly created topics, retrying: {err}"
-        );
-        if start.elapsed() > MAX_TOPIC_PROBE_TIMEOUT {
-            panic!(
-                "KafkaResources::create_topics {topic_names:?}: unable to connect to newly created topics, giving up after {}ms: {err}",
-                MAX_TOPIC_PROBE_TIMEOUT.as_millis()
-            );
+/// Waits until each of `topics` has its number of partitions.
+fn wait_for_topics<C: ClientContext>(client: &Client<C>, topics: &[(&str, i32)]) {
+    let mut last_error = String::new();
+    wait(&format!("the topics {topics:?}"), || {
+        match check_topics(client, topics) {
+            Ok(()) => true,
+            Err(error) => {
+                let error = error.to_string();
+                if error != last_error {
+                    info!("waiting for the topics {topics:?}: {error}");
+                    last_error = error;
+                }
+                false
+            }
         }
-        sleep(Duration::from_millis(backoff));
-        backoff = 1000.min(backoff * 2);
-        n_retries += 1;
+    })
+    .unwrap_or_else(|timeout| panic!("{timeout}: {last_error}"));
+}
+
+/// Returns the low and high watermarks of `partition` of `topic`, or the last error if the
+/// broker does not give them.
+pub fn fetch_watermarks<C: ClientContext>(
+    client: &Client<C>,
+    topic: &str,
+    partition: i32,
+) -> AnyResult<(i64, i64)> {
+    let mut last_error = None;
+    let mut watermarks = None;
+    wait(&format!("the watermarks of partition {partition}"), || {
+        match client.fetch_watermarks(topic, partition, BROKER_CALL_TIMEOUT) {
+            Ok(answer) => watermarks = Some(answer),
+            Err(error) => last_error = Some(error),
+        }
+        watermarks.is_some()
+    })
+    .map_err(|timeout| anyhow!("{timeout}: {last_error:?}"))?;
+    Ok(watermarks.unwrap())
+}
+
+/// Panics if `error` of a test's consumer is fatal. librdkafka recovers from the others, such as
+/// a lost connection.
+fn check_consumer_error(error: KafkaError) {
+    if error.rdkafka_error_code() == Some(RDKafkaErrorCode::Fatal) {
+        panic!("fatal error of a test's consumer: {error}");
     }
-    if n_retries > 0 {
-        info!("KafkaResources::create_topics {topic_names:?}: success after {n_retries} tries");
+    info!("ignored error of a test's consumer: {error}");
+}
+
+/// Reads `partition` of `topic` from its start to its end, and passes each message that
+/// `isolation_level` shows to `on_message`. Every transaction on the partition must have ended.
+///
+/// A broker answers EndTxn before it writes the commit markers, so a read_committed watermark
+/// can lag an ended transaction. The end is therefore the read_uncommitted high watermark, which
+/// a read_committed consumer reaches only after the markers.
+pub fn read_partition(
+    bootstrap_servers: &str,
+    topic: &str,
+    partition: i32,
+    isolation_level: &str,
+    mut on_message: impl FnMut(&BorrowedMessage),
+) {
+    let consumer = |isolation_level: &str| -> BaseConsumer {
+        ClientConfig::new()
+            .set("bootstrap.servers", bootstrap_servers)
+            .set("group.id", "test-reader")
+            .set("enable.auto.commit", "false")
+            .set("enable.partition.eof", "true")
+            .set("isolation.level", isolation_level)
+            .create()
+            .unwrap()
+    };
+    let uncommitted = consumer("read_uncommitted");
+    let watermarks = || fetch_watermarks(uncommitted.client(), topic, partition).unwrap();
+    let (low, high) = watermarks();
+    if low == high {
+        return;
     }
+    let consumer = consumer(isolation_level);
+    let mut assignment = TopicPartitionList::new();
+    assignment
+        .add_partition_offset(topic, partition, Offset::Offset(low))
+        .unwrap();
+    consumer.assign(&assignment).unwrap();
+    let mut last_eof = None;
+    wait(&format!("the consumer to reach the end of {topic}[{partition}]"), || {
+        while let Some(event) = consumer.poll(Duration::from_millis(100)) {
+            match event {
+                Ok(message) => on_message(&message),
+                Err(KafkaError::PartitionEOF(_)) => {
+                    let position = consumer.position().unwrap();
+                    let position = position.find_partition(topic, partition).unwrap().offset();
+                    let (_, high) = watermarks();
+                    last_eof = Some((position, high));
+                    return position == Offset::Offset(high);
+                }
+                Err(error) => check_consumer_error(error),
+            }
+        }
+        false
+    })
+    .unwrap_or_else(|timeout| {
+        panic!(
+            "{timeout}; last end that it saw (position, high watermark): {last_eof:?}; an open transaction holds a read_committed consumer below the high watermark"
+        )
+    });
+}
+
+/// Returns options that give the broker as long as the waits of the tests.
+fn admin_options() -> AdminOptions {
+    AdminOptions::new().request_timeout(Some(default_timeout()))
 }
 
 /// Returns a topic name that starts with `prefix` and that no other call returns, so that the
@@ -161,9 +251,9 @@ impl KafkaResources {
             .iter()
             .map(|(topic_name, _partitions)| &**topic_name)
             .collect::<Vec<_>>();
-        let _ = block_on(admin_client.delete_topics(&delete_topics, &AdminOptions::new()));
+        let _ = block_on(admin_client.delete_topics(&delete_topics, &admin_options()));
         let deleted_topics: Vec<_> = topics.iter().map(|(name, _)| (*name, 0)).collect();
-        wait_for_completion(&admin_client, &deleted_topics[..]);
+        wait_for_topics(admin_client.inner(), &deleted_topics);
 
         // Now create the topics and wait for the creations to complete.
         let new_topics = topics
@@ -177,8 +267,8 @@ impl KafkaResources {
             })
             .collect::<Vec<_>>();
         if !new_topics.is_empty() {
-            block_on(admin_client.create_topics(&new_topics, &AdminOptions::new())).unwrap();
-            wait_for_completion(&admin_client, topics);
+            block_on(admin_client.create_topics(&new_topics, &admin_options())).unwrap();
+            wait_for_topics(admin_client.inner(), topics);
         }
         Self {
             admin_client,
@@ -192,22 +282,20 @@ impl KafkaResources {
     pub fn add_partition(&self, topic: &str, new_partition_count: usize) {
         block_on(self.admin_client.create_partitions(
             &[NewPartitions::new(topic, new_partition_count)],
-            &AdminOptions::new(),
+            &admin_options(),
         ))
         .unwrap();
-        wait_for_completion(&self.admin_client, &[(topic, new_partition_count as i32)]);
+        wait_for_topics(
+            self.admin_client.inner(),
+            &[(topic, new_partition_count as i32)],
+        );
     }
 
     /// Returns the low and high watermarks of partitions `0..n_partitions` of `topic`, or the
     /// error of a partition whose watermarks the broker does not give.
     pub fn watermarks(&self, topic: &str, n_partitions: usize) -> Vec<AnyResult<(i64, i64)>> {
         (0..n_partitions as i32)
-            .map(|partition| {
-                self.admin_client
-                    .inner()
-                    .fetch_watermarks(topic, partition, Duration::from_secs(1))
-                    .map_err(|error| anyhow!("partition {partition}: {error}"))
-            })
+            .map(|partition| fetch_watermarks(self.admin_client.inner(), topic, partition))
             .collect()
     }
 
@@ -218,11 +306,8 @@ impl KafkaResources {
         offsets
             .add_partition_offset(topic, partition, Offset::Offset(offset))
             .unwrap();
-        let result = block_on(
-            self.admin_client
-                .delete_records(&offsets, &AdminOptions::new()),
-        )
-        .unwrap();
+        let result =
+            block_on(self.admin_client.delete_records(&offsets, &admin_options())).unwrap();
         for element in result.elements() {
             element.error().unwrap();
         }
@@ -238,7 +323,7 @@ impl Drop for KafkaResources {
             .collect::<Vec<_>>();
         let _ = block_on(
             self.admin_client
-                .delete_topics(&topic_names, &AdminOptions::new()),
+                .delete_topics(&topic_names, &admin_options()),
         )
         .map_err(|e| error!("Failed to delete topics {topic_names:?}: {e}"));
     }
@@ -274,6 +359,16 @@ impl TestProducer {
     pub fn send_to_topic(&self, messages: &[Vec<u8>], topic: &str) {
         for message in messages {
             let record = <BaseRecord<(), [u8], ()>>::to(topic).payload(message);
+            self.producer.send(record).unwrap();
+        }
+    }
+
+    /// Like [`Self::send_to_topic`], but each message has the timestamp `timestamp_ms`.
+    pub fn send_to_topic_at(&self, messages: &[Vec<u8>], topic: &str, timestamp_ms: i64) {
+        for message in messages {
+            let record = <BaseRecord<(), [u8], ()>>::to(topic)
+                .payload(message)
+                .timestamp(timestamp_ms);
             self.producer.send(record).unwrap();
         }
     }
@@ -403,25 +498,20 @@ impl BufferConsumer {
 
                 kafka_consumer.subscribe(&[&topic]).unwrap();
 
-                loop {
-                    if shutdown_flag_clone.load(Ordering::Acquire) {
-                        return;
-                    }
-
-                    match kafka_consumer.poll(Duration::from_millis(100)) {
-                        None => {}
-                        Some(Err(e)) => {
-                            panic!("poll returned error: {e}");
+                while !shutdown_flag_clone.load(Ordering::Acquire) {
+                    let message = match kafka_consumer.poll(Duration::from_millis(100)) {
+                        None => continue,
+                        Some(Err(error)) => {
+                            check_consumer_error(error);
+                            continue;
                         }
-                        Some(Ok(message)) => {
-                            if let Some(cb) = &message_cb {
-                                cb(&message)
-                            };
-
-                            if let Some(payload) = message.payload() {
-                                parser.parse(payload, None).0.flush().unwrap();
-                            }
-                        }
+                        Some(Ok(message)) => message,
+                    };
+                    if let Some(cb) = &message_cb {
+                        cb(&message)
+                    };
+                    if let Some(payload) = message.payload() {
+                        parser.parse(payload, None).0.flush().unwrap();
                     }
                 }
             })
@@ -454,17 +544,14 @@ impl BufferConsumer {
     pub fn wait_for_output_unordered(&self, batches: &[Updates]) {
         let count: usize = batches.iter().map(Updates::len).sum();
         let mut received = 0;
-        wait(
-            move || {
-                let n = self.len();
-                if n != received {
-                    info!("waiting for {count} records (received {n})");
-                    received = n;
-                }
-                n >= count
-            },
-            default_timeout_ms(),
-        )
+        wait(&format!("{count} records"), move || {
+            let n = self.len();
+            if n != received {
+                info!("waiting for {count} records (received {n})");
+                received = n;
+            }
+            n >= count
+        })
         .unwrap();
         let mut expected = ZSet::empty(self.collection.schema()).unwrap();
         for batch in batches {

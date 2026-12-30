@@ -697,7 +697,7 @@ impl SupportBundleData {
     pub(crate) fn test_data() -> Self {
         Self {
             version: Self::current_version(),
-            time: Timestamp::now(),
+            time: Timestamp::UNIX_EPOCH,
             legacy_dot_profile: Err(SKIPPED_BY_USER.to_string()),
             json_circuit_profile: Ok(vec![1, 2, 3]),
             heap_profile: Ok(vec![4, 5, 6]),
@@ -1901,18 +1901,20 @@ mod tests {
     use crate::db::types::pipeline::PipelineDescr;
     use crate::db::types::program::{RustCompilationInfo, SqlCompilationInfo};
     use crate::db::types::version::Version;
+    use crate::test_server::{test_client, test_server_config, test_timeout};
+    use feldera_test::{completes, paused_now};
     use feldera_types::runtime_status::{BootstrapConfig, RuntimeDesiredStatus, RuntimeStatus};
     use serde_json::json;
     use std::sync::Arc;
 
-    use tokio::time::{Duration, sleep};
+    use tokio::time::Duration;
     use uuid::Uuid;
 
     #[test]
     fn serialization_roundtrip() {
         let original = SupportBundleData {
             version: SupportBundleData::current_version(),
-            time: Timestamp::now(),
+            time: Timestamp::UNIX_EPOCH,
             legacy_dot_profile: Err(SKIPPED_BY_USER.to_string()),
             json_circuit_profile: Ok(vec![1, 2, 3]),
             heap_profile: Err("test error".to_string()),
@@ -1940,7 +1942,7 @@ mod tests {
             logs: BundleResult<String>,
         }
         let data = WithoutVersion {
-            time: Timestamp::now(),
+            time: Timestamp::UNIX_EPOCH,
             logs: Ok("postgres://u:unversioned-secret-2136@host/db".to_string()),
         };
         let stored = rmp_serde::to_vec_named(&data).unwrap();
@@ -1965,7 +1967,7 @@ mod tests {
         }
         let missing_fields_bundle = LossySupportBundleData {
             version: 0,
-            time: Timestamp::now(),
+            time: Timestamp::UNIX_EPOCH,
         };
         let serialized = rmp_serde::to_vec(&missing_fields_bundle).unwrap();
         let deserialized: SupportBundleData = rmp_serde::from_slice(&serialized).unwrap();
@@ -2055,7 +2057,7 @@ mod tests {
             dataflow_graph: BundleResult<Vec<u8>>,
         }
 
-        let when = Timestamp::now();
+        let when = Timestamp::UNIX_EPOCH;
         let v4 = V4Bundle {
             version: 4,
             time: when,
@@ -2141,24 +2143,23 @@ mod tests {
     async fn drain_logs_stops_at_total_cap() {
         // 30 ms does not divide 500 ms, so no line lands on the deadline.
         let endless = Box::pin(futures_util::stream::unfold((), |()| async {
-            sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
             Some((Ok::<_, String>(b"line\n"), ()))
         }));
-        let logs = tokio::time::timeout(
-            Duration::from_secs(5),
+        let logs = completes(
+            "the end of the logs at the total cap",
             drain_logs(
                 endless,
                 Duration::from_millis(200),
                 Duration::from_millis(500),
             ),
         )
-        .await
-        .expect("drain_logs must stop at the total cap");
+        .await;
         assert_eq!(logs.matches("line\n").count(), 16);
     }
 
     /// A stream that always has data ready still ends once the cap has passed.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn drain_logs_stops_when_data_is_always_ready() {
         let ready = futures_util::stream::iter(vec![Ok::<_, String>(b"line\n"); 1000]);
         let logs = drain_logs(ready, Duration::from_millis(200), Duration::ZERO).await;
@@ -2169,19 +2170,19 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn drain_logs_returns_when_the_stream_ends() {
         let finite = futures_util::stream::iter(vec![Ok::<_, String>(b"line\n"); 3]);
-        let start = Instant::now();
+        let start = paused_now();
         let logs = drain_logs(finite, Duration::from_secs(30), Duration::from_secs(60)).await;
         assert_eq!(logs, "line\nline\nline\n");
         assert_eq!(
-            start.elapsed(),
+            paused_now() - start,
             Duration::ZERO,
             "waited after the stream ended"
         );
     }
 
     /// A pipeline that sends its headers at once and then never finishes its
-    /// body. The runner's limit stops at the headers, so without `within`
-    /// this fetch never ends.
+    /// body. The runner's limit stops at the headers, so only `within` ends
+    /// this fetch.
     #[actix_web::test]
     async fn within_stops_a_body_that_never_ends() {
         use crate::config::CommonConfig;
@@ -2190,7 +2191,7 @@ mod tests {
         use futures_util::stream;
 
         crate::ensure_default_crypto_provider();
-        let server = actix_test::start(|| {
+        let server = actix_test::start_with(test_server_config(), || {
             App::new().route(
                 "/slow",
                 web::get().to(|| async {
@@ -2203,7 +2204,7 @@ mod tests {
         });
         let location = server.addr().to_string();
         let config = CommonConfig::test_config();
-        let client = awc::Client::default();
+        let client = test_client(None);
         let limit = Duration::from_millis(500);
         let fetch = RunnerInteraction::forward_http_request_to_pipeline(
             &config,
@@ -2213,13 +2214,11 @@ mod tests {
             Method::GET,
             "slow",
             "",
-            Some(limit),
+            Some(test_timeout()),
             None,
             None,
         );
-        let result = timeout(Duration::from_secs(10), within(limit, "p", "slow", fetch))
-            .await
-            .expect("the limit did not stop the body");
+        let result = completes("the end at the limit", within(limit, "p", "slow", fetch)).await;
         let error = result.unwrap_err().to_string();
         assert!(error.contains("GET /slow"), "{error}");
     }
@@ -2301,7 +2300,7 @@ mod tests {
     async fn push_to_zip_with_ignores() {
         let bundle_data = SupportBundleData {
             version: SupportBundleData::current_version(),
-            time: Timestamp::now(),
+            time: Timestamp::UNIX_EPOCH,
             legacy_dot_profile: Err(SKIPPED_BY_USER.to_string()),
             json_circuit_profile: Ok(vec![
                 31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 171, 174, 5, 0, 67, 191, 166, 163, 2, 0, 0, 0,
@@ -2999,14 +2998,14 @@ mod tests {
             SupportDataCollector::new(state.clone(), http_client, 1, retention_count, shutdown_rx);
 
         // Create 5 mock support bundle data entries
-        for _i in 0..5 {
+        for seconds in 0..5 {
             // Store support bundle data directly
+            let mut collection = SupportBundleData::test_data();
+            collection.time += Duration::from_secs(seconds);
             collector
-                .store_support_data(pipeline_id, tenant_id, &SupportBundleData::test_data())
+                .store_support_data(pipeline_id, tenant_id, &collection)
                 .await
                 .unwrap();
-            // Small delay to ensure different timestamps
-            sleep(Duration::from_millis(10)).await;
         }
 
         // Verify we have 5 collections initially

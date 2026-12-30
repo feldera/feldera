@@ -20,31 +20,29 @@ fetched on cache miss.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from feldera import PipelineBuilder
 from feldera.runtime_config import RuntimeConfig
 from feldera.testutils import FELDERA_TEST_NUM_HOSTS, FELDERA_TEST_NUM_WORKERS
 
 from tests import TEST_CLIENT
+from tests.delta_spark import DeltaSparkFixture
 from tests.platform.fixtures.column_mapping import EXPECTED_ROWS
 from tests.platform.fixtures.column_mapping_partitioned import (
     EXPECTED_ROWS as PARTITIONED_EXPECTED_ROWS,
 )
-from tests.utils import DeltaTestLocation, ensure_delta_spark_fixture
+from tests.utils import DeltaTestLocation
 
 TABLE = "t"
 CONNECTOR = "delta_in"
-# Bump to invalidate cached MinIO copies when the fixture definition changes.
-FIXTURE_VERSION = "v2"
-# Separate fixture: column-mapped and partitioned, no schema evolution.
-PARTITIONED_FIXTURE_VERSION = "partitioned_v1"
-
-# Spark builder that writes the column-mapped, schema-evolved table. It runs in
-# a subprocess (see ensure_delta_spark_fixture) rather than being imported here.
-_FIXTURE_BUILDER = Path(__file__).parent / "fixtures" / "column_mapping.py"
-_PARTITIONED_FIXTURE_BUILDER = (
-    Path(__file__).parent / "fixtures" / "column_mapping_partitioned.py"
+# The column-mapped, schema-evolved table, by `delta.columnMapping.mode`.
+NAME_FIXTURE = DeltaSparkFixture(
+    "column_mapping_name_v2", "column_mapping.py", ("name",)
+)
+ID_FIXTURE = DeltaSparkFixture("column_mapping_id_v2", "column_mapping.py", ("id",))
+# Column-mapped and partitioned, no schema evolution.
+PARTITIONED_FIXTURE = DeltaSparkFixture(
+    "column_mapping_partitioned_v1", "column_mapping_partitioned.py"
 )
 
 
@@ -114,7 +112,7 @@ _REPLAY_EXPECTED_ROWS = [
 
 def _run_column_mapping_test(
     pipeline_name: str,
-    mapping_mode: str,
+    fixture: DeltaSparkFixture,
     *,
     mode: str,
     extra_config: dict | None = None,
@@ -133,14 +131,8 @@ def _run_column_mapping_test(
     ``pipeline_name`` fixture derives the name from the test function, and
     parametrized cases sharing one name could collide under ``pytest -n``.
     """
-    loc = DeltaTestLocation.create(
-        pipeline_name,
-        mode=mode,
-        stable_subpath=f"column_mapping_{mapping_mode}_{FIXTURE_VERSION}",
-    )
+    loc = fixture.location(mode)
     try:
-        ensure_delta_spark_fixture(loc, _FIXTURE_BUILDER, builder_args=(mapping_mode,))
-
         pipeline = PipelineBuilder(
             TEST_CLIENT,
             pipeline_name,
@@ -152,7 +144,7 @@ def _run_column_mapping_test(
             ),
         ).create_or_replace()
         pipeline.start()
-        pipeline.wait_for_completion(force_stop=False, timeout_s=600)
+        pipeline.wait_for_completion()
 
         rows = _snapshot_rows(pipeline)
         expected = EXPECTED_ROWS if mode == "snapshot" else _REPLAY_EXPECTED_ROWS
@@ -170,12 +162,12 @@ def _run_column_mapping_test(
 
 def test_delta_input_column_mapping_name_snapshot(pipeline_name):
     """Snapshot read with ``delta.columnMapping.mode = 'name'``."""
-    _run_column_mapping_test(pipeline_name, "name", mode="snapshot")
+    _run_column_mapping_test(pipeline_name, NAME_FIXTURE, mode="snapshot")
 
 
 def test_delta_input_column_mapping_id_snapshot(pipeline_name):
     """Snapshot read with ``delta.columnMapping.mode = 'id'``."""
-    _run_column_mapping_test(pipeline_name, "id", mode="snapshot")
+    _run_column_mapping_test(pipeline_name, ID_FIXTURE, mode="snapshot")
 
 
 def test_delta_input_column_mapping_name_follow(pipeline_name):
@@ -189,7 +181,7 @@ def test_delta_input_column_mapping_name_follow(pipeline_name):
     """
     _run_column_mapping_test(
         pipeline_name,
-        "name",
+        NAME_FIXTURE,
         mode="snapshot_and_follow",
         extra_config=_REPLAY_CONFIG,
     )
@@ -199,7 +191,7 @@ def test_delta_input_column_mapping_id_follow(pipeline_name):
     """Follow a column-mapped (``mode = 'id'``) table across schema evolution."""
     _run_column_mapping_test(
         pipeline_name,
-        "id",
+        ID_FIXTURE,
         mode="snapshot_and_follow",
         extra_config=_REPLAY_CONFIG,
     )
@@ -219,13 +211,15 @@ _CDC_CONFIG = {
 def test_delta_input_column_mapping_name_cdc(pipeline_name):
     """CDC-replay a column-mapped (``mode = 'name'``) table across evolution."""
     _run_column_mapping_test(
-        pipeline_name, "name", mode="cdc", extra_config=_CDC_CONFIG
+        pipeline_name, NAME_FIXTURE, mode="cdc", extra_config=_CDC_CONFIG
     )
 
 
 def test_delta_input_column_mapping_id_cdc(pipeline_name):
     """CDC-replay a column-mapped (``mode = 'id'``) table across evolution."""
-    _run_column_mapping_test(pipeline_name, "id", mode="cdc", extra_config=_CDC_CONFIG)
+    _run_column_mapping_test(
+        pipeline_name, ID_FIXTURE, mode="cdc", extra_config=_CDC_CONFIG
+    )
 
 
 # Replaying a window that ends at v4 (after the rename and ADD country, before
@@ -246,14 +240,8 @@ _V4_EXPECTED_ROWS = [
 
 def test_delta_input_column_mapping_follow_end_version(pipeline_name):
     """Follow a window ending at v4: each commit resolves against its own schema."""
-    loc = DeltaTestLocation.create(
-        pipeline_name,
-        mode="snapshot_and_follow",
-        stable_subpath=f"column_mapping_name_{FIXTURE_VERSION}",
-    )
+    loc = NAME_FIXTURE.location("snapshot_and_follow")
     try:
-        ensure_delta_spark_fixture(loc, _FIXTURE_BUILDER, builder_args=("name",))
-
         pipeline = PipelineBuilder(
             TEST_CLIENT,
             pipeline_name,
@@ -269,7 +257,7 @@ def test_delta_input_column_mapping_follow_end_version(pipeline_name):
             ),
         ).create_or_replace()
         pipeline.start()
-        pipeline.wait_for_completion(force_stop=False, timeout_s=600)
+        pipeline.wait_for_completion()
 
         rows = sorted(
             (
@@ -306,14 +294,8 @@ def test_delta_input_column_mapping_partitioned_follow(pipeline_name):
     ``region=<value>`` directory with an opaque prefix, leaving the path with
     nothing to fall back on.
     """
-    loc = DeltaTestLocation.create(
-        pipeline_name,
-        mode="snapshot_and_follow",
-        stable_subpath=f"column_mapping_partitioned_{PARTITIONED_FIXTURE_VERSION}",
-    )
+    loc = PARTITIONED_FIXTURE.location("snapshot_and_follow")
     try:
-        ensure_delta_spark_fixture(loc, _PARTITIONED_FIXTURE_BUILDER)
-
         pipeline = PipelineBuilder(
             TEST_CLIENT,
             pipeline_name,
@@ -329,7 +311,7 @@ def test_delta_input_column_mapping_partitioned_follow(pipeline_name):
             ),
         ).create_or_replace()
         pipeline.start()
-        pipeline.wait_for_completion(force_stop=False, timeout_s=600)
+        pipeline.wait_for_completion()
 
         rows = sorted(
             (
@@ -368,14 +350,8 @@ _MID_HISTORY_EXPECTED_ROWS = [
 def test_delta_input_column_mapping_resume_mid_history(pipeline_name):
     """Snapshot at a non-zero version, then follow: the snapshot resolves the
     pre-rename rows through column mapping and later commits are replayed."""
-    loc = DeltaTestLocation.create(
-        pipeline_name,
-        mode="snapshot_and_follow",
-        stable_subpath=f"column_mapping_name_{FIXTURE_VERSION}",
-    )
+    loc = NAME_FIXTURE.location("snapshot_and_follow")
     try:
-        ensure_delta_spark_fixture(loc, _FIXTURE_BUILDER, builder_args=("name",))
-
         pipeline = PipelineBuilder(
             TEST_CLIENT,
             pipeline_name,
@@ -387,7 +363,7 @@ def test_delta_input_column_mapping_resume_mid_history(pipeline_name):
             ),
         ).create_or_replace()
         pipeline.start()
-        pipeline.wait_for_completion(force_stop=False, timeout_s=600)
+        pipeline.wait_for_completion()
 
         rows = _snapshot_rows(pipeline)
         assert rows == _MID_HISTORY_EXPECTED_ROWS, (
@@ -413,14 +389,8 @@ _FOLLOW_FROM_VERSION_EXPECTED_ROWS = [
 
 def test_delta_input_col_map_follow_from_version(pipeline_name):
     """Pure follow from a non-zero version: replay only the commits after it."""
-    loc = DeltaTestLocation.create(
-        pipeline_name,
-        mode="follow",
-        stable_subpath=f"column_mapping_name_{FIXTURE_VERSION}",
-    )
+    loc = NAME_FIXTURE.location("follow")
     try:
-        ensure_delta_spark_fixture(loc, _FIXTURE_BUILDER, builder_args=("name",))
-
         pipeline = PipelineBuilder(
             TEST_CLIENT,
             pipeline_name,
@@ -432,7 +402,7 @@ def test_delta_input_col_map_follow_from_version(pipeline_name):
             ),
         ).create_or_replace()
         pipeline.start()
-        pipeline.wait_for_completion(force_stop=False, timeout_s=600)
+        pipeline.wait_for_completion()
 
         rows = _snapshot_rows(pipeline)
         assert rows == _FOLLOW_FROM_VERSION_EXPECTED_ROWS, (

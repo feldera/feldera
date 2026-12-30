@@ -1,6 +1,7 @@
 pub(crate) mod multihost;
 
 use crate::storage::init;
+use std::time::Instant;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 pub(crate) fn init_test_logger() {
@@ -13,6 +14,12 @@ pub(crate) fn init_test_logger() {
         .with(env_filter)
         .try_init();
     init();
+}
+
+/// Returns a time to start from, for a test of code that takes the time as an
+/// argument.  The test moves on from it by hand.
+pub(crate) fn start_instant() -> Instant {
+    Instant::now()
 }
 
 /// Number of proptest cases for a test that drives a whole circuit.

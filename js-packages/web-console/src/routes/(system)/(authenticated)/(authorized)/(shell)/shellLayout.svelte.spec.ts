@@ -68,7 +68,7 @@ describe('(shell) layout', () => {
   it('dismisses the unreachable-instance toast on the way out', async () => {
     api.isNetworkHealthy = false
     const shell = renderShell()
-    await vi.waitFor(() => expect(toast.toastMain).toHaveBeenCalled())
+    await expect.poll(() => toast.toastMain).toHaveBeenCalled()
     toast.dismissMain.mockReset()
 
     // What navigating to a page outside the shell does.
@@ -80,7 +80,7 @@ describe('(shell) layout', () => {
   it('dismisses the re-authentication toast on the way out', async () => {
     api.isAuthHealthy = false
     const shell = renderShell()
-    await vi.waitFor(() => expect(toast.toastMain).toHaveBeenCalled())
+    await expect.poll(() => toast.toastMain).toHaveBeenCalled()
     toast.dismissMain.mockReset()
 
     await shell.unmount()

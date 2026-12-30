@@ -2818,11 +2818,11 @@ mod tests {
     use crate::circuit::metadata::MetaItem;
     use crate::profile::{ParkReason, current_park_reason};
     use crate::storage::buffer_cache::CacheStats;
+    use crate::utils::test::start_instant;
     use std::{
         future::Future,
         sync::Arc,
         task::{Context, Poll, Waker},
-        time::Instant,
     };
     use tokio::sync::Notify;
 
@@ -2830,7 +2830,7 @@ mod tests {
         BackpressureWait {
             notify: Arc::new(Notify::new()).notified_owned(),
             name: Arc::new("spine".into()),
-            start: Instant::now(),
+            start: start_instant(),
             initial_loose: LooseBatchCount::HIGH_THRESHOLD,
             initial_total: LooseBatchCount::HIGH_THRESHOLD,
         }
@@ -2887,7 +2887,7 @@ mod merge_rule_test {
     use super::{CompactionStatus, MERGE_COUNTS, Merge, MergerType, SharedState, Slot};
     use crate::DynZWeight;
     use crate::algebra::{OrdZSet, OrdZSetFactories};
-    use crate::circuit::{CircuitConfig, mkconfig};
+    use crate::circuit::{CircuitConfig, mkconfig, runtime::tests::wait_for_memory_pressure};
     use crate::dynamic::{DynData, DynUnit};
     use crate::trace::{Batch, VecKeyBatch, VecKeyBatchFactories};
     use crate::trace::{
@@ -2900,8 +2900,6 @@ mod merge_rule_test {
     use feldera_types::memory_pressure::MemoryPressure;
     use std::ops::Range;
     use std::sync::{Arc, Mutex};
-    use std::thread::sleep;
-    use std::time::{Duration, Instant};
     use tempfile::tempdir;
 
     /// A batch of `n` distinct records.
@@ -2987,27 +2985,17 @@ mod merge_rule_test {
             let observed = Arc::new(Mutex::new(None));
             let reporter = Arc::clone(&observed);
             run_in_circuit_with_storage_config(config, move || {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while Runtime::memory_pressure() < Some(MemoryPressure::High)
-                    && Instant::now() < deadline
-                {
-                    sleep(Duration::from_millis(10));
-                }
+                wait_for_memory_pressure(&Runtime::runtime().unwrap(), MemoryPressure::High);
 
                 // One batch is short of every merge rule but memory pressure.
                 let mut slot = Slot::default();
                 slot.loose_batches.push_back(in_memory);
                 let mut state = state_with(2, slot);
-                let merged = state.try_start_merge(2).is_some();
-                *reporter.lock().unwrap() = Some((Runtime::memory_pressure(), merged));
+                *reporter.lock().unwrap() = Some(state.try_start_merge(2).is_some());
             });
 
-            let (pressure, merged) = observed.lock().unwrap().take().unwrap();
-            assert!(
-                pressure >= Some(MemoryPressure::High),
-                "memory pressure is {pressure:?}"
-            );
-            assert_eq!(merged, has_storage, "has_storage: {has_storage}");
+            let merged = observed.lock().unwrap().take();
+            assert_eq!(merged, Some(has_storage), "has_storage: {has_storage}");
         }
     }
 
@@ -3309,11 +3297,10 @@ mod merge_threshold_test {
             test::{run_in_circuit_with_storage, run_in_circuit_with_storage_config},
         },
     };
+    use feldera_test::wait;
     use feldera_types::config::{DevTweaks, dev_tweaks::MAX_MERGE_THRESHOLD_BATCHES};
     use std::ops::Range;
     use std::sync::{Arc, Mutex};
-    use std::thread::sleep;
-    use std::time::{Duration, Instant};
     use tempfile::tempdir;
 
     fn zset_factories() -> OrdZSetFactories<DynData> {
@@ -3592,6 +3579,25 @@ mod merge_threshold_test {
         TypedOrdZSet::<i32>::from_tuples((), tuples).into_inner()
     }
 
+    /// Waits until level 2 of `spine` has merged its batches into one.
+    ///
+    /// # Returns
+    ///
+    /// The number of records in that batch, or `None` if the merge does not
+    /// happen.
+    fn records_once_merged_into_one(spine: &Spine<OrdZSet<DynData>>) -> Option<usize> {
+        let mut records = None;
+        let _ = wait("one merged batch", || {
+            let state = spine.merger.state.lock().unwrap();
+            let slot = &state.slots[2];
+            if slot.loose_batches.len() == 1 && slot.merging_batches.is_none() {
+                records = Some(slot.loose_batches[0].len_upper_bound());
+            }
+            records.is_some()
+        });
+        records
+    }
+
     /// A spine whose only level holds two batches, a third of whose records
     /// retract the rest, merges them although the level waits for ten: the
     /// retractions cancel, and the spine keeps only what they left.
@@ -3615,37 +3621,13 @@ mod merge_threshold_test {
             spine.insert_without_blocking(zset((0..600_000).map(|key| (key, 1))));
             spine.insert_without_blocking(zset((0..300_000).map(|key| (key, -1))));
 
-            let deadline = Instant::now() + Duration::from_secs(60);
-            let layout = loop {
-                let layout = {
-                    let state = spine.merger.state.lock().unwrap();
-                    let slot = &state.slots[2];
-                    (
-                        slot.loose_batches.len(),
-                        slot.merging_batches.is_some(),
-                        slot.loose_batches
-                            .iter()
-                            .map(|batch| batch.len_upper_bound())
-                            .sum::<usize>(),
-                    )
-                };
-                if (layout.0 == 1 && !layout.1) || Instant::now() > deadline {
-                    break layout;
-                }
-                sleep(Duration::from_millis(10));
-            };
-            *reporter.lock().unwrap() = Some(layout);
+            *reporter.lock().unwrap() = records_once_merged_into_one(&spine);
         });
 
-        let (loose, merging, records) = observed
+        let records = observed
             .lock()
             .unwrap()
-            .expect("the circuit did not report the spine's layout");
-        assert_eq!(
-            (loose, merging),
-            (1, false),
-            "level 2 should have merged its two batches into one"
-        );
+            .expect("level 2 should have merged its two batches into one");
         assert_eq!(
             records, 300_000,
             "the retractions should have cancelled the records they retract"
@@ -3678,37 +3660,13 @@ mod merge_threshold_test {
                 spine.insert_without_blocking(zset((first..first + 200_000).map(|key| (key, 1))));
             }
 
-            let deadline = Instant::now() + Duration::from_secs(60);
-            let layout = loop {
-                let layout = {
-                    let state = spine.merger.state.lock().unwrap();
-                    let slot = &state.slots[2];
-                    (
-                        slot.loose_batches.len(),
-                        slot.merging_batches.is_some(),
-                        slot.loose_batches
-                            .iter()
-                            .map(|batch| batch.len_upper_bound())
-                            .sum::<usize>(),
-                    )
-                };
-                if (layout.0 == 1 && !layout.1) || Instant::now() > deadline {
-                    break layout;
-                }
-                sleep(Duration::from_millis(10));
-            };
-            *reporter.lock().unwrap() = Some(layout);
+            *reporter.lock().unwrap() = records_once_merged_into_one(&spine);
         });
 
-        let (loose, merging, records) = observed
+        let records = observed
             .lock()
             .unwrap()
-            .expect("the circuit did not report the spine's layout");
-        assert_eq!(
-            (loose, merging),
-            (1, false),
-            "level 2 should have merged its three batches into one"
-        );
+            .expect("level 2 should have merged its three batches into one");
         assert_eq!(
             records, 300_000,
             "the merge should have dropped the keys the filter rejects"
@@ -3776,15 +3734,8 @@ mod merge_threshold_test {
             // A new key in epoch 3.
             spine.insert_without_blocking(batch(KEYS..KEYS + 1, 3, 0, 1));
 
-            let deadline = Instant::now() + Duration::from_secs(60);
-            let records = loop {
-                let records = spine.len_upper_bound();
-                if records == 1 || Instant::now() > deadline {
-                    break records;
-                }
-                sleep(Duration::from_millis(10));
-            };
-            *reporter.lock().unwrap() = Some(records);
+            let _ = wait("the merge", || spine.len_upper_bound() == 1);
+            *reporter.lock().unwrap() = Some(spine.len_upper_bound());
         })
         .unwrap()
         .join()

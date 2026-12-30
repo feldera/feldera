@@ -11,32 +11,32 @@ use postgresql_embedded::{
     Error as PostgreSQLError, PostgreSQL, Settings as PostgreSQLSettings, VersionReq,
 };
 
-/// Install and start an embedded postgres DB instance. This only runs if
-/// the manager is started with postgres-embedded.
-///
-/// # Arguments
-/// - `database_dir` - Path to the directory where the database files will be
-///   stored.
-/// - `persistent` - If true, the database will be persistent. If false, the
-///   database will be deleted after the process exits.
-/// - `port` - The port on which the database will be available on.
-#[allow(clippy::field_reassign_with_default)]
-pub(crate) async fn install(
+/// The settings of an embedded postgres DB instance that keeps its files in `database_dir` after
+/// the process exits, and that listens on `port`.
+pub(crate) fn settings(
     database_dir: PathBuf,
-    persistent: bool,
-    port: Option<u16>,
-) -> Result<PostgreSQL, PostgreSQLError> {
-    let pg_settings = PostgreSQLSettings {
+    port: u16,
+) -> Result<PostgreSQLSettings, PostgreSQLError> {
+    Ok(PostgreSQLSettings {
         data_dir: database_dir,
         username: "postgres".to_string(),
         password: "postgres".to_string(),
         version: VersionReq::from_str(env!("POSTGRESQL_VERSION"))?,
-        temporary: !persistent,
-        port: port.unwrap_or(5432),
+        temporary: false,
+        port,
         ..Default::default()
-    };
+    })
+}
 
-    let mut postgresql = PostgreSQL::new(pg_settings);
+/// Install and start an embedded postgres DB instance. This only runs if
+/// the manager is started with postgres-embedded.
+///
+/// See [`settings`] for the arguments.
+pub(crate) async fn install(
+    database_dir: PathBuf,
+    port: u16,
+) -> Result<PostgreSQL, PostgreSQLError> {
+    let mut postgresql = PostgreSQL::new(settings(database_dir, port)?);
     postgresql.setup().await?;
     postgresql.start().await?;
 

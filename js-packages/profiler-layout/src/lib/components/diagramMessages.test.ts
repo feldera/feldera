@@ -19,8 +19,9 @@ describe('progress message', () => {
     expect(reported.messages).toEqual(['Computing layout...'])
     // The frame that paints the message still shows the region collapsed.
     expect(await expandedAtPaint).toBe(false)
-    await expect.poll(() => cy.$id('region').isParent()).toBe(true)
-    await expect.poll(() => reported.messages.at(-1)).toBeNull()
+    await cy.promiseOn('layoutstop')
+    expect(cy.$id('region').isParent()).toBe(true)
+    expect(reported.messages.at(-1)).toBeNull()
     cleanup()
   })
 })

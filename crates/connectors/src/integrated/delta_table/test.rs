@@ -5,10 +5,10 @@ use crate::{
     Controller, PipelineState, TransactionToCommit,
     adhoc::execute_sql,
     format::parquet::{ArrowSchemaOptions, relation_to_arrow_fields},
-    integrated::delta_table::output::delta_variant_types,
+    integrated::delta_table::{input::DELTA_READER_SEMAPHORE, output::delta_variant_types},
     test::{
         delta, engine_test, off_runtime,
-        pipeline::{PipelineTestEngine, TestCircuit},
+        pipeline::{ControllerErrorCallback, PipelineTestEngine, TestCircuit},
         published_schema, read, relations, render, rows, run_async, run_async_on,
     },
 };
@@ -29,18 +29,19 @@ use deltalake::{
 };
 use feldera_adapterlib::{
     errors::controller::ControllerError,
-    test::{Capability, ConnectorTestEngine, Updates, ZSet, default_timeout_ms, wait},
+    test::{Capability, ConnectorTestEngine, Updates, ZSet, async_wait, completes, recv, wait},
 };
 use feldera_datetime::{Date, DateTime};
 #[cfg(feature = "delta-unity-test")]
 use feldera_storage::tokio::TOKIO;
 use feldera_types::{
-    adapter_stats::ExternalTransactionPhase,
+    adapter_stats::{ConnectorHealth, ConnectorHealthStatus, ExternalTransactionPhase},
     config::{PipelineConfig, TransportConfig},
     constants::DATAFUSION_TEMP_DIR,
     program_schema::{ColumnType, Field, Relation, SqlIdentifier},
     transport::delta_table::{DeltaTableChangeFeed, DeltaTableTransactionMode},
 };
+use futures::FutureExt;
 use proptest::{
     collection::vec,
     prelude::{ProptestConfig, Strategy},
@@ -58,14 +59,11 @@ use std::{
     io::Write,
     mem::forget,
     path::{Path, PathBuf},
+    pin::pin,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
 };
 use tempfile::{NamedTempFile, TempDir};
-use tokio::{
-    sync::mpsc,
-    time::{sleep, timeout},
-};
+use tokio::sync::{SemaphorePermit, mpsc};
 use tracing::{debug, info};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -134,7 +132,7 @@ pub fn delta_table_input_redacts_snapshot_filter(engine: &dyn ConnectorTestEngin
         .unwrap();
     let reader = endpoint.open(&collection.input_handle(), None).unwrap();
     reader.extend();
-    let (fatal, text) = receive.recv_timeout(Duration::from_secs(30)).unwrap();
+    let (fatal, text) = recv("the error of the reader", &receive);
     assert!(fatal && text.contains("error compiling query"), "{text}");
     assert!(text.contains(reference) && !text.contains(filter), "{text}");
 }
@@ -247,10 +245,9 @@ pub fn no_table_value_in_the_log(engine: &dyn PipelineTestEngine) {
         );
         pipeline.start();
         let ingested = |version: i64| {
-            wait(
-                || delta_last_ingested_version(&pipeline) == Some(version),
-                default_timeout_ms(),
-            )
+            wait(&format!("the ingest of version {version}"), || {
+                delta_last_ingested_version(&pipeline) == Some(version)
+            })
             .unwrap()
         };
         ingested(snapshot_version);
@@ -298,7 +295,6 @@ fn delta_table_snapshot_to_json_values(
     relation: &Relation,
     config: &HashMap<String, Value>,
 ) -> NamedTempFile {
-    let start = Instant::now();
     let json_file = NamedTempFile::new().unwrap();
     println!(
         "delta_table_snapshot_to_json: writing output to {}",
@@ -316,10 +312,11 @@ fn delta_table_snapshot_to_json_values(
         &json_file.path().display().to_string(),
     );
     input_pipeline.start();
-    wait(|| input_pipeline.pipeline_complete(), 400_000).expect("timeout");
+    wait("the pipeline to complete", || {
+        input_pipeline.pipeline_complete()
+    })
+    .unwrap();
     input_pipeline.stop().unwrap();
-
-    info!("Read delta snapshot in {:?}", start.elapsed());
 
     json_file
 }
@@ -351,12 +348,6 @@ fn completed_frontier_metadata(pipeline: &Controller) -> Option<Value> {
 fn pipeline_completed_version(pipeline: &Controller) -> Option<i64> {
     completed_frontier_metadata(pipeline).and_then(|metadata| metadata["version"].as_i64())
 }
-
-/// How long to wait for `pipeline_completed_version` to reach a table version.
-///
-/// The version completes only once the output connector commits it, and a
-/// single commit to GCS has taken 24 s (issue 7260).
-const COMPLETED_VERSION_TIMEOUT_MS: u64 = 200_000;
 
 /// One deterministic test row (even `bigint` so `bigint % 2 = 0` filters pass).
 fn delta_test_record(bigint: i64) -> Value {
@@ -494,30 +485,29 @@ fn assert_delta_snapshot_records(pipeline: &Controller, expected: u64, message: 
     let records =
         || delta_connector_counter(pipeline, "input_connector_delta_snapshot_records_total");
     // On a timeout, the assertion reports the count.
-    let _ = wait(|| records() >= expected, 10_000);
+    let _ = wait(&format!("{expected} snapshot records"), || {
+        records() >= expected
+    });
     assert_eq!(records(), expected, "{message}");
 }
 
-/// Pauses the Delta input endpoint and waits until the pause reaches the connector's worker.
+/// Pauses the Delta input endpoint `endpoint` and waits until the pause reaches the connector's
+/// worker.
 ///
 /// `Controller::is_input_endpoint_paused` is true as soon as the pause is requested, while the
 /// worker can still read new table versions.
-///
-/// # Arguments
-///
-/// * `pipeline` - The pipeline that runs the endpoint.
-fn pause_delta_input(pipeline: &Controller) {
-    pipeline
-        .pause_input_endpoint(DELTA_TEST_INPUT_ENDPOINT)
-        .unwrap();
+fn pause_delta_input(pipeline: &Controller, endpoint: &str) {
+    pipeline.pause_input_endpoint(endpoint).unwrap();
     let reader = pipeline
-        .get_input_endpoint(DELTA_TEST_INPUT_ENDPOINT)
+        .get_input_endpoint(endpoint)
         .unwrap()
         .as_any()
         .downcast::<super::input::DeltaTableInputReader>()
         .unwrap();
-    wait(|| reader.state() == PipelineState::Paused, 60_000)
-        .expect("timeout waiting for the pause to reach the connector");
+    wait("the pause to reach the connector", || {
+        reader.state() == PipelineState::Paused
+    })
+    .unwrap();
 }
 
 /// Connector phase (`0` = loading snapshot, `1` = follow, `2` = completed).
@@ -525,19 +515,25 @@ fn delta_connector_phase(pipeline: &Controller) -> u64 {
     delta_connector_counter(pipeline, "input_connector_delta_phase")
 }
 
-async fn wait_for_delta_connector_phase(pipeline: &Controller, phase: u64, timeout_ms: u64) {
-    let start = Instant::now();
-    loop {
-        if delta_connector_phase(pipeline) == phase {
-            return;
-        }
-        assert!(
-            start.elapsed() < Duration::from_millis(timeout_ms),
-            "timeout waiting for connector phase {phase} (current: {})",
-            delta_connector_phase(pipeline),
-        );
-        sleep(Duration::from_millis(10)).await;
-    }
+fn wait_for_delta_connector_phase(pipeline: &Controller, phase: u64) {
+    wait(&format!("connector phase {phase}"), || {
+        delta_connector_phase(pipeline) == phase
+    })
+    .unwrap_or_else(|timeout| {
+        panic!(
+            "{timeout}; the phase is {}",
+            delta_connector_phase(pipeline)
+        )
+    });
+}
+
+/// Waits until the connector's worker has ended and the pipeline has taken all that it read, so
+/// that no more input can arrive.
+fn wait_for_delta_input_to_close(pipeline: &Controller) {
+    let reader = pipeline
+        .get_input_endpoint(DELTA_TEST_INPUT_ENDPOINT)
+        .unwrap();
+    wait("the connector to stop", || reader.is_closed()).unwrap();
 }
 
 /// Outcome of [`run_catchup_lag_experiment`].
@@ -563,7 +559,8 @@ struct CatchupLagExperimentOptions<'a> {
     inject_read_failure_before_resume_round: Option<usize>,
     /// After injection, wait for unhealthy health and restore permissions before continuing.
     clear_read_failure_after_unhealthy: bool,
-    /// When true, ingestion must not reach the round's target version; skips output validation.
+    /// When true, the connector must stop with an error before the round's target version; skips
+    /// output validation.
     expect_ingest_failure: bool,
     /// In this round, append the first version while the endpoint runs, with listing of the
     /// input table's `_delta_log` blocked (Unix only), so that the connector reads the version but
@@ -591,41 +588,40 @@ fn catchup_lag_options<'a>(
     }
 }
 
-fn input_endpoint_is_unhealthy(pipeline: &Controller) -> bool {
+/// Health that the input connector last reported.
+fn input_endpoint_health(pipeline: &Controller) -> Option<ConnectorHealth> {
     pipeline
         .input_endpoint_status(DELTA_TEST_INPUT_ENDPOINT)
-        .ok()
-        .and_then(|s| s.health)
-        .is_some_and(|h| {
-            matches!(
-                h.status,
-                feldera_types::adapter_stats::ConnectorHealthStatus::Unhealthy
-            )
-        })
+        .ok()?
+        .health
 }
 
-fn wait_input_endpoint_unhealthy(pipeline: &Controller, timeout_ms: u64) {
-    wait(|| input_endpoint_is_unhealthy(pipeline), timeout_ms)
-        .unwrap_or_else(|_| panic!("timeout waiting for input connector to become unhealthy"));
+fn input_endpoint_is_unhealthy(pipeline: &Controller) -> bool {
+    input_endpoint_health(pipeline)
+        .is_some_and(|health| matches!(health.status, ConnectorHealthStatus::Unhealthy))
 }
 
-fn wait_input_endpoint_healthy(pipeline: &Controller, timeout_ms: u64) {
-    wait(
-        || {
-            pipeline
-                .input_endpoint_status(DELTA_TEST_INPUT_ENDPOINT)
-                .ok()
-                .and_then(|s| s.health)
-                .is_some_and(|h| {
-                    matches!(
-                        h.status,
-                        feldera_types::adapter_stats::ConnectorHealthStatus::Healthy
-                    )
-                })
-        },
-        timeout_ms,
-    )
-    .unwrap_or_else(|_| panic!("timeout waiting for input connector to become healthy"));
+fn wait_input_endpoint_unhealthy(pipeline: &Controller) {
+    wait("the input connector to become unhealthy", || {
+        input_endpoint_is_unhealthy(pipeline)
+    })
+    .unwrap();
+}
+
+fn wait_input_endpoint_healthy(pipeline: &Controller) {
+    wait("the input connector to become healthy", || {
+        input_endpoint_health(pipeline)
+            .is_some_and(|health| matches!(health.status, ConnectorHealthStatus::Healthy))
+    })
+    .unwrap();
+}
+
+/// Number of failed attempts of the read that the input connector retries, from its health.
+fn failed_read_attempts(pipeline: &Controller) -> Option<u32> {
+    let description = input_endpoint_health(pipeline)?.description?;
+    let (before, _) = description.split_once(" attempts")?;
+    let (_, attempts) = before.rsplit_once("after ")?;
+    attempts.parse().ok()
 }
 
 /// With `max_retries = 0`, a read failure is fatal: the connector stops, retries nothing, so it is
@@ -1003,6 +999,8 @@ async fn run_catchup_lag_experiment(
     let input_table_uri_clone = input_table_uri.clone();
     let output_table_uri_clone = output_table_uri.clone();
     let input_config_clone = input_config.clone();
+    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let errors_clone = errors.clone();
     let pipeline = off_runtime(move || {
         delta_to_delta_pipeline(
             engine,
@@ -1015,13 +1013,14 @@ async fn run_catchup_lag_experiment(
             100,
             &storage_dir_path,
             start_paused,
+            Box::new(move |e, _| errors_clone.lock().unwrap().push(e.to_string())),
         )
     });
 
     pipeline.start();
 
     if snapshot_and_follow {
-        wait_for_delta_connector_phase(&pipeline, DELTA_PHASE_FOLLOW, 120_000).await;
+        wait_for_delta_connector_phase(&pipeline, DELTA_PHASE_FOLLOW);
         assert_eq!(
             delta_snapshot_transaction_starts(&pipeline),
             1,
@@ -1054,9 +1053,8 @@ async fn run_catchup_lag_experiment(
     }
 
     let mut transactions_per_round = Vec::with_capacity(versions_per_round.len());
-    let mut ingest_failed_as_expected = false;
 
-    'rounds: for (round, &num_versions) in versions_per_round.iter().enumerate() {
+    for (round, &num_versions) in versions_per_round.iter().enumerate() {
         let metric_at_round_start = delta_follow_transaction_starts(&pipeline);
         let version_before_burst = table.version().unwrap() as i64;
         let pause_during_listing = pause_during_listing_round == Some(round);
@@ -1087,17 +1085,17 @@ async fn run_catchup_lag_experiment(
             expected_output.push(record);
             written_while_running = 1;
             // The connector read the new version and failed to list the log.
-            wait_input_endpoint_unhealthy(&pipeline, 60_000);
+            wait_input_endpoint_unhealthy(&pipeline);
         }
         if snapshot_and_follow || round > 0 {
-            pause_delta_input(&pipeline);
+            pause_delta_input(&pipeline, DELTA_TEST_INPUT_ENDPOINT);
         }
         #[cfg(unix)]
         if pause_during_listing {
             // Let the listing succeed while the connector is paused.
             restore_delta_input_table_read_permission(std::mem::take(&mut listing_restore))
                 .unwrap_or_else(|e| panic!("round {round}: unblock listing of the delta log: {e}"));
-            wait_input_endpoint_healthy(&pipeline, 60_000);
+            wait_input_endpoint_healthy(&pipeline);
             table.update_incremental(None).await.unwrap();
         }
 
@@ -1160,97 +1158,78 @@ async fn run_catchup_lag_experiment(
             .unwrap_or(version_after_burst);
 
         if inject_read_failure && clear_read_failure_after_unhealthy {
-            wait_input_endpoint_unhealthy(&pipeline, 60_000);
+            wait_input_endpoint_unhealthy(&pipeline);
             #[cfg(unix)]
             if let Some(saved) = permission_restore.take() {
                 restore_delta_input_table_read_permission(saved).unwrap_or_else(|e| {
                     panic!("round {round}: restore read permission on delta input table: {e}")
                 });
             }
-            wait_input_endpoint_healthy(&pipeline, 60_000);
+            wait_input_endpoint_healthy(&pipeline);
         }
 
-        let round_timeout = if expect_ingest_failure {
-            Duration::from_secs(30)
-        } else {
-            Duration::from_secs(120)
-        };
-
-        let start = Instant::now();
-        loop {
-            if let Some(catchup_target) = delta_catchup_target_version(&pipeline) {
-                assert_eq!(
-                    catchup_target, target_version,
-                    "round {round}: catchup_target_version metric must match the active window"
-                );
-            }
-            if pipeline_completed_version(&pipeline) == Some(target_version) {
-                if expect_ingest_failure {
-                    panic!(
-                        "round {round}: connector reached version {target_version} but ingest failure was expected"
-                    );
-                }
-                break;
-            }
-            if start.elapsed() >= round_timeout {
-                if expect_ingest_failure {
-                    assert!(
-                        pipeline_completed_version(&pipeline).is_none_or(|v| v < target_version),
-                        "round {round}: connector must not ingest version {target_version} after fatal error \
-                         (completed: {:?})",
-                        pipeline_completed_version(&pipeline),
-                    );
-                    ingest_failed_as_expected = true;
-                    break 'rounds;
-                }
-                panic!(
-                    "round {round}: timeout waiting for connector to reach version {target_version} \
-                     (completed: {:?})",
-                    pipeline_completed_version(&pipeline),
-                );
-            }
-            sleep(Duration::from_millis(10)).await;
+        if expect_ingest_failure {
+            wait_for_delta_input_to_close(&pipeline);
+            assert_eq!(errors.lock().unwrap().len(), 1, "{errors:?}");
+            assert!(
+                delta_last_ingested_version(&pipeline).is_none_or(|v| v < target_version),
+                "round {round}: connector must not ingest version {target_version} after fatal error"
+            );
+            break;
         }
+
+        wait(
+            &format!("the connector to reach version {target_version} in round {round}"),
+            || {
+                assert!(errors.lock().unwrap().is_empty(), "{errors:?}");
+                if let Some(catchup_target) = delta_catchup_target_version(&pipeline) {
+                    assert_eq!(
+                        catchup_target, target_version,
+                        "round {round}: catchup_target_version metric must match the active window"
+                    );
+                }
+                pipeline_completed_version(&pipeline) == Some(target_version)
+            },
+        )
+        .unwrap_or_else(|timeout| {
+            panic!(
+                "{timeout}; it reached {:?}",
+                pipeline_completed_version(&pipeline)
+            )
+        });
 
         // The connector sets these just after it queues the commit, so they can lag the
         // completed version.
-        let start = Instant::now();
-        while delta_last_ingested_version(&pipeline) != Some(target_version)
-            || delta_catchup_target_version(&pipeline).is_some()
-        {
-            assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "round {round}: last_ingested_version must reach {target_version} and \
-                 catchup_target_version must clear (got {:?} and {:?})",
+        wait(&format!(
+                "the metrics to show version {target_version} and no catchup target in round {round}"
+            ), || {
+            delta_last_ingested_version(&pipeline) == Some(target_version)
+                && delta_catchup_target_version(&pipeline).is_none()
+        })
+        .unwrap_or_else(|timeout| {
+            panic!(
+                "{timeout}; they show {:?} and {:?}",
                 delta_last_ingested_version(&pipeline),
                 delta_catchup_target_version(&pipeline),
-            );
-            sleep(Duration::from_millis(10)).await;
-        }
+            )
+        });
 
         let metric_at_round_end = delta_follow_transaction_starts(&pipeline);
         transactions_per_round.push(metric_at_round_end - metric_at_round_start);
     }
 
-    if expect_ingest_failure && !ingest_failed_as_expected {
-        panic!("expected ingest to fail but all rounds reached their target versions");
-    }
-
     if !expect_ingest_failure {
-        let datafusion = SessionContext::new();
-        let mut output_table = Arc::new(
+        let mut output_table =
             DeltaTableBuilder::from_url(ensure_table_uri(&output_table_uri).unwrap())
                 .unwrap()
                 .load()
                 .await
-                .unwrap(),
-        );
+                .unwrap();
         wait_for_output_records(
             &mut output_table,
             &relation_schema,
             &expected_output,
-            &datafusion,
-            60_000,
+            &SessionContext::new(),
             false,
         )
         .await;
@@ -1312,8 +1291,11 @@ pub fn completed_frontier_null_version_after_resume(engine: &dyn PipelineTestEng
         suspend_pipeline(start().await).await;
         let pipeline = start().await;
 
-        wait(|| completed_frontier_metadata(&pipeline).is_some(), 20_000)
-            .expect("timeout waiting for the resumed connector to report its completed frontier");
+        wait(
+            "the resumed connector to report its completed frontier",
+            || completed_frontier_metadata(&pipeline).is_some(),
+        )
+        .unwrap();
 
         let metadata = completed_frontier_metadata(&pipeline).unwrap();
         assert!(
@@ -1326,71 +1308,59 @@ pub fn completed_frontier_null_version_after_resume(engine: &dyn PipelineTestEng
     })
 }
 
-/// Wait until `table` contains exactly the rows `expected_output` of `relation`.
-async fn wait_for_output_records(
-    table: &mut Arc<DeltaTable>,
+/// Returns the rows of `relation` that the latest version of `table` holds, each once if `dedup`.
+async fn output_rows(
+    table: &DeltaTable,
     relation: &Relation,
-    expected_output: &[Value],
     datafusion: &SessionContext,
-    timeout_ms: u64,
     dedup: bool,
-) {
-    let expected = rows_zset(relation, expected_output);
-    let start = Instant::now();
+) -> ZSet {
+    let mut table = table.clone();
+    table.update_incremental(None).await.unwrap();
     // Scans address files by the table's `root_url()`, so register that store
     // before querying. Same as `register_snapshot_table` in input.rs.
     let log_store = table.log_store();
     datafusion
         .runtime_env()
         .register_object_store(log_store.root_url(), log_store.root_object_store());
-    loop {
-        // select count() output_table == len().
-        Arc::get_mut(table)
-            .unwrap()
-            .update_incremental(None)
-            .await
-            .unwrap();
+    let provider = table
+        .table_provider()
+        .await
+        .expect("table_provider() failed while polling output table in test");
+    let data = datafusion
+        .read_table(provider)
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let rows = delta::published_rows(relation, &data)
+        .unwrap()
+        .zset()
+        .unwrap();
+    if dedup { distinct(&rows) } else { rows }
+}
 
-        let provider = table
-            .table_provider()
-            .await
-            .expect("table_provider() failed while polling output table in test");
-        let data = datafusion
-            .read_table(provider)
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-
-        let mut result = delta::published_rows(relation, &data)
-            .unwrap()
-            .zset()
-            .unwrap();
-        if dedup {
-            result = distinct(&result);
-        }
-
-        info!(
-            "expected output table size: {}, current size: {}",
-            expected_output.len(),
-            row_count(&result)
-        );
-
-        if row_count(&result) == expected_output.len() as i64 {
-            assert_zset_eq(&result, &expected, "the delta table");
-            break;
-        }
-
-        if timeout_ms == 0 {
-            panic!("delta table contents does not match expected output");
-        }
-
-        if start.elapsed() >= Duration::from_millis(timeout_ms) {
-            panic!("timeout");
-        }
-
-        sleep(Duration::from_millis(1_000)).await;
-    }
+/// Wait until `table` contains exactly the rows `expected_output` of `relation`.
+async fn wait_for_output_records(
+    table: &mut DeltaTable,
+    relation: &Relation,
+    expected_output: &[Value],
+    datafusion: &SessionContext,
+    dedup: bool,
+) {
+    // Each check reads the log from this version on.
+    table.update_incremental(None).await.unwrap();
+    let table = &*table;
+    let _ = async_wait("the output rows", || async {
+        let rows = output_rows(table, relation, datafusion, dedup).await;
+        row_count(&rows) >= expected_output.len() as i64
+    })
+    .await;
+    assert_zset_eq(
+        &output_rows(table, relation, datafusion, dedup).await,
+        &rows_zset(relation, expected_output),
+        "the delta table",
+    );
 }
 
 /// Returns the rows of the materialized `table`, which has the columns of `relation`.
@@ -1419,26 +1389,35 @@ async fn wait_for_records_materialized(
     relation: &Relation,
     expected_output: &[Value],
 ) {
+    wait_or_connector_error(
+        pipeline,
+        table,
+        relation,
+        expected_output,
+        &Default::default(),
+    )
+    .await;
+}
+
+/// [`wait_for_records_materialized`], but fail as soon as the connector reports one of `errors`.
+pub(super) async fn wait_or_connector_error(
+    pipeline: &Controller,
+    table: &SqlIdentifier,
+    relation: &Relation,
+    expected_output: &[Value],
+    errors: &Arc<Mutex<Vec<String>>>,
+) {
     let expected = rows_zset(relation, expected_output);
-    let start = Instant::now();
-    loop {
-        let result = materialized_rows(pipeline, table, relation).await;
-
-        info!(
-            "expected output table size: {}, current size: {}",
-            expected_output.len(),
-            row_count(&result)
-        );
-
-        if result == expected {
-            break;
+    let is_complete = async_wait("the materialized rows", || async {
+        if let Some(error) = errors.lock().unwrap().first() {
+            panic!("connector reported an error: {error}");
         }
-
-        if start.elapsed() > Duration::from_millis(default_timeout_ms()) {
-            panic!("timeout");
-        }
-
-        sleep(Duration::from_millis(1_000)).await;
+        materialized_rows(pipeline, table, relation).await == expected
+    })
+    .await;
+    if is_complete.is_err() {
+        let rows = materialized_rows(pipeline, table, relation).await;
+        assert_zset_eq(&rows, &expected, "the materialized table");
     }
 }
 
@@ -1641,6 +1620,7 @@ fn delta_to_delta_pipeline(
     buffer_timeout_ms: u64,
     storage_dir: &Path,
     paused: bool,
+    on_error: ControllerErrorCallback,
 ) -> Controller {
     info!("creating a pipeline to copy delta table '{input_table_uri}' to '{output_table_uri}'");
 
@@ -1683,11 +1663,7 @@ fn delta_to_delta_pipeline(
     .unwrap();
 
     engine
-        .controller(
-            &identity(&relation(), &[Some("output")]),
-            &config,
-            Box::new(move |e, _| panic!("delta_to_delta pipeline: error: {e}")),
-        )
+        .controller(&identity(&relation(), &[Some("output")]), &config, on_error)
         .unwrap()
 }
 
@@ -1823,10 +1799,9 @@ fn read_delta_snapshot(table_uri: &str) -> ZSet {
 /// smallest case that exposes this; keys 100 and 200 cover the two-value path,
 /// which the diagnostic happens to drain on its own.
 ///
-/// Output buffering is sized so the whole input collapses into one output
-/// batch; this guarantees that all values of each non-unique key are encoded
-/// together (otherwise the conflict would not be observable within a single
-/// batch).
+/// The output buffer flushes when it holds the whole input, so that all values
+/// of each non-unique key are encoded in one batch (otherwise the conflict
+/// would not be observable within a single batch).
 #[engine_test]
 pub fn output_non_unique_keys_skipped_test(engine: &dyn PipelineTestEngine) {
     init_logging();
@@ -1915,8 +1890,8 @@ pub fn output_non_unique_keys_skipped_test(engine: &dyn PipelineTestEngine) {
                 "stream": "test_output1",
                 "index": "idx1",
                 "enable_output_buffer": true,
-                "max_output_buffer_size_records": 1_000_000,
-                "max_output_buffer_time_millis": 2_000,
+                "max_output_buffer_size_records": all_records.len(),
+                "max_output_buffer_time_millis": 3_600_000,
                 "transport": {
                     "name": "delta_table_output",
                     "config": { "uri": table_uri.clone(), "mode": "truncate" }
@@ -1952,11 +1927,10 @@ pub fn output_non_unique_keys_skipped_test(engine: &dyn PipelineTestEngine) {
     // The unique records become visible only after the (single) output batch
     // commits, which happens after the offending keys have been skipped and
     // their errors reported.
-    wait(
-        || row_count(&read_delta_snapshot(&table_uri)) == unique.len() as i64,
-        60_000,
-    )
-    .expect("timeout waiting for the well-formed records to reach the Delta table");
+    wait("the well-formed records to reach the Delta table", || {
+        row_count(&read_delta_snapshot(&table_uri)) == unique.len() as i64
+    })
+    .unwrap();
 
     let status = controller.api_status(true);
     let errors_in_status = status.outputs[0].transport_errors.as_ref().unwrap();
@@ -2110,8 +2084,10 @@ pub(super) fn delta_table_output_test(
 
     controller.start();
 
-    wait(|| controller.pipeline_complete(), default_timeout_ms())
-        .expect("timeout waiting for the pipeline to complete");
+    wait("the pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
 
     if verify {
         let parquet_files: Vec<PathBuf> = delta::parquet_files(Path::new(table_uri))
@@ -2201,7 +2177,10 @@ pub fn delta_table_output_checkpoint_failure_no_duplicate_commit_test(
         .unwrap();
 
     controller.start();
-    wait(|| controller.pipeline_complete(), 100_000).unwrap();
+    wait("the pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
 
     // The commits succeed, but checkpoints keep failing, which the connector
     // reports.
@@ -2345,10 +2324,10 @@ pub fn delta_table_output_reports_a_given_up_batch_test(engine: &dyn PipelineTes
     // Waits until the connector has written, or given up, the output of `n` input rows.
     let processed = |n| {
         wait(
+            &format!("the output of {n} rows to reach the connector"),
             || status().metrics.total_processed_input_records >= n,
-            default_timeout_ms(),
         )
-        .unwrap_or_else(|()| panic!("the output of {n} rows did not reach the connector"))
+        .unwrap()
     };
 
     // The table exists, and a read-only log makes every commit fail.
@@ -2411,9 +2390,8 @@ async fn suspend_pipeline(pipeline: Controller) {
     let (sender, mut receiver) = mpsc::channel(1);
     pipeline.start_suspend(Box::new(move |result| sender.try_send(result).unwrap()));
 
-    timeout(Duration::from_secs(100), receiver.recv())
+    completes("the end of the suspend", receiver.recv())
         .await
-        .unwrap()
         .unwrap()
         .unwrap();
     println!("pipeline suspended");
@@ -2472,14 +2450,7 @@ pub fn change_feed_suspend_test(engine: &dyn PipelineTestEngine) {
         expected[0]["s"] = Value::from("before suspend");
         wait_or_connector_error(&pipeline, &output, &relation, &expected, &errors).await;
 
-        let (sender, mut receiver) = mpsc::channel(1);
-        pipeline.start_suspend(Box::new(move |result| sender.try_send(result).unwrap()));
-        timeout(Duration::from_secs(100), receiver.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        pipeline.stop().unwrap();
+        suspend_pipeline(pipeline).await;
 
         // Two more commits while the connector is down: one recorded in the change
         // feed, one an append that is not.
@@ -2544,6 +2515,7 @@ async fn start_delta_to_delta_pipeline(
             buffer_timeout_ms,
             &storage_dir_path,
             true,
+            Box::new(|e, _| panic!("delta_to_delta pipeline: error: {e}")),
         )
     });
 
@@ -2658,14 +2630,12 @@ pub(super) async fn test_follow(
 
     // Connect to `output_table_uri`.
     println!("connecting to output table: {output_table_uri}");
-    let mut output_table = Arc::new(
-        DeltaTableBuilder::from_url(ensure_table_uri(output_table_uri).unwrap())
-            .unwrap()
-            .with_storage_options(storage_options.clone())
-            .load()
-            .await
-            .unwrap(),
-    );
+    let mut output_table = DeltaTableBuilder::from_url(ensure_table_uri(output_table_uri).unwrap())
+        .unwrap()
+        .with_storage_options(storage_options.clone())
+        .load()
+        .await
+        .unwrap();
 
     // The input connector is paused. Make sure that we can suspend the connector
     // before it started reading the checkpoint.
@@ -2707,7 +2677,6 @@ pub(super) async fn test_follow(
         relation,
         &expected_output,
         &datafusion,
-        20_000,
         false,
     )
     .await;
@@ -2715,8 +2684,7 @@ pub(super) async fn test_follow(
     println!("initial snapshot processed");
 
     // The connector should report the initial version as the completed version (issue 5447).
-    wait(
-        || {
+    wait("the pipeline to reach the latest version of the table", || {
             if let Some(version) = pipeline_completed_version(&pipeline) {
                 let expected = input_table.version().unwrap() as i64;
                 debug!(
@@ -2735,9 +2703,7 @@ pub(super) async fn test_follow(
                 debug!("pipeline completed version: None");
                 false
             }
-        },
-        COMPLETED_VERSION_TIMEOUT_MS,
-    )
+        })
     .unwrap();
 
     // Write remaining data in 10 chunks, wait for it to show up in the output table.
@@ -2764,52 +2730,12 @@ pub(super) async fn test_follow(
         // then fails to read the new snapshot until permissions are restored.
         if let Some(inject_failure) = &inject_failure {
             inject_failure();
-        }
-
-        if inject_failure.is_some() {
-            wait(
-                || {
-                    pipeline
-                        .input_endpoint_status("test_input1")
-                        .ok()
-                        .and_then(|s| s.health)
-                        .is_some_and(|h| {
-                            let unhealthy = matches!(
-                                h.status,
-                                feldera_types::adapter_stats::ConnectorHealthStatus::Unhealthy
-                            );
-                            if unhealthy {
-                                println!("unhealthy: {:?}", h);
-                            }
-                            unhealthy
-                        })
-                },
-                20_000,
-            )
-            .expect("timeout waiting for input connector health to become unhealthy");
+            wait_input_endpoint_unhealthy(&pipeline);
         }
 
         if let Some(clear_failure) = &clear_failure {
             clear_failure();
-        }
-
-        if clear_failure.is_some() {
-            wait(
-                || {
-                    pipeline
-                        .input_endpoint_status("test_input1")
-                        .ok()
-                        .and_then(|s| s.health)
-                        .is_some_and(|h| {
-                            matches!(
-                                h.status,
-                                feldera_types::adapter_stats::ConnectorHealthStatus::Healthy
-                            )
-                        })
-                },
-                20_000,
-            )
-            .expect("timeout waiting for input connector health to become healthy");
+            wait_input_endpoint_healthy(&pipeline);
         }
 
         if suspend {
@@ -2829,46 +2755,62 @@ pub(super) async fn test_follow(
         }
 
         // Test the waterline tracking mechanism.
-        wait(
-                || {
-                    if let Some(version) = pipeline_completed_version(&pipeline) {
-                        let expected = if test_end_version {
-                            min(input_table.version().unwrap() as i64, end_version)
-                        } else {
-                            input_table.version().unwrap() as i64
-                        };
-                        debug!("pipeline completed version {version}, expected {expected}, waterlines: {:?}", pipeline.status().input_status().values().next().unwrap().watermarks.debug());
-                        version == expected
-                    } else {
-                        debug!("pipeline completed version: None");
-                        false
-                    }
-                },
-                COMPLETED_VERSION_TIMEOUT_MS,
-            )
-            .unwrap();
+        wait("the pipeline to reach the latest version of the table", || {
+            if let Some(version) = pipeline_completed_version(&pipeline) {
+                let expected = if test_end_version {
+                    min(input_table.version().unwrap() as i64, end_version)
+                } else {
+                    input_table.version().unwrap() as i64
+                };
+                debug!(
+                    "pipeline completed version {version}, expected {expected}, waterlines: {:?}",
+                    pipeline
+                        .status()
+                        .input_status()
+                        .values()
+                        .next()
+                        .unwrap()
+                        .watermarks
+                        .debug()
+                );
+                version == expected
+            } else {
+                debug!("pipeline completed version: None");
+                false
+            }
+        })
+        .unwrap();
 
         // A connector that resumed after its snapshot is following the log (issue 7747).
         if suspend && !test_end_version {
-            wait_for_delta_connector_phase(&pipeline, 1, 20_000).await;
+            wait_for_delta_connector_phase(&pipeline, 1);
         }
 
-        // Wait a bit to make sure the pipeline doesn't process data beyond end_version.
-        if test_end_version && input_table.version().unwrap() as i64 > end_version {
-            sleep(Duration::from_millis(1000)).await;
+        // The connector stops at end_version, so nothing beyond it can arrive any more.
+        if test_end_version && input_table.version().unwrap() as i64 >= end_version {
+            wait_for_delta_input_to_close(&pipeline);
+            assert!(delta_last_ingested_version(&pipeline).is_none_or(|v| v <= end_version));
         }
 
-        // Use timeout of 0: once the pipeline indicates that the completed_version
-        // reached the expected version (see above check), the output table should be up-to-date.
-        wait_for_output_records(
-            &mut output_table,
-            relation,
-            &expected_output,
-            &datafusion,
-            if suspend { 200_000 } else { 0 },
-            inject_failure.is_some(),
-        )
-        .await;
+        let dedup = inject_failure.is_some();
+        if suspend {
+            wait_for_output_records(
+                &mut output_table,
+                relation,
+                &expected_output,
+                &datafusion,
+                dedup,
+            )
+            .await;
+        } else {
+            // The pipeline has completed the expected version (see above check), so the output
+            // table is up-to-date.
+            assert_zset_eq(
+                &output_rows(&output_table, relation, &datafusion, dedup).await,
+                &rows_zset(relation, &expected_output),
+                "the delta table",
+            );
+        }
     }
 
     // If the table has reached the end_version, make sure the eoi status survives the suspend.
@@ -3053,20 +2995,7 @@ pub(super) async fn test_cdc(
         // Perform the first suspend while the table is empty to test that the delta lake connector
         // can successfully suspend when reading an empty table.
         if suspend {
-            println!("start suspend");
-            let (sender, mut receiver) = mpsc::channel(1);
-            read_pipeline.start_suspend(Box::new(move |result| sender.try_send(result).unwrap()));
-
-            // Suspend should not succeed, because of the barrier.
-            timeout(Duration::from_secs(100), receiver.recv())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            println!("pipeline suspended");
-
-            read_pipeline.stop().unwrap();
-            println!("pipeline stopped");
+            suspend_pipeline(read_pipeline).await;
 
             let table_uri_clone = table_uri.to_string();
             let input_config_clone: HashMap<String, Value> = input_config.clone();
@@ -5191,15 +5120,17 @@ fn transaction_phase(pipeline: &Controller, endpoint: &str) -> Option<ExternalTr
         .map(|connector| connector.phase)
 }
 
-/// Regression test for #7746: a paused reader must not keep its reader permit.
+/// A paused reader must not keep its reader permit.
 ///
-/// With one permit:
+/// With one permit, which the test hands from reader to reader:
 ///
 /// 1. A transaction that the API opens stays open while the connectors read.
-/// 2. `heavy` votes to commit, then reads a large file and pauses in the middle of it,
-///    because the controller does not drain a connector that has voted.
-/// 3. `light` joined the transaction with the first file of a commit and needs the permit
-///    for the next file. If `heavy` keeps the permit, the transaction never commits.
+/// 2. `light` joins the transaction with the first file of a commit, needs the permit for the
+///    next file, and is paused.
+/// 3. `heavy` has voted to commit. It reads a large file and pauses in the middle of it, because
+///    the controller does not drain a connector that has voted.
+///
+/// If a paused reader keeps the permit, the transaction never commits.
 #[engine_test(requires(Storage))]
 pub fn catchup_paused_reader_holds_permit_test(engine: &dyn PipelineTestEngine) {
     paused_reader_holds_permit(engine, "catchup");
@@ -5211,6 +5142,27 @@ pub fn always_paused_reader_holds_permit_test(engine: &dyn PipelineTestEngine) {
     paused_reader_holds_permit(engine, "always");
 }
 
+/// Lends the only reader `permit` to one waiting reader after the other until `is_done`, and
+/// returns it. Fails if a reader keeps the permit.
+async fn lend_reader_permit_until(
+    mut permit: SemaphorePermit<'static>,
+    is_done: impl Fn() -> bool,
+) -> SemaphorePermit<'static> {
+    completes("the readers to use and release the permit", async {
+        while !is_done() {
+            let mut next_turn = pin!(DELTA_READER_SEMAPHORE.acquire());
+            // The semaphore is fair: this place in the queue comes before the second turn of a
+            // reader.
+            assert!(next_turn.as_mut().now_or_never().is_none());
+            drop(permit);
+            tokio::task::yield_now().await;
+            permit = next_turn.await.unwrap();
+        }
+        permit
+    })
+    .await
+}
+
 fn paused_reader_holds_permit(engine: &dyn PipelineTestEngine, transaction_mode: &str) {
     run_async_on(4, async {
         const HEAVY: &str = "heavy";
@@ -5218,10 +5170,8 @@ fn paused_reader_holds_permit(engine: &dyn PipelineTestEngine, transaction_mode:
         // Far more rows than the batches in flight between the scan and the buffer, so
         // that `heavy` sees its pause in the middle of the file.
         const HEAVY_FILE_ROWS: i64 = 500_000;
-        // Enough rows that `light` still reads them when `heavy` gets the permit.
-        const LIGHT_ROWS: i64 = 1_000_000;
-        const STEP_TIMEOUT_MS: u64 = 300_000;
-        const COMMIT_TIMEOUT_MS: u64 = 60_000;
+        // Enough rows for several files.
+        const LIGHT_ROWS: i64 = 50_000;
         const PHASE: &str = "input_connector_delta_phase";
         const LAST_INGESTED: &str = "input_connector_delta_last_ingested_version";
         const CATCHUP_TARGET: &str = "input_connector_delta_catchup_target_version";
@@ -5289,11 +5239,10 @@ fn paused_reader_holds_permit(engine: &dyn PipelineTestEngine, transaction_mode:
         };
         pipeline.start();
         for endpoint in [HEAVY, LIGHT] {
-            wait(
-                || delta_endpoint_gauge(&pipeline, endpoint, PHASE) == 1.0,
-                STEP_TIMEOUT_MS,
-            )
-            .unwrap_or_else(|_| panic!("{endpoint} did not start to follow its table"));
+            wait(&format!("{endpoint} to start to follow its table"), || {
+                delta_endpoint_gauge(&pipeline, endpoint, PHASE) == 1.0
+            })
+            .unwrap();
         }
 
         // 1. Open a transaction from the API, so that it stays open while the connectors read.
@@ -5301,11 +5250,10 @@ fn paused_reader_holds_permit(engine: &dyn PipelineTestEngine, transaction_mode:
 
         // 2. `heavy` reads one row and votes to commit it.
         heavy = append_basic_rows(heavy, 0, 1, false).await;
-        wait(
-            || transaction_phase(&pipeline, HEAVY) == Some(ExternalTransactionPhase::Committed),
-            STEP_TIMEOUT_MS,
-        )
-        .expect("heavy did not vote to commit");
+        wait("heavy to vote to commit", || {
+            transaction_phase(&pipeline, HEAVY) == Some(ExternalTransactionPhase::Committed)
+        })
+        .unwrap();
 
         // 3. Write the next commits while both connectors are paused.
         pipeline.pause_input_endpoint(HEAVY).unwrap();
@@ -5315,49 +5263,38 @@ fn paused_reader_holds_permit(engine: &dyn PipelineTestEngine, transaction_mode:
         // after each file.
         let light = append_basic_rows(light, 2_000_000_000, LIGHT_ROWS, true).await;
         let light_target = light.version().unwrap() as i64;
-        assert!(light.get_file_uris().unwrap().count() > 10);
+        assert!(light.get_file_uris().unwrap().count() > 2);
 
-        // 4. `light` joins the transaction with its first file, and holds the only permit
-        //    while it reads it.
+        // 4. `light` joins the transaction with its first file, and is paused before it reads
+        //    the others.
+        let metrics = |endpoint| pipeline.input_endpoint_status(endpoint).unwrap().metrics;
+        let permit = DELTA_READER_SEMAPHORE.acquire().await.unwrap();
         pipeline.start_input_endpoint(LIGHT).unwrap();
-        wait(
-            || transaction_phase(&pipeline, LIGHT) == Some(ExternalTransactionPhase::Started),
-            STEP_TIMEOUT_MS,
-        )
-        .expect("light did not join the transaction");
+        let permit = lend_reader_permit_until(permit, || metrics(LIGHT).total_records > 0).await;
+        wait("light to join the transaction", || {
+            transaction_phase(&pipeline, LIGHT) == Some(ExternalTransactionPhase::Started)
+        })
+        .unwrap();
+        pause_delta_input(&pipeline, LIGHT);
 
-        // 5. `heavy` waits for the permit and gets it between two of `light`'s files. Its
-        //    buffer then fills, and the controller does not drain it, because `heavy` has
-        //    voted to commit.
+        // 5. The buffer of `heavy` fills, and the controller does not drain it, because `heavy`
+        //    has voted to commit.
         pipeline.start_input_endpoint(HEAVY).unwrap();
-        wait(
-            || {
-                pipeline
-                    .input_endpoint_status(HEAVY)
-                    .is_ok_and(|status| status.metrics.buffered_records > 0)
-            },
-            STEP_TIMEOUT_MS,
-        )
-        .expect("heavy did not read its second commit");
+        let permit = lend_reader_permit_until(permit, || metrics(HEAVY).buffered_records > 0).await;
         let light_last = delta_endpoint_gauge(&pipeline, LIGHT, LAST_INGESTED) as i64;
-        assert!(
-            light_last < light_target,
-            "light read all its files before heavy got the permit, so the case did not set \
-             up the deadlock; raise LIGHT_ROWS"
-        );
+        assert!(light_last < light_target, "light did not pause");
 
         // 6. The transaction can commit only after `light` reads its other files, which
         //    needs the permit.
+        drop(permit);
+        pipeline.start_input_endpoint(LIGHT).unwrap();
         pipeline
             .start_commit_transaction(TransactionToCommit::Open)
             .unwrap();
-        let committed = wait(
-            || {
-                pipeline.api_status(false).global_metrics.transaction_id != transaction_id
-                    && delta_endpoint_gauge(&pipeline, LIGHT, LAST_INGESTED) as i64 == light_target
-            },
-            COMMIT_TIMEOUT_MS,
-        )
+        let committed = wait("the transaction to commit with the light table", || {
+            pipeline.api_status(false).global_metrics.transaction_id != transaction_id
+                && delta_endpoint_gauge(&pipeline, LIGHT, LAST_INGESTED) as i64 == light_target
+        })
         .is_ok();
 
         let state = [HEAVY, LIGHT]
@@ -5382,8 +5319,7 @@ fn paused_reader_holds_permit(engine: &dyn PipelineTestEngine, transaction_mode:
         assert!(errors.is_empty(), "connector errors: {errors:?}");
         assert!(
             committed,
-            "transaction {transaction_id} did not commit within {COMMIT_TIMEOUT_MS} ms; \
-             light needs version {light_target}:\n{state}"
+            "transaction {transaction_id} did not commit; light needs version {light_target}:\n{state}"
         );
     })
 }
@@ -5582,7 +5518,7 @@ fn visit_checkpointed_snapshot_timestamps(
     found
 }
 
-/// Suspends an ordered snapshot after its first slice and resumes it, wrapping
+/// Suspends an ordered snapshot that cannot read its last file and resumes it, wrapping
 /// the checkpointed resume point first if `legacy_checkpoint`.
 async fn run_ordered_snapshot_resume_test(
     engine: &dyn PipelineTestEngine,
@@ -5592,6 +5528,8 @@ async fn run_ordered_snapshot_resume_test(
 
     // One row per day and a 10-day lateness give 60 slices.
     const ROWS: i64 = 600;
+    /// The rows of the slices before the last file.
+    const READABLE_ROWS: usize = 300;
     const DAY_MS: i64 = 86_400_000;
     const JAN_1_2024_MS: i64 = 1_704_067_200_000;
 
@@ -5610,8 +5548,15 @@ async fn run_ordered_snapshot_resume_test(
             record
         })
         .collect();
-    let table = create_table_from_arrow(&table_uri, &arrow_schema, &[]).await;
-    write_data_to_table(table, &relation(), &data).await;
+    let mut table = create_table_from_arrow(&table_uri, &arrow_schema, &[]).await;
+    table = write_data_to_table(table, &relation(), &data[..READABLE_ROWS]).await;
+    let readable_files = sorted_data_files(table_dir.path());
+    write_data_to_table(table, &relation(), &data[READABLE_ROWS..]).await;
+    let last_file = sorted_data_files(table_dir.path())
+        .into_iter()
+        .find(|file| !readable_files.contains(file))
+        .unwrap();
+    let restore = hide_file(table_dir.path(), &last_file);
 
     // One transaction per slice, so a checkpoint lands on a slice boundary.
     let config = json!({
@@ -5640,15 +5585,13 @@ async fn run_ordered_snapshot_resume_test(
 
     // Wait until the circuit has taken in a slice, not just the reader.
     let pipeline = start().await;
-    wait(
-        || {
-            completed_frontier_metadata(&pipeline)
-                .is_some_and(|metadata| metadata["snapshot_timestamp"].is_string())
-        },
-        20_000,
-    )
-    .expect("timeout waiting for the first snapshot slice");
+    wait("the first snapshot slice", || {
+        completed_frontier_metadata(&pipeline)
+            .is_some_and(|metadata| metadata["snapshot_timestamp"].is_string())
+    })
+    .unwrap();
     suspend_pipeline(pipeline).await;
+    restore();
     let found = visit_checkpointed_snapshot_timestamps(storage_dir.path(), &mut |ts| {
         assert!(
             !ts.starts_with("timestamp '"),
@@ -5664,9 +5607,14 @@ async fn run_ordered_snapshot_resume_test(
     let output = SqlIdentifier::from("test_output1");
     wait_or_connector_error(&pipeline, &output, &lateness_relation(), &data, &errors).await;
 
+    // The rows of the last slice can reach the output before the metric counts them.
+    let last_rows = (ROWS as usize - READABLE_ROWS) as u64;
+    let _ = wait("the last rows of the snapshot", || {
+        snapshot_records(&pipeline) >= last_rows
+    });
     let resumed = snapshot_records(&pipeline);
     assert!(
-        resumed > 0 && resumed < ROWS as u64,
+        (last_rows..ROWS as u64).contains(&resumed),
         "the resumed run must read only the rows after the checkpoint, read {resumed} of {ROWS}"
     );
     pipeline.stop().unwrap();
@@ -6622,7 +6570,7 @@ async fn run_change_feed_transaction_burst(
     wait_or_connector_error(&pipeline, &output, &basic_relation(), &initial, &errors).await;
 
     // Pause, so the three commits below become one backlog.
-    pause_delta_input(&pipeline);
+    pause_delta_input(&pipeline, DELTA_TEST_INPUT_ENDPOINT);
     let transactions_before = delta_follow_transaction_starts(&pipeline);
 
     // Three commits, two of which record change data and one of which does not.
@@ -7342,29 +7290,6 @@ pub fn change_feed_skip_unused_columns_test(engine: &dyn PipelineTestEngine) {
     })
 }
 
-/// [`wait_for_records_materialized`], but report a connector error as soon as
-/// one arrives rather than waiting out the materialization timeout.
-pub(super) async fn wait_or_connector_error(
-    pipeline: &Controller,
-    table: &SqlIdentifier,
-    relation: &Relation,
-    expected_output: &[Value],
-    errors: &Arc<Mutex<Vec<String>>>,
-) {
-    let wait = wait_for_records_materialized(pipeline, table, relation, expected_output);
-    tokio::pin!(wait);
-    loop {
-        tokio::select! {
-            _ = &mut wait => return,
-            _ = sleep(Duration::from_millis(250)) => {
-                if let Some(error) = errors.lock().unwrap().first() {
-                    panic!("connector reported an error: {error}");
-                }
-            }
-        }
-    }
-}
-
 /// A follow read with `filter` `x > 100` on a DOUBLE column keeps a NaN row
 /// in a file whose max is 50, because Parquet and the Delta log leave NaN out
 /// of a column's min and max (#8086).
@@ -7960,7 +7885,7 @@ pub fn foreign_variant_test(engine: &dyn PipelineTestEngine) {
             &output_file.path().display().to_string(),
         );
         pipeline.start();
-        wait(|| pipeline.pipeline_complete(), 60_000).expect("timeout ingesting the snapshot");
+        wait("the snapshot", || pipeline.pipeline_complete()).unwrap();
         pipeline.stop().unwrap();
 
         assert_eq!(
@@ -8152,7 +8077,7 @@ fn read_id_mapped_table_counting(
         &output_file.path().display().to_string(),
     );
     pipeline.start();
-    wait(|| pipeline.pipeline_complete(), 60_000).expect("timeout ingesting the table");
+    wait("the ingest of the table", || pipeline.pipeline_complete()).unwrap();
     *change_data_commits =
         delta_connector_counter(&pipeline, "input_connector_delta_commits_from_change_data");
     pipeline.stop().unwrap();
@@ -9465,7 +9390,7 @@ pub fn snapshot_id_mapped_reordered_nested_fields_test(engine: &dyn PipelineTest
                 &output_file.path().display().to_string(),
             );
             pipeline.start();
-            wait(|| pipeline.pipeline_complete(), 60_000).expect("timeout ingesting the table");
+            wait("the ingest of the table", || pipeline.pipeline_complete()).unwrap();
             pipeline.stop().unwrap();
             distinct(&file_zset(&uniform_relation(), &output_file))
         }
@@ -9611,7 +9536,7 @@ pub fn snapshot_out_of_range_date_stats_test(engine: &dyn PipelineTestEngine) {
                 &output_path,
             );
             pipeline.start();
-            wait(|| pipeline.pipeline_complete(), 60_000).expect("timeout ingesting the table");
+            wait("the ingest of the table", || pipeline.pipeline_complete()).unwrap();
             pipeline.stop().unwrap();
             distinct(&file_zset(&relation(), &output_file))
         });
@@ -9795,9 +9720,10 @@ fn delta_table_deletion_vector_scan_without_blocking_pool_test() {
         forget(runtime);
     });
 
-    let rows = rx
-        .recv_timeout(Duration::from_secs(120))
-        .expect("scan planning wedged: the deletion vectors exhausted the blocking pool");
+    let rows = recv(
+        "the scan, unless the deletion vectors exhausted the blocking pool",
+        &rx,
+    );
     assert_eq!(
         rows,
         FILES * (ROWS_PER_FILE as usize - 1),
@@ -9855,7 +9781,7 @@ pub fn snapshot_unlisted_reader_feature_test(engine: &dyn PipelineTestEngine) {
                 &output_path,
             );
             pipeline.start();
-            wait(|| pipeline.pipeline_complete(), 60_000).expect("timeout ingesting the table");
+            wait("the ingest of the table", || pipeline.pipeline_complete()).unwrap();
             pipeline.stop().unwrap();
             distinct(&file_zset(&relation(), &output_file))
         });
@@ -10310,22 +10236,14 @@ pub fn variant_shredding_turned_on_while_following_test(engine: &dyn PipelineTes
             pipeline.start();
 
             stamp_protocol_features(&table_path, &["variantType", "variantShredding"]);
-            wait(
-                || {
-                    errors
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|e| e.contains("variantShredding"))
-                },
-                60_000,
-            )
-            .unwrap_or_else(|_| {
-                panic!(
-                    "expected a VARIANT shredding error, got {:?}",
-                    errors.lock().unwrap()
-                )
-            });
+            wait("a VARIANT shredding error", || {
+                errors
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.contains("variantShredding"))
+            })
+            .unwrap_or_else(|timeout| panic!("{timeout}; got {:?}", errors.lock().unwrap()));
             pipeline.stop().unwrap();
         });
     })
@@ -10716,14 +10634,11 @@ async fn suspend_mid_snapshot(
     .await
     .unwrap();
     pipeline.start();
-    wait(
-        || {
-            completed_frontier_metadata(&pipeline)
-                .is_some_and(|metadata| metadata["snapshot_last_file"] == json!(files[hidden - 1]))
-        },
-        20_000,
-    )
-    .expect("timeout waiting for the groups before the hidden file");
+    wait("the groups before the hidden file", || {
+        completed_frontier_metadata(&pipeline)
+            .is_some_and(|metadata| metadata["snapshot_last_file"] == json!(files[hidden - 1]))
+    })
+    .unwrap();
     assert!(
         completed_frontier_metadata(&pipeline).unwrap()["version"].is_null(),
         "a snapshot between groups must not report its version as processed"
@@ -10769,18 +10684,17 @@ pub fn snapshot_chunks_ingested_at_test(engine: &dyn PipelineTestEngine) {
                 .and_then(|s| s.watermarks.completed_watermark())
         };
         pipeline.start();
-        wait(
-            || {
-                completed_frontier_metadata(&pipeline)
-                    .is_some_and(|metadata| metadata["snapshot_last_file"] == json!(files[2]))
-            },
-            20_000,
-        )
-        .expect("timeout waiting for the groups before the hidden file");
+        wait("the groups before the hidden file", || {
+            completed_frontier_metadata(&pipeline)
+                .is_some_and(|metadata| metadata["snapshot_last_file"] == json!(files[2]))
+        })
+        .unwrap();
         let between_groups = frontier(&pipeline).unwrap().ingested_at;
         restore();
-        wait(|| pipeline_completed_version(&pipeline).is_some(), 60_000)
-            .expect("timeout waiting for the snapshot to complete");
+        wait("the snapshot to complete", || {
+            pipeline_completed_version(&pipeline).is_some()
+        })
+        .unwrap();
         assert_eq!(
             frontier(&pipeline).unwrap().ingested_at,
             between_groups,
@@ -10993,7 +10907,7 @@ pub fn snapshot_chunk_resume_after_vacuum_test(engine: &dyn PipelineTestEngine) 
         .await
         .unwrap();
         pipeline.start();
-        wait_input_endpoint_unhealthy(&pipeline, 20_000);
+        wait_input_endpoint_unhealthy(&pipeline);
         let output = SqlIdentifier::from("test_output1");
         let read = materialized_rows(&pipeline, &output, &relation()).await;
         let (_, weights) = read.to_batch().unwrap();
@@ -11003,17 +10917,18 @@ pub fn snapshot_chunk_resume_after_vacuum_test(engine: &dyn PipelineTestEngine) 
         );
         assert_eq!(row_count(&read), hidden as i64 * ROWS_PER_FILE);
         // The reader retries the missing files. It must not skip them.
-        let completed = wait(
-            || {
-                delta_connector_phase(&pipeline) == 2
-                    || pipeline
-                        .input_endpoint_status(DELTA_TEST_INPUT_ENDPOINT)
-                        .is_ok_and(|status| status.metrics.end_of_input)
-            },
-            3_000,
-        );
+        let is_complete = || {
+            delta_connector_phase(&pipeline) == 2
+                || pipeline
+                    .input_endpoint_status(DELTA_TEST_INPUT_ENDPOINT)
+                    .is_ok_and(|status| status.metrics.end_of_input)
+        };
+        wait("the connector to read the missing files again", || {
+            is_complete() || failed_read_attempts(&pipeline) >= Some(2)
+        })
+        .unwrap();
         assert!(
-            completed.is_err(),
+            !is_complete(),
             "the connector must not report the snapshot complete"
         );
         pipeline.stop().unwrap();
@@ -11278,9 +11193,10 @@ pub fn snapshot_chunk_resume_then_follow_test(engine: &dyn PipelineTestEngine) {
             .to_batch()
             .unwrap();
         assert!(weights.iter().all(|weight| *weight == 1));
-        assert_eq!(
-            delta_connector_counter(&pipeline, "input_connector_delta_snapshot_records_total"),
+        assert_delta_snapshot_records(
+            &pipeline,
             (FILES - hidden as i64) as u64 * ROWS_PER_FILE as u64,
+            "the resumed run must read only the files after the checkpoint",
         );
 
         // A commit while the pipeline runs.

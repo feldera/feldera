@@ -663,7 +663,7 @@ pub mod tests {
     use arrow::array::{Array, ArrayRef, AsArray, Int64Array, RecordBatch, UInt32Array};
     use arrow::compute::{cast, concat_batches, sort_to_indices, take_record_batch};
     use arrow::datatypes::Int64Type;
-    use feldera_adapterlib::test::{ConnectorTestEngine, Updates};
+    use feldera_adapterlib::test::{ConnectorTestEngine, Updates, recv, wait};
     use feldera_iceberg::test_support::{
         ErrorKind, Failure, Faults, FlakyCatalog, PrimitiveType, TestWarehouse,
     };
@@ -672,9 +672,8 @@ pub mod tests {
     use feldera_types::program_schema::{ColumnType, Field};
     use proptest::strategy::{Strategy, ValueTree};
     use proptest::test_runner::TestRunner;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::collections::BTreeMap;
-    use std::time::Instant;
 
     /// View with a column of every SQL type.
     pub fn value_relation() -> Relation {
@@ -756,7 +755,7 @@ pub mod tests {
         let reader = endpoint.open(&collection.input_handle(), None).unwrap();
         std::fs::remove_dir_all(TOKIO.block_on(warehouse.data_dir("t"))).unwrap();
         reader.extend();
-        let (fatal, text) = receive.recv_timeout(Duration::from_secs(30)).unwrap();
+        let (fatal, text) = recv("the error of the reader", &receive);
         assert!(
             fatal && text.contains("error retrieving initial snapshot"),
             "{text}"
@@ -892,102 +891,58 @@ pub mod tests {
         .unwrap();
         let table = TOKIO.block_on(warehouse.table("t"));
 
+        let read_to_end = |relation: &Relation, settings: Value, resume: Option<Value>| {
+            let mut transport = json!({"metadata_location": table.metadata_location().unwrap(),
+                "mode": "snapshot", "max_retries": 0});
+            transport
+                .as_object_mut()
+                .unwrap()
+                .extend(settings.as_object().unwrap().clone());
+            let consumer = MockInputConsumer::new();
+            consumer.on_error(Some(Box::new(|_, error| panic!("{error}"))));
+            let pipeline = serde_json::from_value(json!({"workers": 1})).unwrap();
+            let endpoint = crate::integrated::create_integrated_input_endpoint(
+                "test_input",
+                &serde_json::from_value(
+                    json!({"transport": {"name": "iceberg_input", "config": transport}}),
+                )
+                .unwrap(),
+                &pipeline,
+                create_runtime_env(&pipeline).unwrap(),
+                Box::new(consumer.clone()),
+                None,
+                Arc::new(SecretRedactor::new()),
+            )
+            .unwrap();
+            let collection = engine
+                .input_collection(relation, &Default::default())
+                .unwrap();
+            let reader = endpoint.open(&collection.input_handle(), resume).unwrap();
+            reader.extend();
+            wait("the end of input", || consumer.state().eoi).unwrap();
+        };
+
         // A `timestamp_column` needs a lateness.
-        let input_relation = crate::test::iceberg::lateness_relation();
-        let consumer = MockInputConsumer::new();
-        consumer.on_error(Some(Box::new(|_, error| panic!("{error}"))));
-        let config = serde_json::from_value(json!({"transport": {"name": "iceberg_input",
-            "config": {"metadata_location": table.metadata_location().unwrap(), "mode": "snapshot",
-                "timestamp_column": "ts", "snapshot_filter": "ts >= '2136-01-01 00:00:00'",
-                "max_retries": 0}
-        }}))
-        .unwrap();
-        let pipeline = serde_json::from_value(json!({"workers": 1})).unwrap();
-        let endpoint = crate::integrated::create_integrated_input_endpoint(
-            "test_input",
-            &config,
-            &pipeline,
-            create_runtime_env(&pipeline).unwrap(),
-            Box::new(consumer.clone()),
+        read_to_end(
+            &crate::test::iceberg::lateness_relation(),
+            json!({"timestamp_column": "ts", "snapshot_filter": "ts >= '2136-01-01 00:00:00'"}),
             None,
-            Arc::new(SecretRedactor::new()),
-        )
-        .unwrap();
-        let collection = engine
-            .input_collection(&input_relation, &Default::default())
-            .unwrap();
-        let reader = endpoint.open(&collection.input_handle(), None).unwrap();
-        reader.extend();
-        let start = Instant::now();
-        while !consumer.state().eoi {
-            assert!(start.elapsed() < Duration::from_secs(60), "no end of input");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-
+        );
         // The same filter in a read in groups of data files.
-        let consumer = MockInputConsumer::new();
-        consumer.on_error(Some(Box::new(|_, error| panic!("{error}"))));
-        let config = serde_json::from_value(json!({"transport": {"name": "iceberg_input",
-            "config": {"metadata_location": table.metadata_location().unwrap(), "mode": "snapshot",
-                "snapshot_filter": "ts >= '2136-01-01 00:00:00'", "snapshot_chunk_size": "1",
-                "max_retries": 0}
-        }}))
-        .unwrap();
-        let endpoint = crate::integrated::create_integrated_input_endpoint(
-            "test_input",
-            &config,
-            &pipeline,
-            create_runtime_env(&pipeline).unwrap(),
-            Box::new(consumer.clone()),
+        read_to_end(
+            &relation,
+            json!({"snapshot_filter": "ts >= '2136-01-01 00:00:00'", "snapshot_chunk_size": "1"}),
             None,
-            Arc::new(SecretRedactor::new()),
-        )
-        .unwrap();
-        let collection = engine
-            .input_collection(&relation, &Default::default())
-            .unwrap();
-        let reader = endpoint.open(&collection.input_handle(), None).unwrap();
-        reader.extend();
-        let start = Instant::now();
-        while !consumer.state().eoi {
-            assert!(start.elapsed() < Duration::from_secs(60), "no end of input");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-
+        );
         // A resume after a group: the saved data file path can hold a partition value.
-        let consumer = MockInputConsumer::new();
-        consumer.on_error(Some(Box::new(|_, error| panic!("{error}"))));
-        let config = serde_json::from_value(json!({"transport": {"name": "iceberg_input",
-            "config": {"metadata_location": table.metadata_location().unwrap(), "mode": "snapshot",
-                "snapshot_chunk_size": "1", "max_retries": 0}
-        }}))
-        .unwrap();
-        let endpoint = crate::integrated::create_integrated_input_endpoint(
-            "test_input",
-            &config,
-            &pipeline,
-            create_runtime_env(&pipeline).unwrap(),
-            Box::new(consumer.clone()),
-            None,
-            Arc::new(SecretRedactor::new()),
-        )
-        .unwrap();
-        let collection = engine
-            .input_collection(&relation, &Default::default())
-            .unwrap();
-        let resume = json!({
-            "snapshot_id": table.metadata().current_snapshot_id().unwrap(), "eoi": false,
-            "snapshot_last_task": {"path": format!("{}/data/ts={MARKER}/x.parquet", table.metadata().location()), "start": 0},
-        });
-        let reader = endpoint
-            .open(&collection.input_handle(), Some(resume))
-            .unwrap();
-        reader.extend();
-        let start = Instant::now();
-        while !consumer.state().eoi {
-            assert!(start.elapsed() < Duration::from_secs(60), "no end of input");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        read_to_end(
+            &relation,
+            json!({"snapshot_chunk_size": "1"}),
+            Some(json!({
+                "snapshot_id": table.metadata().current_snapshot_id().unwrap(), "eoi": false,
+                "snapshot_last_task": {"path": format!("{}/data/ts={MARKER}/x.parquet", table.metadata().location()), "start": 0},
+            })),
+        );
     }
 
     /// The index of [`value_relation`] on `bigint`.
@@ -1624,21 +1579,20 @@ pub mod tests {
             ..Faults::default()
         };
         let shutdown = CancellationToken::new();
-        let (mut endpoint, catalog) =
-            endpoint_with(&warehouse, 1, true, None, faults, shutdown.clone());
+        let (mut endpoint, _) = endpoint_with(&warehouse, 1, true, None, faults, shutdown.clone());
 
-        // Cancel during the backoff after the first failed commit.
-        let canceller = std::thread::spawn(move || {
-            let start = Instant::now();
-            while catalog.faults.lock().unwrap().commits.len() == 1000
-                && start.elapsed() < std::time::Duration::from_secs(30)
-            {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            shutdown.cancel();
-        });
-        let error = encode(&mut endpoint, inserts(engine, &sample_rows(2))).unwrap_err();
-        canceller.join().unwrap();
+        let inner = endpoint.inner.clone();
+        let batch = inserts(engine, &sample_rows(2));
+        let (done, encoded) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(encode(&mut endpoint, batch)).unwrap());
+
+        // The writer reports its health before the backoff of the first retry.
+        wait("a retry of the commit", || {
+            !inner.health_log.lock().unwrap().is_empty()
+        })
+        .unwrap();
+        shutdown.cancel();
+        let error = recv("the end of the retries", &encoded).unwrap_err();
 
         assert!(error.to_string().contains("shutting down"), "{error}");
         assert_eq!(changes(&warehouse), []);

@@ -114,7 +114,7 @@ def test_events(pipeline_name):
     TEST_CLIENT._wait_for_compilation(pipeline_name, None)
     pipeline.start(bootstrap_policy=BootstrapPolicy.ALLOW)
     pipeline.input_json("t1", [{"c1": 1}], wait=False)
-    pipeline.wait_for_status(PipelineStatus.STOPPED, timeout=60)
+    pipeline.wait_for_status(PipelineStatus.STOPPED)
     assert pipeline.deployment_error()["error_code"] == "RuntimeError.WorkerPanic"
     pipeline.dismiss_error()
 

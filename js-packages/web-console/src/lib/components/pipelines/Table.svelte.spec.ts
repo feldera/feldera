@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
 import { useLayoutSettings } from '#lib/compositions/layout/useLayoutSettings.svelte.ts'
+import { nextFrames } from '#lib/functions/vitest/eventLoop.ts'
 import type { PipelineThumb } from '#lib/services/pipelineManager.ts'
 import { permissionsOf } from '#lib/services/rbac.ts'
 
@@ -366,7 +367,7 @@ describe('Table — sticky header', () => {
     expect(container.scrollHeight).toBeGreaterThan(container.clientHeight)
 
     container.scrollTop = container.scrollHeight
-    await new Promise((painted) => requestAnimationFrame(() => requestAnimationFrame(painted)))
+    await nextFrames(2)
 
     const viewport = container.getBoundingClientRect()
     const firstRow = document.querySelector('tbody tr')!.getBoundingClientRect()
@@ -467,22 +468,19 @@ describe('Table — status filter', () => {
 
 describe('Table — teardown', () => {
   it('leaves no timer that writes to the table after unmount', async () => {
-    const errors: string[] = []
-    const recordError = (event: ErrorEvent) => errors.push(event.message)
-    window.addEventListener('error', recordError)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
     try {
       const { rerender, unmount } = mountTable()
       await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
 
-      // New rows go through `TableHandler.setRows`, and unmounting straight after
-      // leaves any timer it scheduled to fire on a destroyed table.
+      // New rows go through `TableHandler.setRows`. A timer that it schedules would write to a
+      // destroyed table.
       await rerender({ pipelines: [...pipelines, thumb('echo')], selectedPipelines: [] })
-      unmount()
-      await new Promise((resolve) => setTimeout(resolve, 20))
+      await unmount()
 
-      expect(errors).toEqual([])
+      expect(() => vi.runOnlyPendingTimers()).not.toThrow()
     } finally {
-      window.removeEventListener('error', recordError)
+      vi.useRealTimers()
     }
   })
 })
@@ -783,8 +781,6 @@ describe('Table — row link', () => {
 })
 
 describe('Table — tags', () => {
-  // The browser is slow while the other test files run. Thus, the screenshot can take longer.
-  const screenshotOptions = { timeout: 15_000 }
   const longTag = 'thisisaveryverylongtagspectacularlylongtagi|ef4444'
 
   // Makes the screenshot stable: a fixed viewport, the theme of `src/app.html`, a fixed
@@ -834,6 +830,6 @@ describe('Table — tags', () => {
 
     await expect
       .element(page.elementLocator(container))
-      .toMatchScreenshot('tags-cut-to-column-width', screenshotOptions)
+      .toMatchScreenshot('tags-cut-to-column-width')
   })
 })

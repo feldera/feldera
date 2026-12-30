@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
+import { nextFrames } from '#lib/functions/vitest/eventLoop.ts'
 import { permissionsOf } from '#lib/services/rbac.ts'
 
 vi.mock('$app/state', () => ({
@@ -17,8 +18,6 @@ vi.mock('#lib/compositions/pipelines/usePipelineList.svelte.ts', () => ({
 }))
 
 import PipelineVersion from './PipelineVersion.svelte'
-
-const REPOSITION_WAIT_MS = 200
 
 describe('PipelineVersion.svelte', () => {
   it('keeps the open update popover next to the version when the update replaces the chip', async () => {
@@ -41,8 +40,8 @@ describe('PipelineVersion.svelte', () => {
     ;(button.element() as HTMLButtonElement).click()
     await rerender({ ...props, runtimeVersion: '1.2.3' })
     await expect.element(button.element().querySelector('svg')!).toBeVisible()
-    // Gives the popover time to reposition. A poll would pass before it moves.
-    await new Promise((resolve) => setTimeout(resolve, REPOSITION_WAIT_MS))
+    // The popover observes its size and its anchor, and repositions in the frames after a change.
+    await nextFrames(4)
 
     expect(popover.getBoundingClientRect().top).toBeGreaterThan(300)
   })

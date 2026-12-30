@@ -61,9 +61,19 @@ const PIPELINE_DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
 /// Type alias shorthand for the pipelines state the runner manager maintains and interacts with.
 type PipelinesState = BTreeMap<PipelineId, (JoinHandle<()>, Arc<Notify>, Sender<FollowRequest>)>;
 
-/// How long the logs endpoint gives the logs thread to report a resuming follower's
-/// position. Set below `RunnerInteraction::RUNNER_HTTP_REQUEST_TIMEOUT` so the API server
-/// receives a response head rather than a timeout.
+/// What the logs endpoint works with.
+#[derive(Clone)]
+struct LogsState {
+    pipelines: Arc<Mutex<PipelinesState>>,
+
+    /// How long the logs endpoint gives the logs thread to report a resuming follower's
+    /// position.
+    resume_position_timeout: Duration,
+}
+
+/// The [`LogsState::resume_position_timeout`] of the runner. Set below
+/// `RunnerInteraction::RUNNER_HTTP_REQUEST_TIMEOUT` so the API server receives a response
+/// head rather than a timeout.
 const RESUME_POSITION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Decides whether `caller` may send a `method` request for `path` to the runner server:
@@ -193,7 +203,7 @@ fn apply_resume_position(
 /// Retrieves as a stream the logs of a particular pipeline identified by its identifier.
 #[get("/logs/{pipeline_id}")]
 async fn get_logs(
-    data: web::Data<Arc<Mutex<PipelinesState>>>,
+    state: web::Data<LogsState>,
     query: web::Query<LogsQuery>,
     path: web::Path<String>,
 ) -> Result<impl Responder, ManagerError> {
@@ -219,7 +229,7 @@ async fn get_logs(
     // Take a handle to the logs thread and release the pipelines lock before waiting on it.
     // The reconciliation loop takes the same lock, so holding it across the wait below would
     // stall pipeline discovery for as long as the logs thread takes to answer.
-    let follow_request_sender = match data.lock().await.get(&pipeline_id) {
+    let follow_request_sender = match state.pipelines.lock().await.get(&pipeline_id) {
         None => return Ok(HttpResponse::NotFound().finish()),
         Some((_, _, follow_request_sender)) => follow_request_sender.clone(),
     };
@@ -242,7 +252,7 @@ async fn get_logs(
             if resolves_position {
                 apply_resume_position(
                     &mut builder,
-                    resume_position(&mut receiver, RESUME_POSITION_TIMEOUT).await,
+                    resume_position(&mut receiver, state.resume_position_timeout).await,
                 )?;
             }
             Ok(builder.streaming(logs_stream(receiver, emit_end_notice).await))
@@ -335,7 +345,10 @@ pub async fn runner_main<E: PipelineExecutor + 'static>(
 
     // Setup HTTP(S) server
     let data_healthz = web::Data::new(DbProbe::new(db.clone()).await);
-    let data_logs = web::Data::new(pipelines.clone());
+    let data_logs = web::Data::new(LogsState {
+        pipelines: pipelines.clone(),
+        resume_position_timeout: RESUME_POSITION_TIMEOUT,
+    });
     let require_client_certificates = common_config.require_client_certificates;
     let data_db = web::Data::new(db.clone());
     let data_config = web::Data::new(config.clone());
@@ -570,22 +583,23 @@ async fn reconcile<E: PipelineExecutor + 'static>(
 mod test {
     use super::{
         FollowMode, FollowRequest, FollowerMessage, LOGS_EPOCH_HEADER, LOGS_GAP_HEADER,
-        LOGS_SEQ_HEADER, LogMessage, PipelineId, PipelinesState, RESUME_POSITION_TIMEOUT,
+        LOGS_SEQ_HEADER, LogMessage, LogsState, PipelineId, RESUME_POSITION_TIMEOUT,
         ResumePosition, apply_resume_position, expected_states, get_logs,
         is_runner_request_allowed, logs_stream, resume_position,
     };
     use crate::db::types::resources_status::ResourcesDesiredStatus;
     use crate::db::types::storage::StorageStatus;
     use crate::runner::pipeline_logs::start_thread_pipeline_logs;
+    use crate::test_server::{test_client, test_server_config, test_timeout};
     use actix_web::http::{Method, StatusCode};
     use actix_web::{App, test as actix_test, web};
     use actix_web::{HttpResponse, HttpResponseBuilder, ResponseError};
     use feldera_mtls::Caller;
+    use feldera_test::completes;
     use feldera_types::deployment::DeploymentState::{Current, NotFound};
     use futures_util::StreamExt;
     use std::collections::BTreeMap;
     use std::sync::Arc;
-    use std::time::Duration;
     use tokio::spawn;
     use tokio::sync::mpsc::{Receiver, Sender, channel};
     use tokio::sync::{Mutex, Notify, oneshot};
@@ -661,7 +675,7 @@ mod test {
     /// A logs thread wired into the state the endpoint reads, preloaded with lines.
     struct LogsFixture {
         pipeline_id: PipelineId,
-        pipelines: Arc<Mutex<PipelinesState>>,
+        state: LogsState,
         epoch: Uuid,
         terminate: oneshot::Sender<()>,
         logs_sender: Sender<LogMessage>,
@@ -692,9 +706,8 @@ mod test {
     }
 
     async fn recv(receiver: &mut Receiver<FollowerMessage>) -> FollowerMessage {
-        tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv())
+        completes("a follower message", receiver.recv())
             .await
-            .expect("timed out waiting for a follower message")
             .expect("follower channel was closed")
     }
 
@@ -743,7 +756,10 @@ mod test {
         );
         LogsFixture {
             pipeline_id,
-            pipelines: Arc::new(Mutex::new(pipelines)),
+            state: LogsState {
+                pipelines: Arc::new(Mutex::new(pipelines)),
+                resume_position_timeout: test_timeout(),
+            },
             epoch,
             terminate,
             logs_sender,
@@ -762,7 +778,7 @@ mod test {
     ) -> (StatusCode, Option<(Uuid, u64, u64)>, String) {
         let app = actix_test::init_service(
             App::new()
-                .app_data(web::Data::new(fixture.pipelines.clone()))
+                .app_data(web::Data::new(fixture.state.clone()))
                 .service(get_logs),
         )
         .await;
@@ -842,21 +858,20 @@ mod test {
     async fn position_headers_arrive_before_any_log_line() {
         crate::ensure_default_crypto_provider(); // awc's connector wants one installed.
         let fixture = logs_fixture(&["one"]).await;
-        let pipelines = fixture.pipelines.clone();
-        let server = ::actix_test::start(move || {
+        let state = fixture.state.clone();
+        let server = ::actix_test::start_with(test_server_config(), move || {
             App::new()
-                .app_data(web::Data::new(pipelines.clone()))
+                .app_data(web::Data::new(state.clone()))
                 .service(get_logs)
         });
 
         // Sequence 1 is the opening line and "one" holds 2, so this caller is level with
         // the stream and no line follows the head.
-        let response = awc::Client::new()
+        let response = test_client(None)
             .get(server.url(&format!(
                 "/logs/{}?cursor={}:2",
                 fixture.pipeline_id, fixture.epoch
             )))
-            .timeout(std::time::Duration::from_secs(10))
             .send()
             .await
             .expect("no response head arrived");
@@ -906,7 +921,7 @@ mod test {
         let fixture = logs_fixture(&["old runtime line"]).await;
         let app = actix_test::init_service(
             App::new()
-                .app_data(web::Data::new(fixture.pipelines.clone()))
+                .app_data(web::Data::new(fixture.state.clone()))
                 .service(get_logs),
         )
         .await;
@@ -944,7 +959,7 @@ mod test {
         let fixture = logs_fixture(&["one", "two"]).await;
         let app = actix_test::init_service(
             App::new()
-                .app_data(web::Data::new(fixture.pipelines.clone()))
+                .app_data(web::Data::new(fixture.state.clone()))
                 .service(get_logs),
         )
         .await;
@@ -955,12 +970,11 @@ mod test {
         assert_eq!(response.status(), StatusCode::OK);
 
         // The fixture stays open, so only the snapshot itself can end this body.
-        let body = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+        let body = completes(
+            "the end of the body after the buffer",
             actix_test::read_body(response),
         )
-        .await
-        .expect("the body did not end after the buffer");
+        .await;
         let body = std::str::from_utf8(&body).expect("body is not UTF-8");
         let lines: Vec<&str> = body.lines().collect();
         assert!(
@@ -984,12 +998,12 @@ mod test {
     /// A logs thread that never reports a position costs the caller a retry. An unbounded
     /// wait would hold the request until the API server's proxy timeout reported the runner
     /// as unreachable.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn resume_position_gives_up_on_a_silent_thread() {
         // The sender is held, so the channel stays open and nothing is ever sent on it.
         let (_sender, mut receiver) = channel::<FollowerMessage>(1);
         assert_eq!(
-            resume_position(&mut receiver, Duration::from_millis(10)).await,
+            resume_position(&mut receiver, RESUME_POSITION_TIMEOUT).await,
             ResumePosition::TimedOut
         );
     }
@@ -1053,7 +1067,7 @@ mod test {
             .await
             .expect("follower is gone");
         assert_eq!(
-            resume_position(&mut receiver, RESUME_POSITION_TIMEOUT).await,
+            resume_position(&mut receiver, test_timeout()).await,
             ResumePosition::Reported(epoch, 7, 2)
         );
     }
@@ -1068,7 +1082,7 @@ mod test {
             .await
             .expect("follower is gone");
         assert_eq!(
-            resume_position(&mut receiver, RESUME_POSITION_TIMEOUT).await,
+            resume_position(&mut receiver, test_timeout()).await,
             ResumePosition::NoFollower
         );
     }
@@ -1088,14 +1102,14 @@ mod test {
             pipeline_id,
             (spawn(async {}), Arc::new(Notify::new()), follow_sender),
         );
-        let pipelines = Arc::new(Mutex::new(pipelines));
+        let state = LogsState {
+            pipelines: Arc::new(Mutex::new(pipelines)),
+            resume_position_timeout: test_timeout(),
+        };
 
-        let app = actix_test::init_service(
-            App::new()
-                .app_data(web::Data::new(pipelines))
-                .service(get_logs),
-        )
-        .await;
+        let app =
+            actix_test::init_service(App::new().app_data(web::Data::new(state)).service(get_logs))
+                .await;
         let response = actix_test::call_service(
             &app,
             actix_test::TestRequest::get()

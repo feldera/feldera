@@ -3,8 +3,6 @@ import { page } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
 import ChangeStream, { type ChangeStreamData } from './ChangeStream.svelte'
 
-const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
-
 const since = new Date(2026, 11, 8, 13, 40, 12)
 const sinceText = `Changes since ${since.toLocaleTimeString()}.`
 
@@ -54,11 +52,13 @@ describe('ChangeStream.svelte', () => {
     } as any)
     const scroll = screen.getByTestId('box-changestream-scroll').element()
 
-    // Mounting scrolls to the bottom over two animation frames, so scroll up only after them
-    await nextFrame()
-    await nextFrame()
-    scroll.scrollTop = 0
-    await expect.element(page.getByText('Receiving live data.')).not.toBeInTheDocument()
+    // Mounting scrolls to the bottom in later frames, so scroll up until the view stays there
+    await expect
+      .poll(() => {
+        scroll.scrollTop = 0
+        return target.textContent
+      })
+      .not.toContain('Receiving live data.')
     expect(onScrollPausedChange).toHaveBeenLastCalledWith(true)
 
     scroll.scrollTop = scroll.scrollHeight

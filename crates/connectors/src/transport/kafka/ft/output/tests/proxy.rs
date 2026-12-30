@@ -3,10 +3,9 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 const FETCH: i16 = 1;
 const METADATA: i16 = 3;
@@ -14,22 +13,69 @@ const FIND_COORDINATOR: i16 = 10;
 const API_VERSIONS: i16 = 18;
 const END_TXN: i16 = 26;
 
+/// What the test asks of the proxy.
+#[derive(Default)]
+struct Control {
+    is_offline: bool,
+    is_stopped: bool,
+    holds_commits: bool,
+    /// Both ends of each open connection.
+    sockets: Vec<TcpStream>,
+}
+
+impl Control {
+    fn is_serving(&self) -> bool {
+        !self.is_offline && !self.is_stopped
+    }
+}
+
 #[derive(Default)]
 struct State {
-    offline: AtomicBool,
-    stopped: AtomicBool,
-    hold_commit: AtomicBool,
+    control: Mutex<Control>,
+    /// Notified when `control` changes.
+    control_changed: Condvar,
     held_commits: AtomicUsize,
     fetches: AtomicUsize,
     passed_end_txn_errors: AtomicUsize,
-    sockets: Mutex<Vec<TcpStream>>,
 }
 
 impl State {
-    fn disconnect(&self) {
-        for socket in self.sockets.lock().unwrap().drain(..) {
-            let _ = socket.shutdown(Shutdown::Both);
+    fn update(&self, change: impl FnOnce(&mut Control)) {
+        let mut control = self.control.lock().unwrap();
+        change(&mut control);
+        if !control.is_serving() {
+            for socket in control.sockets.drain(..) {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
         }
+        self.control_changed.notify_all();
+    }
+
+    /// Connects `client` to `upstream` and forwards between the two in a thread, or drops
+    /// `client` if the proxy is offline.
+    fn serve(
+        self: &Arc<Self>,
+        mut client: TcpStream,
+        upstream: &str,
+        port: u16,
+    ) -> Option<JoinHandle<()>> {
+        let mut control = self.control.lock().unwrap();
+        if !control.is_serving() {
+            return None;
+        }
+        let mut broker = TcpStream::connect(upstream).unwrap();
+        client.set_nodelay(true).unwrap();
+        broker.set_nodelay(true).unwrap();
+        control.sockets.push(client.try_clone().unwrap());
+        control.sockets.push(broker.try_clone().unwrap());
+        let state = self.clone();
+        Some(thread::spawn(move || {
+            // Disconnects are intentional. Protocol parsing panics
+            // propagate through the joins at teardown.
+            let _ = forward(&mut client, &mut broker, port, &state);
+            let _ = client.shutdown(Shutdown::Both);
+            let _ = broker.shutdown(Shutdown::Both);
+        }))
     }
 }
 
@@ -47,51 +93,20 @@ impl BrokerProxy {
             format!("{upstream}:9092")
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let state = Arc::new(State::default());
         let serving = state.clone();
         let handle = thread::spawn(move || {
             let mut connections = Vec::new();
-            while !serving.stopped.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((client, _)) => {
-                        if serving.offline.load(Ordering::Acquire) {
-                            continue;
-                        }
-                        let broker = TcpStream::connect(&upstream).unwrap();
-                        // Accepted sockets inherit O_NONBLOCK on macOS.
-                        client.set_nonblocking(false).unwrap();
-                        client.set_nodelay(true).unwrap();
-                        broker.set_nodelay(true).unwrap();
-                        {
-                            let mut sockets = serving.sockets.lock().unwrap();
-                            if serving.offline.load(Ordering::Acquire)
-                                || serving.stopped.load(Ordering::Acquire)
-                            {
-                                continue;
-                            }
-                            sockets.push(client.try_clone().unwrap());
-                            sockets.push(broker.try_clone().unwrap());
-                        }
-                        let serving = serving.clone();
-                        connections.push(thread::spawn(move || {
-                            // Disconnects are intentional. Protocol parsing panics
-                            // propagate through the joins at teardown.
-                            let mut client = client;
-                            let mut broker = broker;
-                            let _ = forward(&mut client, &mut broker, address.port(), &serving);
-                            let _ = client.shutdown(Shutdown::Both);
-                            let _ = broker.shutdown(Shutdown::Both);
-                        }));
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("accepting a Kafka test connection: {error}"),
+            loop {
+                let (client, _) = listener
+                    .accept()
+                    .unwrap_or_else(|error| panic!("accepting a Kafka test connection: {error}"));
+                if serving.control.lock().unwrap().is_stopped {
+                    break;
                 }
+                connections.extend(serving.serve(client, &upstream, address.port()));
             }
-            serving.disconnect();
             for connection in connections {
                 connection.join().unwrap();
             }
@@ -104,16 +119,15 @@ impl BrokerProxy {
     }
 
     pub fn disconnect(&self) {
-        self.state.offline.store(true, Ordering::Release);
-        self.state.disconnect();
+        self.state.update(|control| control.is_offline = true);
     }
 
     pub fn reconnect(&self) {
-        self.state.offline.store(false, Ordering::Release);
+        self.state.update(|control| control.is_offline = false);
     }
 
     pub fn hold_commit(&self, hold: bool) {
-        self.state.hold_commit.store(hold, Ordering::Release);
+        self.state.update(|control| control.holds_commits = hold);
     }
 
     pub fn held_commits(&self) -> usize {
@@ -133,8 +147,9 @@ impl BrokerProxy {
 
 impl Drop for BrokerProxy {
     fn drop(&mut self) {
-        self.state.stopped.store(true, Ordering::Release);
-        self.state.disconnect();
+        self.state.update(|control| control.is_stopped = true);
+        // The listener sees the stop once it accepts a connection.
+        let _wake = TcpStream::connect(&self.address);
         let result = self.listener.take().unwrap().join();
         if !thread::panicking() {
             result.unwrap();
@@ -201,7 +216,7 @@ fn forward(
                     redirect(&mut response, offset + 4, port); // node id
                 }
             }
-            END_TXN if state.hold_commit.load(Ordering::Acquire) => {
+            END_TXN if state.control.lock().unwrap().holds_commits => {
                 let error = end_txn_error(&response, version);
                 if error != 0 {
                     // The broker did not end the transaction. Let the client
@@ -215,12 +230,10 @@ fn forward(
                 // still be writing the commit markers to the data partitions.
                 // Hold only the reply so the client cannot know the outcome.
                 state.held_commits.fetch_add(1, Ordering::Release);
-                while state.hold_commit.load(Ordering::Acquire)
-                    && !state.offline.load(Ordering::Acquire)
-                    && !state.stopped.load(Ordering::Acquire)
-                {
-                    thread::sleep(Duration::from_millis(10));
-                }
+                let control = state.control.lock().unwrap();
+                let _released = state.control_changed.wait_while(control, |control| {
+                    control.holds_commits && control.is_serving()
+                });
             }
             _ => {}
         }

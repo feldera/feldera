@@ -38,9 +38,9 @@ test runs on the same platform and object store:
   next scenario of the process takes it over (:class:`SyncPipeline`).
 
 No step depends on how fast the platform or the object store is: every wait
-ends on the condition that the scenario needs, and the limits of the waits
-(``STATE_TIMEOUT_S`` and the others) only bound a failure. To check that, run
-the tests with ``FELDERA_TEST_SYNC_FLAGS="--bwlimit 30k"``, which makes every
+ends on the condition that the scenario needs, and the limit of the waits
+(``tests.wait.WAIT_LIMIT_S``) only bounds a failure. To check that, run the
+tests with ``FELDERA_TEST_SYNC_FLAGS="--bwlimit 30k"``, which makes every
 transfer slow.
 
 Nor does a step depend on the platform that runs the pipelines. Platforms
@@ -85,7 +85,8 @@ from feldera.testutils import (
     unique_pipeline_name,
 )
 from tests import TEST_CLIENT
-from tests.utils import ObjectStore, wait_for_condition
+from tests.utils import ObjectStore
+from tests.wait import WAIT_LIMIT_S, wait_for_condition, wait_for_wall_clock
 
 LOGGER = logging.getLogger(__name__)
 
@@ -179,20 +180,6 @@ _NOTABLE = re.compile(r"\b(WARN|ERROR)\b|panic|rclone|sync", re.IGNORECASE)
 # how many characters of each line.
 _LOG_EXCERPT_LINES = 40
 _LOG_EXCERPT_WIDTH = 1000
-
-# How long the harness waits for the effect of a step. A wait ends as soon as
-# the effect shows, so a long limit costs time only in a test that fails. The
-# limits allow for a loaded CI cluster, where a step that takes a second on a
-# developer's machine can take a minute.
-#
-# The views of the pipeline equal the ledger.
-STATE_TIMEOUT_S = 120.0
-# The pipeline makes a checkpoint, or pushes one, by itself.
-SYNC_TIMEOUT_S = 180.0
-# A standby pipeline completes a pull, or becomes active.
-STANDBY_TIMEOUT_S = 300.0
-# The object store accepts a request of the harness.
-STORE_TIMEOUT_S = 60.0
 
 # A `checkpoint_interval` so long that the pipeline makes no checkpoint by
 # itself during a test.
@@ -602,6 +589,12 @@ class SyncBucket:
         )
 
 
+def wall_clock_s() -> float:
+    """The time now, for comparison with the times that the pipeline writes into its
+    checkpoints and that the object store checks in a signature."""
+    return time.time()  # noqa: TID251  a clock that the product reads, too
+
+
 def _s3_request(store: ObjectStore, method: str, path: str, body: bytes = b"") -> None:
     """Writes or deletes one object of an S3-compatible store with a signed
     request (AWS Signature Version 4, path-style addressing).
@@ -613,27 +606,29 @@ def _s3_request(store: ObjectStore, method: str, path: str, body: bytes = b"") -
 
     Both requests give the same result however often they are sent, so a
     request that the store did not answer, or answered with a server error,
-    is sent again until `STORE_TIMEOUT_S` is over.
+    is sent again.
 
     :param store: the store, with its endpoint, region and static keys.
     :param method: `PUT` or `DELETE`.
     :param path: `<bucket>/<key>` of the object.
     :param body: the contents to write, for `PUT`.
     """
-    deadline = time.monotonic() + STORE_TIMEOUT_S
-    while True:
+
+    def accepted() -> bool:
         try:
             response = _s3_send(store, method, path, body)
-            outcome = f"{response.status_code} {response.text[:300]}"
-            if response.status_code in (200, 204):
-                return
-            transient = response.status_code in (429, 500, 502, 503, 504)
         except (requests.ConnectionError, requests.Timeout) as error:
             outcome = f"{type(error).__name__}: {error}"
-            transient = True
-        assert transient and time.monotonic() < deadline, f"{method} {path}: {outcome}"
+        else:
+            if response.status_code in (200, 204):
+                return True
+            outcome = f"{response.status_code} {response.text[:300]}"
+            transient = response.status_code in (429, 500, 502, 503, 504)
+            assert transient, f"{method} {path}: {outcome}"
         LOGGER.warning("%s %s: %s; sending the request again", method, path, outcome)
-        time.sleep(1.0)
+        return False
+
+    wait_for_condition(f"the object store accepts {method} {path}", accepted)
 
 
 def _s3_send(
@@ -645,7 +640,7 @@ def _s3_send(
     """
     endpoint = urlparse(store.endpoint)
     uri = "/" + quote(path, safe="/-_.~")
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.fromtimestamp(wall_clock_s(), datetime.timezone.utc)
     amz_date = now.strftime("%Y%m%dT%H%M%SZ")
     date = now.strftime("%Y%m%d")
     payload_hash = hashlib.sha256(body).hexdigest()
@@ -1182,9 +1177,9 @@ class SyncPipeline:
             " before the stop, or clear the storage after it."
         )
 
-    def activate(self, timeout_s: float = STANDBY_TIMEOUT_S) -> None:
+    def activate(self) -> None:
         self._log("activate")
-        self.pipeline.activate(timeout_s=timeout_s)
+        self.pipeline.activate()
         self._expect_status(PipelineStatus.RUNNING)
 
     def _expect_status(self, expected: PipelineStatus) -> None:
@@ -1202,7 +1197,7 @@ class SyncPipeline:
             return status == expected
 
         try:
-            wait_for_condition(f"status {expected}", as_expected, 60.0, 1.0)
+            wait_for_condition(f"status {expected}", as_expected)
         except TimeoutError:
             raise AssertionError(
                 f"{self.role}: the status is {status}, expected {expected}"
@@ -1249,9 +1244,7 @@ class SyncPipeline:
             lines = list(itertools.islice(stream, count))
             return lines, stream.cursor()
 
-    def wait_for_standby_pull(
-        self, after: Optional[str] = None, timeout_s: float = STANDBY_TIMEOUT_S
-    ) -> None:
+    def wait_for_standby_pull(self, after: Optional[str] = None) -> None:
         """Blocks until the standby pipeline completes a pull.
 
         A standby pipeline has no controller, so its log is the only place
@@ -1271,17 +1264,15 @@ class SyncPipeline:
             return any(_PULLED in line for line in lines)
 
         try:
-            wait_for_condition(
-                "the standby pipeline completes a pull", pulled, timeout_s, 1.0
-            )
+            wait_for_condition("the standby pipeline completes a pull", pulled)
         except TimeoutError:
             tail = "\n  ".join(list(self.pipeline.logs(follow=False))[-15:])
             raise AssertionError(
-                f"{self.role}: no checkpoint pull in {timeout_s}s; the log ends"
+                f"{self.role}: no checkpoint pull in {WAIT_LIMIT_S:.0f}s; the log ends"
                 f" with:\n  {tail}"
             ) from None
 
-    def downloads(self, timeout_s: float = STATE_TIMEOUT_S) -> list[DownloadLimits]:
+    def downloads(self) -> list[DownloadLimits]:
         """Returns the limits of the checkpoint downloads that the pipeline
         logged in this scenario, oldest first.
 
@@ -1290,7 +1281,6 @@ class SyncPipeline:
         host some time after the host wrote it, so this waits until the log
         holds a download of every host (see `hosts_without_download`).
 
-        :param timeout_s: how long to wait for the downloads.
         :return: the limits of at least one download of each host, each with
             the host that logged them.
         """
@@ -1307,12 +1297,10 @@ class SyncPipeline:
             wait_for_condition(
                 "every host logs the limits of its download",
                 every_host_logged,
-                timeout_s,
-                1.0,
             )
         except TimeoutError:
             raise AssertionError(
-                f"{self.role}: after {timeout_s}s the log holds no download of"
+                f"{self.role}: after {WAIT_LIMIT_S:.0f}s the log holds no download of"
                 f" hosts {hosts_without_download(found, hosts)} of {hosts}; it"
                 f" holds {found}"
             ) from None
@@ -1365,7 +1353,7 @@ class SyncPipeline:
         try:
             if standby:
                 self.pipeline.start_standby()
-                self.pipeline.activate(timeout_s=STANDBY_TIMEOUT_S)
+                self.pipeline.activate()
             else:
                 self.pipeline.start()
         except RuntimeError as error:
@@ -1462,9 +1450,7 @@ class SyncPipeline:
             for row in self.pipeline.query("SELECT * FROM by_grp")
         }
 
-    def verify(
-        self, ledger: Optional[Ledger] = None, timeout_s: float = STATE_TIMEOUT_S
-    ) -> None:
+    def verify(self, ledger: Optional[Ledger] = None) -> None:
         """Requires the state of the pipeline to equal the ledger.
 
         The views are polled, because a step's output can become visible to
@@ -1489,9 +1475,7 @@ class SyncPipeline:
             return got == expected
 
         try:
-            wait_for_condition(
-                "pipeline state equals the ledger", matches, timeout_s, 0.5
-            )
+            wait_for_condition("pipeline state equals the ledger", matches)
         except TimeoutError:
             raise AssertionError(
                 f"{self.role}: state differs from the ledger at round {ledger.round}:\n"
@@ -1527,9 +1511,7 @@ class SyncPipeline:
         # consecutive checkpoints at least a second apart so that what it
         # must collect does not depend on timing.
         if self.checkpoints:
-            wait = self.checkpoints[-1].created + 1.1 - time.time()
-            if wait > 0:
-                time.sleep(wait)
+            wait_for_wall_clock(self.checkpoints[-1].created + 1.1)
         self.pipeline.checkpoint(wait=True)
         self._unsaved_input = False
         listed = self.pipeline.checkpoints()
@@ -1540,15 +1522,13 @@ class SyncPipeline:
             uuids=frozenset(str(c.uuid) for c in listed if c.steps == newest.steps),
             ledger=self.ledger.copy(),
             gen_total=self.gen_total,
-            created=time.time(),
+            created=wall_clock_s(),
         )
         self.checkpoints.append(made)
         self._log(f"checkpoint {made.uuid} at round {self.ledger.round}")
         return made
 
-    def wait_for_automatic_checkpoint(
-        self, timeout_s: float = SYNC_TIMEOUT_S
-    ) -> Checkpoint:
+    def wait_for_automatic_checkpoint(self) -> Checkpoint:
         """Waits for a checkpoint that the pipeline made by itself and that
         covers all the input so far, and returns it.
 
@@ -1566,9 +1546,7 @@ class SyncPipeline:
             found = covering_checkpoint(listed, processed)
             return found is not None
 
-        wait_for_condition(
-            "an automatic checkpoint covers the input", covers_input, timeout_s, 0.5
-        )
+        wait_for_condition("an automatic checkpoint covers the input", covers_input)
         self._unsaved_input = False
         made = Checkpoint(
             uuid=str(found.uuid),
@@ -1578,15 +1556,13 @@ class SyncPipeline:
             uuids=frozenset(str(c.uuid) for c in listed if c.steps == found.steps),
             ledger=self.ledger.copy(),
             gen_total=self.gen_total,
-            created=time.time(),
+            created=wall_clock_s(),
         )
         self.checkpoints.append(made)
         self._log(f"automatic checkpoint {made.uuid} at round {self.ledger.round}")
         return made
 
-    def wait_for_automatic_push(
-        self, made: Checkpoint, timeout_s: float = SYNC_TIMEOUT_S
-    ) -> None:
+    def wait_for_automatic_push(self, made: Checkpoint) -> None:
         """Waits until the periodic push has pushed `made` or a later
         checkpoint."""
         status: dict = {}
@@ -1605,13 +1581,11 @@ class SyncPipeline:
             return any(UUID(u) >= first or steps.get(u, -1) >= made.steps for u in done)
 
         try:
-            wait_for_condition(
-                "the periodic push covers the checkpoint", pushed, timeout_s, 0.5
-            )
+            wait_for_condition("the periodic push covers the checkpoint", pushed)
         except TimeoutError:
             raise AssertionError(
                 f"{self.role}: no periodic push of {made.uuid} (step {made.steps})"
-                f" in {timeout_s}s; sync status: {status}"
+                f" in {WAIT_LIMIT_S:.0f}s; sync status: {status}"
             ) from None
         made.pushed = True
         self._log(f"periodic push covers {made.uuid}")
@@ -1624,7 +1598,7 @@ class SyncPipeline:
         :return: the checkpoint that was pushed.
         """
         before = self.bucket.audit()
-        started = time.time()
+        started = wall_clock_s()
         uuid = self.pipeline.sync_checkpoint(wait=True)
         made = self._checkpoint_for(uuid)
         made.pushed = True
@@ -1635,7 +1609,7 @@ class SyncPipeline:
             after.batches_of((made.uuids | {made.uuid}) & after.uuids())
         )
         if audit:
-            self.audit_after_push(made, after, started, time.time(), before)
+            self.audit_after_push(made, after, started, wall_clock_s(), before)
             # A push uploads the batch files that the newest checkpoint in
             # the bucket lacks, and no others. A pipeline that carries on from
             # that checkpoint therefore uploads only new files. A pipeline
@@ -1706,7 +1680,7 @@ class SyncPipeline:
                 uuids=frozenset({uuid}),
                 ledger=last.ledger.copy(),
                 gen_total=last.gen_total,
-                created=time.time(),
+                created=wall_clock_s(),
             )
             self.checkpoints.append(made)
             self._log(f"automatic checkpoint {uuid}, made after {last.uuid}")

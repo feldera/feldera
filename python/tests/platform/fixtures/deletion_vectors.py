@@ -7,7 +7,7 @@ compatible ``pyspark`` and ships ``configure_spark_with_delta_pip``, which
 auto-resolves the matching Delta JAR. Bare ``pyspark`` could write Delta too,
 but only by hardcoding the Delta Maven coordinate and Scala suffix and keeping
 them in lockstep with the pyspark version, which is fragile and no cheaper (the
-JARs download at runtime either way). ``tests.utils.ensure_delta_spark_fixture``
+JARs download at runtime either way). ``tests.delta_spark``
 invokes this file with::
 
     uv run --with "delta-spark>=4.2,<5" python deletion_vectors.py \\

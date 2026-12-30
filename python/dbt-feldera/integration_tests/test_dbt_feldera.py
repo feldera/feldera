@@ -22,13 +22,13 @@ import random
 import shutil
 import subprocess
 import sys
-import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 import pytest
 from docker_manager import PROJECT_NAME, DockerManager, Service
+from wait import WAIT_LIMIT_S, wait_for_condition
 
 logger = logging.getLogger(__name__)
 _ADAPTER_ROOT = str(Path(__file__).resolve().parent.parent)
@@ -46,13 +46,6 @@ EXPECTED_ROW_COUNTS = {
     "obt_sales": 5675,
 }
 
-# Test timeouts
-_DBT_COMMAND_TIMEOUT_SECONDS = 600
-_PIPELINE_IDLE_TIMEOUT_SECONDS = 120.0
-_PIPELINE_SHUTDOWN_TIMEOUT_SECONDS = 60
-_DUCKDB_TIMEOUT_SECONDS = 120
-_KAFKA_TOPIC_VERIFY_TIMEOUT_SECONDS = 120
-_KAFKA_TOPIC_VERIFY_POLL_SECONDS = 5
 
 # Valid FK references into seed dimension data for generating Kafka records.
 _VALID_PRODUCT_IDS = [776, 777, 778, 771, 772, 773, 774, 775]
@@ -89,7 +82,6 @@ def _run_dbt(
     project_dir: str,
     args: list,
     feldera_url: str = "http://localhost:8080",
-    timeout: int = _DBT_COMMAND_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess:
     """
     Run a dbt command in the given project directory.
@@ -97,7 +89,6 @@ def _run_dbt(
     :param project_dir: Path to the dbt project.
     :param args: dbt command arguments (e.g., ["debug", "--target", "local"]).
     :param feldera_url: The Feldera instance URL (passed via FELDERA_URL env).
-    :param timeout: Command timeout in seconds.
     :return: CompletedProcess result.
     """
     dbt_bin = _find_dbt_executable()
@@ -119,7 +110,7 @@ def _run_dbt(
         cwd=project_dir,
         capture_output=True,
         text=True,
-        timeout=timeout,
+        timeout=WAIT_LIMIT_S,
         env=env,
     )
 
@@ -154,7 +145,7 @@ def _produce_to_kafka(records: list[dict], topic: str, kafka_proxy_url: str) -> 
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=WAIT_LIMIT_S) as resp:
             body = json.loads(resp.read())
             errors = [o for o in body.get("offsets", []) if o.get("error")]
             if errors:
@@ -201,7 +192,7 @@ def _ensure_kafka_topic(topic: str, kafka_proxy_url: str) -> None:
             ],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=WAIT_LIMIT_S,
         )
         if result.returncode == 0:
             logger.info("Created Kafka topic '%s' via rpk", topic)
@@ -212,18 +203,19 @@ def _ensure_kafka_topic(topic: str, kafka_proxy_url: str) -> None:
     except Exception as exc:
         logger.warning("rpk topic create failed: %s", exc)
 
-    # Verify the topic exists via Kafka proxy
-    max_attempts = _KAFKA_TOPIC_VERIFY_TIMEOUT_SECONDS // _KAFKA_TOPIC_VERIFY_POLL_SECONDS
-    for attempt in range(max_attempts):
+    def topic_exists() -> bool:
         try:
-            with urllib.request.urlopen(f"{kafka_proxy_url}/topics", timeout=10) as resp:
-                topics = json.loads(resp.read())
-                if topic in topics:
-                    logger.info("Verified Kafka topic '%s' exists", topic)
-                    return
-        except Exception as exc:
-            logger.debug("Topic verification attempt %d failed: %s", attempt + 1, exc)
-        time.sleep(_KAFKA_TOPIC_VERIFY_POLL_SECONDS)
+            with urllib.request.urlopen(f"{kafka_proxy_url}/topics", timeout=30) as resp:
+                return topic in json.loads(resp.read())
+        except OSError as exc:
+            logger.debug("Kafka proxy does not answer: %s", exc)
+            return False
+
+    try:
+        wait_for_condition(f"Kafka topic '{topic}' exists", topic_exists)
+        return
+    except TimeoutError:
+        pass
 
     # Fetch container logs for diagnostics before raising.
     try:
@@ -232,9 +224,8 @@ def _ensure_kafka_topic(topic: str, kafka_proxy_url: str) -> None:
         container_logs = f"(failed to retrieve container logs: {exc})"
 
     logger.error(
-        "Failed to verify Kafka topic '%s' after %d attempts.\n--- Redpanda container logs (last 100 lines) ---\n%s",
+        "Failed to verify Kafka topic '%s'.\n--- Redpanda container logs (last 100 lines) ---\n%s",
         topic,
-        max_attempts,
         container_logs,
     )
     raise RuntimeError(
@@ -272,105 +263,31 @@ def _generate_sales_records(count: int, start_order_id: int = 99001) -> list[dic
     return records
 
 
-def _stop_feldera_pipeline(feldera_url: str, pipeline_name: str) -> None:
-    """
-    Stop a Feldera pipeline.
-
-    Uses a graceful stop (``force=False``) so a checkpoint is created
-    before the pipeline shuts down.
-
-    :param feldera_url: Base URL of the Feldera instance.
-    :param pipeline_name: Name of the pipeline to stop.
-    :raises TimeoutError: If the pipeline does not stop within 60 seconds.
-    """
-    from feldera.enums import PipelineStatus
+def _get_pipeline(feldera_url: str, pipeline_name: str):
     from feldera.pipeline import Pipeline as FelderaPipeline
     from feldera.rest.feldera_client import FelderaClient
 
-    client = FelderaClient(url=feldera_url)
-    try:
-        p = FelderaPipeline.get(pipeline_name, client)
-        p.stop(force=False)
-        p.wait_for_status(PipelineStatus.SHUTDOWN, timeout=_PIPELINE_SHUTDOWN_TIMEOUT_SECONDS)
-        logger.info("Pipeline '%s' is stopped", pipeline_name)
-    except Exception as exc:
-        logger.warning("Failed to stop pipeline '%s': %s", pipeline_name, exc)
+    return FelderaPipeline.get(pipeline_name, FelderaClient(url=feldera_url))
 
 
-def _wait_for_pipeline_idle(
-    feldera_url: str,
-    pipeline_name: str,
-    timeout_s: float = _PIPELINE_IDLE_TIMEOUT_SECONDS,
-    poll_interval_s: float = 0.5,
-) -> None:
+def _wait_until_delta_is_current(feldera_url: str, pipeline_name: str) -> None:
     """
-    Poll the pipeline until all currently buffered input has been processed.
+    Wait until the Delta tables hold the result of all input so far.
 
-    Takes a snapshot of ``total_input_records`` (which already includes all
-    data pushed by the preceding ``dbt`` command, since ``input_json`` is a
-    synchronous HTTP POST) and waits until ``total_processed_records``
-    catches up.  Returns as soon as the condition is met.
-
-    This intentionally avoids the two built-in SDK wait helpers:
-
-    * ``Pipeline.wait_for_idle()`` requires both counters to be
-      **unchanged** *and* **equal**.  Kafka connectors emit ~1 heartbeat
-      record per second, so both counters increment in lockstep and the
-      "unchanged" condition is never satisfied — causing a guaranteed
-      timeout.
-
-    * ``Pipeline.wait_for_completion()`` checks the ``pipeline_complete``
-      flag, which requires every input connector to signal end-of-input.
-      Streaming connectors like Kafka never do, so it blocks forever.
-
-    The snapshot approach sidesteps both issues: we capture the current
-    ``total_input_records`` (our processing target) and poll until
-    ``total_processed_records >= target``.  Kafka heartbeats that arrive
-    after the snapshot are irrelevant — we only need the seed data that
-    was already accepted to be fully processed.
+    A record counts as completed once every output connector has written the output that
+    derives from it. ``Pipeline.wait_for_completion()`` would block forever here, because
+    the Kafka connector never signals the end of its input.
 
     :param feldera_url: Base URL of the Feldera instance.
     :param pipeline_name: Name of the pipeline to poll.
-    :param timeout_s: Maximum time to wait before raising.
-    :param poll_interval_s: Seconds between polls.
-    :raises RuntimeError: If the pipeline does not catch up in time.
     """
-    from feldera.pipeline import Pipeline as FelderaPipeline
-    from feldera.rest.feldera_client import FelderaClient
-
-    client = FelderaClient(url=feldera_url)
-    p = FelderaPipeline.get(pipeline_name, client)
-
-    # Snapshot: all seed data has been accepted by the time dbt returns,
-    # so total_input_records is our processing target.
-    target = p.stats().global_metrics.total_input_records
-    logger.info(
-        "Waiting for pipeline '%s' to process %d input records",
-        pipeline_name,
-        target,
+    pipeline = _get_pipeline(feldera_url, pipeline_name)
+    # dbt pushes the seed data with synchronous requests, so it is all counted here.
+    target = pipeline.stats().global_metrics.total_input_records
+    wait_for_condition(
+        f"pipeline '{pipeline_name}' completes {target} records",
+        lambda: pipeline.stats().global_metrics.total_completed_records >= target,
     )
-
-    start = time.time()
-    while True:
-        metrics = p.stats().global_metrics
-        processed = metrics.total_processed_records
-        if processed >= target:
-            logger.info(
-                "Pipeline '%s' caught up: processed=%d >= target=%d (%.1fs)",
-                pipeline_name,
-                processed,
-                target,
-                time.time() - start,
-            )
-            return
-
-        if time.time() - start > timeout_s:
-            raise RuntimeError(
-                f"Pipeline '{pipeline_name}' did not finish processing "
-                f"within {timeout_s}s (processed={processed}, target={target})"
-            )
-
-        time.sleep(poll_interval_s)
 
 
 # ---------------------------------------------------------------------------
@@ -401,7 +318,7 @@ class TestDbtFelderaIntegration:
 
     def test_dbt_test(self, docker_feldera, dbt_project_dir):
         """Run data tests against materialized views."""
-        _wait_for_pipeline_idle(docker_feldera, "adventureworks")
+        _wait_until_delta_is_current(docker_feldera, "adventureworks")
         result = _run_dbt(dbt_project_dir, ["test", "--target", "local"], feldera_url=docker_feldera)
         assert result.returncode in (0, 1), f"dbt test failed:\n{result.stdout}\n{result.stderr}"
 
@@ -422,7 +339,7 @@ class TestDbtFelderaIntegration:
         )
         assert result.returncode == 0, f"dbt build --full-refresh failed:\n{result.stdout}\n{result.stderr}"
 
-        _wait_for_pipeline_idle(docker_feldera, "adventureworks")
+        _wait_until_delta_is_current(docker_feldera, "adventureworks")
 
     def test_delta_output_correctness(self, docker_feldera, dbt_project_dir, docker_duckdb):
         """
@@ -433,10 +350,7 @@ class TestDbtFelderaIntegration:
         the DuckDB sidecar to read the tables and assert net row counts
         (inserts minus deletes).
         """
-        _wait_for_pipeline_idle(docker_feldera, "adventureworks")
-
-        table_names = list(EXPECTED_ROW_COUNTS.keys())
-        docker_duckdb.wait_for_tables(table_names, timeout=_DUCKDB_TIMEOUT_SECONDS)
+        _wait_until_delta_is_current(docker_feldera, "adventureworks")
 
         errors = []
         for table_name, expected_count in EXPECTED_ROW_COUNTS.items():
@@ -466,7 +380,7 @@ class TestDbtFelderaIntegration:
         - Delta version increases (new commit with new Parquet files)
         - No existing Parquet files are removed (proves incremental write)
         """
-        docker_duckdb.wait_for_tables(["obt_sales", "fct_sales"], timeout=_DUCKDB_TIMEOUT_SECONDS)
+        _wait_until_delta_is_current(docker_feldera, "adventureworks")
 
         pre_obt_net = docker_duckdb.get_net_count("obt_sales")
         pre_fct_net = docker_duckdb.get_net_count("fct_sales")
@@ -485,19 +399,8 @@ class TestDbtFelderaIntegration:
         expected_fct_net = pre_fct_net + len(kafka_batch_1)
         expected_obt_net = pre_obt_net + len(kafka_batch_1)
 
-        actual_fct_net = docker_duckdb.wait_for_net_count(
-            "fct_sales", expected_fct_net, timeout=_DUCKDB_TIMEOUT_SECONDS
-        )
-        actual_obt_net = docker_duckdb.wait_for_net_count(
-            "obt_sales", expected_obt_net, timeout=_DUCKDB_TIMEOUT_SECONDS
-        )
-
-        assert actual_fct_net == expected_fct_net, (
-            f"fct_sales: expected {expected_fct_net} net rows, got {actual_fct_net}"
-        )
-        assert actual_obt_net == expected_obt_net, (
-            f"obt_sales: expected {expected_obt_net} net rows, got {actual_obt_net}"
-        )
+        docker_duckdb.wait_for_net_count("fct_sales", expected_fct_net)
+        docker_duckdb.wait_for_net_count("obt_sales", expected_obt_net)
 
         post_obt_files = docker_duckdb.list_parquet_files("obt_sales")
 
@@ -511,7 +414,7 @@ class TestDbtFelderaIntegration:
             "IVM auto-consume: obt_sales %d new Parquet files, net rows %d→%d (+%d from Kafka)",
             len(new_files),
             pre_obt_net,
-            actual_obt_net,
+            expected_obt_net,
             len(kafka_batch_1),
         )
 
@@ -529,6 +432,8 @@ class TestDbtFelderaIntegration:
         - Only new records appear in Delta output (offset preserved)
         - Delta writes are incremental (new files only)
         """
+        _wait_until_delta_is_current(docker_feldera, "adventureworks")
+
         pre_obt_net = docker_duckdb.get_net_count("obt_sales")
         pre_fct_net = docker_duckdb.get_net_count("fct_sales")
         pre_obt_files = docker_duckdb.list_parquet_files("obt_sales")
@@ -539,7 +444,8 @@ class TestDbtFelderaIntegration:
             pre_fct_net,
         )
 
-        _stop_feldera_pipeline(docker_feldera, "adventureworks")
+        # Without force, so the pipeline makes a checkpoint before it stops.
+        _get_pipeline(docker_feldera, "adventureworks").stop(force=False)
 
         kafka_batch_2 = _generate_sales_records(count=5, start_order_id=99201)
         _produce_to_kafka(kafka_batch_2, "sales_events", kafka_proxy_url)
@@ -555,19 +461,8 @@ class TestDbtFelderaIntegration:
         expected_fct_net = pre_fct_net + len(kafka_batch_2)
         expected_obt_net = pre_obt_net + len(kafka_batch_2)
 
-        actual_fct_net = docker_duckdb.wait_for_net_count(
-            "fct_sales", expected_fct_net, timeout=_DUCKDB_TIMEOUT_SECONDS
-        )
-        actual_obt_net = docker_duckdb.wait_for_net_count(
-            "obt_sales", expected_obt_net, timeout=_DUCKDB_TIMEOUT_SECONDS
-        )
-
-        assert actual_fct_net == expected_fct_net, (
-            f"fct_sales: expected {expected_fct_net} net rows, got {actual_fct_net}"
-        )
-        assert actual_obt_net == expected_obt_net, (
-            f"obt_sales: expected {expected_obt_net} net rows, got {actual_obt_net}"
-        )
+        docker_duckdb.wait_for_net_count("fct_sales", expected_fct_net)
+        docker_duckdb.wait_for_net_count("obt_sales", expected_obt_net)
 
         post_obt_files = docker_duckdb.list_parquet_files("obt_sales")
         assert pre_obt_files.issubset(post_obt_files), (
@@ -577,8 +472,8 @@ class TestDbtFelderaIntegration:
         logger.info(
             "IVM restart-resume: net rows obt=%d→%d, fct=%d→%d (+%d from Kafka after restart)",
             pre_obt_net,
-            actual_obt_net,
+            expected_obt_net,
             pre_fct_net,
-            actual_fct_net,
+            expected_fct_net,
             len(kafka_batch_2),
         )

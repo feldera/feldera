@@ -260,6 +260,11 @@ impl ClientContext for KafkaFtInputContext {
             .lock()
             .unwrap()
             .update(buffered_bytes(&statistics));
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let mut reports = STATISTICS_REPORTS.lock().unwrap();
+            *reports.entry(self.topic.clone()).or_default() += 1;
+        }
     }
 }
 
@@ -679,10 +684,9 @@ impl KafkaFtInputReaderInner {
             .assign(&assignment)
             .map_err(|error| self.refine_error(error).1)?;
         #[cfg(any(test, feature = "testing"))]
-        if DELAY_SPLIT.lock().unwrap().contains(topic) {
-            // Let librdkafka fetch into the main queue before the split.
-            thread::sleep(Duration::from_secs(2));
-        }
+        let mut fetched_before_split = self.fetch_before_split(topic);
+        #[cfg(not(any(test, feature = "testing")))]
+        let mut fetched_before_split = None;
 
         // Prepare to launch threads.
         let exit = Arc::new(AtomicBool::new(false));
@@ -749,7 +753,7 @@ impl KafkaFtInputReaderInner {
         // and splitting the partition queues.  But (presumably), after we
         // process initial messages that might go to the main queue, the rest
         // should go to the split queues.
-        while let Some(message) = self.poll_main() {
+        while let Some(message) = fetched_before_split.take().or_else(|| self.poll_main()) {
             match message {
                 Err(KafkaError::PartitionEOF(p)) if receivers.contains_key(&p) => {
                     receivers[&p].eof.store(true, Ordering::Relaxed);
@@ -762,10 +766,6 @@ impl KafkaFtInputReaderInner {
                     }
                 }
                 Ok(message) => {
-                    #[cfg(any(test, feature = "testing"))]
-                    {
-                        *DRAINED.lock().unwrap().entry(topic.clone()).or_default() += 1;
-                    }
                     let partition = message.partition();
                     let receiver = receivers.get_mut(&partition).ok_or_else(|| {
                         anyhow!("received message for nonexistent partition {partition}")
@@ -1256,6 +1256,30 @@ impl KafkaFtInputReaderInner {
             }
         }
     }
+
+    /// For testing purposes, if `topic` is in [SPLIT_AFTER_FETCH], waits until librdkafka
+    /// fetches messages into the main queue, takes the first one, and waits until an event
+    /// that is not a message is in front of the others (see [Self::poll_main]).
+    #[cfg(any(test, feature = "testing"))]
+    fn fetch_before_split(&self, topic: &str) -> Option<KafkaResult<BorrowedMessage<'_>>> {
+        use crate::test::wait;
+
+        if !SPLIT_AFTER_FETCH.lock().unwrap().contains(topic) {
+            return None;
+        }
+        let mut first = None;
+        wait("a message in the main queue", || {
+            first = self.kafka_consumer.poll(POLL_TIMEOUT);
+            matches!(first, Some(Ok(_)))
+        })
+        .unwrap();
+        let queue_len = main_queue_len(&self.kafka_consumer);
+        wait("an event in the main queue", || {
+            main_queue_len(&self.kafka_consumer) > queue_len
+        })
+        .unwrap();
+        first
+    }
 }
 
 /// Returns the number of events in the queue that [BaseConsumer::poll] reads
@@ -1590,16 +1614,15 @@ impl Metadata {
 #[cfg(any(test, feature = "testing"))]
 pub static BACKPRESSURE: Mutex<BTreeSet<(String, i32)>> = Mutex::new(BTreeSet::new());
 
-/// For testing purposes, topics whose readers wait between assigning their
-/// partitions and splitting their queues, so that messages reach the main
-/// queue.
+/// For testing purposes, topics whose readers split their partitions' queues
+/// only after messages have reached the main queue.
 #[cfg(any(test, feature = "testing"))]
-pub static DELAY_SPLIT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+pub static SPLIT_AFTER_FETCH: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
-/// For testing purposes, the number of messages drained from the main queue,
+/// For testing purposes, the number of statistics that librdkafka reported,
 /// per topic.
 #[cfg(any(test, feature = "testing"))]
-pub static DRAINED: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+pub static STATISTICS_REPORTS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
 
 #[cfg(any(test, feature = "testing"))]
 fn update_backpressure(topic: &str, partition: i32, has_backpressure: bool) {

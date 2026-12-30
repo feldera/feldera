@@ -1,6 +1,5 @@
 import json
 import re
-import time
 import uuid
 from contextlib import closing
 from http import HTTPStatus
@@ -12,6 +11,7 @@ import pytest
 from .helper import (
     create_pipeline,
     get,
+    pipeline_stats,
     post_no_body,
     http_request,
     api_url,
@@ -26,6 +26,7 @@ from .helper import (
 
 from tests import TEST_CLIENT
 
+from feldera import Pipeline
 from feldera.testutils import FELDERA_TEST_NUM_HOSTS
 from feldera.stats import PipelineStatistics
 from feldera.enums import PipelineStatus
@@ -244,25 +245,16 @@ def test_pipeline_stats(pipeline_name):
 
     resume_pipeline(pipeline_name)
 
-    # Wait for datagen completion
-    wait_for_condition(
-        "datagen ingests 5 rows into t1",
-        lambda: _adhoc_count(pipeline_name, "t1") == 5,
-        timeout_s=10.0,
-        poll_interval_s=1.0,
-    )
-    assert _adhoc_count(pipeline_name, "t1") == 5, "Did not ingest expected 5 rows"
+    # The pipeline is complete once it has processed and output the 5 rows of datagen.
+    Pipeline.get(pipeline_name, TEST_CLIENT).wait_for_completion()
 
-    # Wait for all the steps to be completed.
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        r_stats = get(api_url(f"/pipelines/{pipeline_name}/stats"))
-        assert r_stats.status_code == HTTPStatus.OK, (r_stats.status_code, r_stats.text)
-        stats = PipelineStatistics.from_dict(r_stats.json())
-        gm = stats.global_metrics
-        steps = gm.total_initiated_steps
-        if steps is not None and steps == gm.total_completed_steps:
-            break
+    def all_steps_completed() -> bool:
+        global_metrics = pipeline_stats(pipeline_name)["global_metrics"]
+        steps = global_metrics["total_initiated_steps"]
+        return steps is not None and steps == global_metrics["total_completed_steps"]
+
+    wait_for_condition("all steps are completed", all_steps_completed)
+    assert _adhoc_count(pipeline_name, "t1") == 5, "Did not ingest expected 5 rows"
 
     r_stats = get(api_url(f"/pipelines/{pipeline_name}/stats"))
     assert r_stats.status_code == HTTPStatus.OK, (r_stats.status_code, r_stats.text)
@@ -319,30 +311,19 @@ def test_pipeline_stats(pipeline_name):
     assert len(outputs) == 1
     out = outputs[0]
     assert out.config["stream"] == "v1"
-    assert out.metrics.total_processed_steps == steps
+    assert out.metrics.total_processed_steps == gm.total_completed_steps
 
     # /time_series
-    def time_series_ready():
+    def time_series_ready() -> bool:
         resp = get(api_url(f"/pipelines/{pipeline_name}/time_series"))
-        if resp.status_code != HTTPStatus.OK:
-            return False
+        assert resp.status_code == HTTPStatus.OK, resp.text
         samples = resp.json().get("samples") or []
         return len(samples) > 1 and samples[-1].get("r") == 5
 
     wait_for_condition(
         "time_series has >=2 samples and reflects 5 processed records",
         time_series_ready,
-        timeout_s=10.0,
-        poll_interval_s=1.0,
     )
-
-    r_ts = get(api_url(f"/pipelines/{pipeline_name}/time_series"))
-    assert r_ts.status_code == HTTPStatus.OK, r_ts.text
-    ts = r_ts.json()
-    samples = ts.get("samples") or []
-    assert len(samples) > 1, f"Expected >=2 samples, got {len(samples)}"
-    last = samples[-1]
-    assert last.get("r") == 5
 
 
 @gen_pipeline_name
@@ -369,8 +350,6 @@ def test_pipeline_logs(pipeline_name):
             get(api_url(f"/pipelines/{pipeline_name}/logs"), stream=True).status_code
             == HTTPStatus.OK
         ),
-        timeout_s=30.0,
-        poll_interval_s=0.5,
     )
 
     # Pause pipeline
@@ -418,8 +397,6 @@ def test_pipeline_logs(pipeline_name):
             get(api_url(f"/pipelines/{pipeline_name}/logs"), stream=True).status_code
             == HTTPStatus.NOT_FOUND
         ),
-        timeout_s=30.0,
-        poll_interval_s=0.5,
     )
 
 
@@ -473,8 +450,6 @@ def test_pipeline_logs_cursor(pipeline_name):
     wait_for_condition(
         "pipeline has produced enough log lines",
         lambda: _lines_retained(pipeline_name) >= prefix + suffix,
-        timeout_s=60.0,
-        poll_interval_s=1.0,
     )
 
     # A full catch-up, read first, is the authority on what the stream holds. Every read

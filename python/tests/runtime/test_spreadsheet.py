@@ -162,10 +162,9 @@ class TestUDF(PipelineTestCase):
         ]
 
         wait_for_records(out, len(expected))
-        pipeline.stop(force=True)
-
         output = sorted(out.to_dict(), key=lambda x: x["id"])
         assert output == expected
+        pipeline.stop(force=True)
 
 
 if __name__ == "__main__":

@@ -20,7 +20,8 @@ from feldera import PipelineBuilder
 from feldera.runtime_config import RuntimeConfig
 from feldera.testutils import FELDERA_TEST_NUM_HOSTS, FELDERA_TEST_NUM_WORKERS
 from tests import TEST_CLIENT, enterprise_only
-from tests.utils import DeltaTestLocation, wait_for_condition
+from tests.utils import DeltaTestLocation
+from tests.wait import wait_for_condition
 
 TABLE = "t"
 CONNECTOR = "delta_in"
@@ -130,25 +131,17 @@ def _completed_version(pipeline) -> int | None:
     return None
 
 
-def _wait_for_connector_paused(
-    pipeline, *, paused: bool, timeout_s: float = 60.0
-) -> None:
+def _wait_for_connector_paused(pipeline, *, paused: bool) -> None:
     wait_for_condition(
         f"connector {ENDPOINT} paused={paused}",
         lambda: pipeline.input_connector_stats(TABLE, CONNECTOR).paused is paused,
-        timeout_s=timeout_s,
-        poll_interval_s=0.2,
     )
 
 
-def _wait_for_completed_version(
-    pipeline, target: int, timeout_s: float = 300.0
-) -> None:
+def _wait_for_completed_version(pipeline, target: int) -> None:
     wait_for_condition(
         f"delta waterline version {target}",
         lambda: _completed_version(pipeline) == target,
-        timeout_s=timeout_s,
-        poll_interval_s=0.2,
     )
 
 
@@ -257,11 +250,16 @@ def _run_catchup_rounds(
             f"round {round_idx}: catchup must batch {num_versions} Delta commits "
             "into one Feldera transaction"
         )
-        assert (
-            _delta_metric(pipeline_name, "input_connector_delta_catchup_target_version")
-            < 0
-        ), (
-            f"round {round_idx}: catchup target metric must clear after the window closes"
+        # The connector clears the metric after it has queued the commit, so the
+        # completed version can show first.
+        wait_for_condition(
+            f"round {round_idx}: the catchup target metric clears",
+            lambda: (
+                _delta_metric(
+                    pipeline_name, "input_connector_delta_catchup_target_version"
+                )
+                < 0
+            ),
         )
 
     return table_version, next_row_id, next_ts_us

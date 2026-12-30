@@ -321,7 +321,6 @@ impl ExecutionPlan for IcebergShareScan {
 mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{select_share, IcebergShareScan, ShareReporter};
     use feldera_storage::tokio::TOKIO;
@@ -349,14 +348,10 @@ mod tests {
             .into()])
             .build()
             .unwrap();
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
         let snapshot = Snapshot::builder()
             .with_snapshot_id(1)
             .with_sequence_number(1)
-            .with_timestamp_ms(now_ms)
+            .with_timestamp_ms(1_704_067_200_000)
             .with_manifest_list("memory:///t/metadata/missing.avro")
             .with_summary(Summary {
                 operation: Operation::Append,

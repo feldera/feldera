@@ -90,6 +90,16 @@ function highlightedEndpointName(page: Page): Promise<string | undefined> {
   }, SIDEBAR);
 }
 
+// Scrolls to the endpoint until the sidebar highlights it, because the layout of the page can still
+// shift after a scroll.
+async function highlightEndpoint(page: Page, operationId: string): Promise<void> {
+  const title = await endpointTitle(page, operationId);
+  await expect(async () => {
+    await scrollToEndpoint(page, operationId);
+    expect(await highlightedEndpointName(page)).toBe(title);
+  }).toPass();
+}
+
 function requestSampleTabs(page: Page, operationId: string): Locator {
   return page
     .locator(`[id="operation/${operationId}"]`)
@@ -116,9 +126,7 @@ test.describe("sidebar highlight", () => {
   for (const operationId of ["get_pipeline", "post_pipeline_start", "sync_checkpoint", "http_input"]) {
     test(`highlights ${operationId} when it is at the top of the page`, async ({ page }) => {
       await openApiReference(page);
-      await scrollToEndpoint(page, operationId);
-      const title = await endpointTitle(page, operationId);
-      await expect.poll(() => highlightedEndpointName(page)).toBe(title);
+      await highlightEndpoint(page, operationId);
     });
   }
 
@@ -127,8 +135,8 @@ test.describe("sidebar highlight", () => {
     const operationId = await lastEndpointOfGroup(page, LONG_GROUP_ID);
 
     await scrollToEndpointInSteps(page, operationId);
+    await highlightEndpoint(page, operationId);
 
-    await expect.poll(() => highlightedEndpointName(page)).toBe(await endpointTitle(page, operationId));
     const highlighted = page.locator(`${SIDEBAR} li[depth="2"] > label.active`).last();
     await expect(highlighted).toBeInViewport({ ratio: 1 });
     const navbarBottom = await page.locator(".navbar").evaluate((navbar) => navbar.getBoundingClientRect().bottom);
@@ -159,8 +167,7 @@ test.describe("sidebar highlight", () => {
     await openApiReference(page);
     // The last endpoint of a long group is far down the sidebar, so the sidebar scrolls to keep it visible.
     const operationId = await lastEndpointOfGroup(page, LONG_GROUP_ID);
-    await scrollToEndpoint(page, operationId);
-    await expect.poll(() => highlightedEndpointName(page)).toBe(await endpointTitle(page, operationId));
+    await highlightEndpoint(page, operationId);
     const highlighted = page.locator(`${SIDEBAR} li[depth="2"] > label.active`).last();
     await expect(highlighted).toBeInViewport();
 

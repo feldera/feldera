@@ -53,7 +53,7 @@ use feldera_adapterlib::{
     preprocess::{
         Preprocessor, PreprocessorCreateError, PreprocessorFactory, PreprocessorRegistry,
     },
-    test::{Updates, default_timeout_ms, wait},
+    test::{Updates, completes, recv, wait},
     transport::{
         IntegratedInputEndpoint, OutputBatchType, Resume, Step, TransmittedTotals,
         require_resume_features,
@@ -65,7 +65,7 @@ use feldera_types::serde_with_context::SqlSerdeConfig;
 use feldera_types::size::ConfigSize;
 use feldera_types::{
     adapter_stats::{ConnectorHealth, ExternalOutputEndpointMetrics},
-    checkpoint::CheckpointMetadata,
+    checkpoint::{CheckpointActivity, CheckpointMetadata},
     config::{
         ConnectorConfig, DynamicConfig, DynamicResources, FormatConfig, FtModel,
         InputEndpointConfig, OutputBufferConfig, OutputEndpointConfig, PipelineConfig,
@@ -77,6 +77,7 @@ use feldera_types::{
     program_schema::{Relation, SqlIdentifier},
     transport::http::HttpInputConfig,
 };
+use futures::executor::block_on;
 use jiff::Timestamp;
 use proptest::prelude::*;
 use serde_json::json;
@@ -95,7 +96,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
-    thread::{self, sleep},
+    thread,
     time::{Duration, Instant},
 };
 use tempfile::{NamedTempFile, TempDir};
@@ -246,7 +247,10 @@ pub fn start_after(engine: &dyn PipelineTestEngine) {
 
     // Unpause the first connector.
 
-    wait(|| controller.pipeline_complete(), default_timeout_ms()).unwrap();
+    wait("the pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
 
     let result = controller
         .execute_query_text_sync("select * from test_output1 order by id")
@@ -291,16 +295,14 @@ pub fn circuit_thread_panic_is_reported(engine: &dyn PipelineTestEngine) {
     controller.start();
 
     // The circuit thread runs this callback, so the panic unwinds through it.
-    // `resume_unwind` skips the panic hook.  With `RUST_BACKTRACE=1`, the hook
-    // resolves a backtrace under a process-wide lock that other panicking
-    // tests share, which can delay the report past the timeout below.
     controller.start_json_profile(Box::new(|_| {
         resume_unwind(Box::new("injected circuit thread panic"))
     }));
 
-    // A short timeout: without the fix the report never arrives.
-    wait(|| !errors.lock().unwrap().is_empty(), 10_000)
-        .expect("the circuit thread panic was not reported");
+    wait("the circuit thread panic to be reported", || {
+        !errors.lock().unwrap().is_empty()
+    })
+    .unwrap();
     assert_eq!(errors.lock().unwrap().as_slice(), ["ControllerPanic"]);
 
     let stop_error = controller
@@ -405,10 +407,10 @@ impl OutputEndpoint for BlockedOutputEndpoint {
 
     fn push_buffer(&mut self, _buffer: &[u8]) -> Result<(), anyhow::Error> {
         self.blocked.store(true, Ordering::Release);
-        while self.hold.load(Ordering::Acquire) {
-            sleep(Duration::from_millis(10));
-        }
-        Ok(())
+        wait("the test to release the endpoint", || {
+            !self.hold.load(Ordering::Acquire)
+        })
+        .map_err(Into::into)
     }
 
     fn push_key(
@@ -539,7 +541,7 @@ pub fn proptest_csv_file(engine: &dyn PipelineTestEngine) {
             )
             .unwrap();
         controller.start();
-        wait(|| controller.pipeline_complete(), default_timeout_ms()).unwrap();
+        wait("the pipeline to complete", || controller.pipeline_complete()).unwrap();
         prop_assert_eq!(
             controller
                 .status()
@@ -701,70 +703,42 @@ pub(crate) fn collect_endpoint_records(controller: &Controller, n: usize) -> Vec
         .collect()
 }
 
-/// Default budget for [`wait_for_records`] to observe the expected output.
-pub(crate) const OUTPUT_TIMEOUT_MS: u64 = 10_000;
-
-/// Longer output budget for waits taken while a suspend is in progress.
-///
-/// While a suspend is pending, the controller advances only the barrier inputs
-/// while re-attempting the checkpoint each step, so under CI CPU contention
-/// output can lag far behind input even though stepping keeps making forward
-/// progress. Using the default [`OUTPUT_TIMEOUT_MS`] in that window makes the
-/// suspend tests flake. Matches the 100s budget already used for the
-/// suspend-completion `recv_timeout` in these tests.
-pub(crate) const SUSPEND_OUTPUT_TIMEOUT_MS: u64 = 100_000;
-
-/// Like `println!`, but prefixes a UTC timestamp so test output interleaves
-/// legibly with the controller's tracing logs when diagnosing timing issues.
-macro_rules! tprintln {
-    ($($arg:tt)*) => {
-        println!("[{}] {}", jiff::Timestamp::now().strftime("%H:%M:%S%.6f"), format_args!($($arg)*))
-    };
-}
-
-/// Wait until every output endpoint has received at least the expected number
-/// of records, then verify the counts match exactly, using the default
-/// [`OUTPUT_TIMEOUT_MS`] budget.
+/// Waits until every output endpoint has received at least the expected number
+/// of records, and then checks that it receives no more from the steps so far.
 #[track_caller]
 pub(crate) fn wait_for_records(controller: &Controller, expect_n: &[usize]) {
-    wait_for_records_within(controller, expect_n, OUTPUT_TIMEOUT_MS);
-}
-
-/// Like [`wait_for_records`], but waits up to `timeout_ms` for the records to
-/// arrive.
-#[track_caller]
-pub(crate) fn wait_for_records_within(
-    controller: &Controller,
-    expect_n: &[usize],
-    timeout_ms: u64,
-) {
-    tprintln!("waiting for {expect_n:?} records...");
+    info!("waiting for {expect_n:?} records...");
     let n = expect_n.len();
     let mut last_n = repeat_n(0, n).collect::<Vec<_>>();
-    wait(
-        || {
-            let new_n = collect_endpoint_records(controller, n);
-            for i in 0..n {
-                if new_n[i] > last_n[i] {
-                    tprintln!("received {} records on test_output{}", new_n[i], i + 1);
-                }
+    wait("the records of every output", || {
+        let new_n = collect_endpoint_records(controller, n);
+        for i in 0..n {
+            if new_n[i] > last_n[i] {
+                info!("received {} records on test_output{}", new_n[i], i + 1);
             }
-            last_n = new_n;
-            last_n
-                .iter()
-                .zip(expect_n.iter())
-                .all(|(&last, &expect)| last >= expect)
-        },
-        timeout_ms,
-    )
+        }
+        last_n = new_n;
+        last_n
+            .iter()
+            .zip(expect_n.iter())
+            .all(|(&last, &expect)| last >= expect)
+    })
     .unwrap();
 
-    // No more records should arrive, but give the controller some time
-    // to send some more in case there's a bug.
-    sleep(Duration::from_millis(100));
-
-    // Then verify that the number is as expected.
+    wait_for_steps_so_far(controller);
     assert_eq!(&collect_endpoint_records(controller, n), expect_n);
+}
+
+/// Waits until the output endpoints have processed the output of every step
+/// that the controller has started.
+#[track_caller]
+fn wait_for_steps_so_far(controller: &Controller) {
+    let metrics = &controller.status().global_metrics;
+    let steps = metrics.total_initiated_steps();
+    wait("the output of the started steps to complete", || {
+        metrics.total_completed_steps() >= steps
+    })
+    .unwrap();
 }
 
 fn assert_bounded_suspend_steps(controller: &Controller, suspend_request_step: u64) {
@@ -979,7 +953,7 @@ fn test_ft(engine: &dyn PipelineTestEngine, rounds: &[FtTestRound]) {
         } else {
             // Wait for replay for finish and then check that the input endpoint's
             // pause state matches what it should be.
-            wait(|| !controller.is_replaying(), 10_000).unwrap();
+            wait("the end of the replay", || !controller.is_replaying()).unwrap();
             assert_eq!(
                 controller.is_input_endpoint_paused("test_input1").unwrap(),
                 paused
@@ -1004,20 +978,7 @@ fn test_ft(engine: &dyn PipelineTestEngine, rounds: &[FtTestRound]) {
             paused = true;
 
             // Wait to journal the pause.
-            wait(
-                || {
-                    !controller
-                        .status()
-                        .global_metrics
-                        .step_requested
-                        .load(Ordering::Relaxed)
-                },
-                1000,
-            )
-            .unwrap();
-
-            // Make sure the step gets executed.
-            sleep(Duration::from_millis(1000));
+            wait_for_requested_step(&controller);
         }
 
         // Checkpoint, if requested.
@@ -1145,7 +1106,10 @@ fn check_concurrent_init(engine: &dyn PipelineTestEngine, max_parallel_connector
 
     controller.start();
 
-    wait(|| controller.pipeline_complete(), default_timeout_ms()).unwrap();
+    wait("the pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
 
     let result = controller
         .execute_query_text_sync("select count(*) from test_output1")
@@ -1456,7 +1420,10 @@ pub fn flush_reports_reach_the_endpoints_handle(engine: &dyn PipelineTestEngine)
     let (_temp_input_files, controller, reports) =
         controller_that_records_flush_reports(engine, None, Box::new(|e, _| panic!("error: {e}")));
     controller.start();
-    wait(|| controller.pipeline_complete(), default_timeout_ms()).unwrap();
+    wait("the pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
     controller.stop().unwrap();
 
     let reports = reports.lock().unwrap();
@@ -1498,13 +1465,9 @@ pub fn a_refused_flush_report_fails_the_endpoint(engine: &dyn PipelineTestEngine
     let others: BTreeMap<String, u64> = [0, 2]
         .map(|i| (format!("test_input1.endpoint{i}"), 1))
         .into();
-    wait(
-        || {
-            !errors.lock().unwrap().is_empty()
-                && reported_records(&reports.lock().unwrap()) == others
-        },
-        default_timeout_ms(),
-    )
+    wait("the error and the input of the other endpoints", || {
+        !errors.lock().unwrap().is_empty() && reported_records(&reports.lock().unwrap()) == others
+    })
     .unwrap();
     controller.stop().unwrap();
 
@@ -1601,8 +1564,10 @@ impl OutputScript {
                 .filter(|event| **event == OutputEvent::Delivered)
                 .count()
         };
-        wait(|| delivered() >= batches, default_timeout_ms())
-            .unwrap_or_else(|()| panic!("the source heard of {} batches", delivered()));
+        wait(&format!("the source to hear of {batches} batches"), || {
+            delivered() >= batches
+        })
+        .unwrap_or_else(|timeout| panic!("{timeout}; it heard of {}", delivered()));
         self.events.lock().unwrap().clone()
     }
 }
@@ -1664,9 +1629,7 @@ impl OutputEndpoint for OutputScript {
         let stop = self.ends_at_stop.lock().unwrap().clone();
         if let Some(stop) = stop {
             self.waits_to_end.store(true, Ordering::Release);
-            while !stop.is_cancelled() {
-                sleep(Duration::from_millis(10));
-            }
+            block_on(stop.cancelled());
         }
         self.events.lock().unwrap().push(OutputEvent::End);
         // Only the endpoint's thread ends batches.
@@ -1683,9 +1646,7 @@ impl OutputEndpoint for OutputScript {
         let stop = self.commits_at_stop.lock().unwrap().clone();
         if let Some(stop) = stop {
             self.waits_to_commit.store(true, Ordering::Release);
-            while !stop.is_cancelled() {
-                sleep(Duration::from_millis(10));
-            }
+            block_on(stop.cancelled());
         }
     }
 
@@ -1881,17 +1842,14 @@ pub fn an_engine_supplies_the_output_source_of_an_endpoint(engine: &dyn Pipeline
     // The circuit processes its three records.  Their output is not the
     // endpoint's to send, and the endpoint's progress waits for its source.
     controller.start();
-    wait(
-        || {
-            controller
-                .status()
-                .committed()
-                .total_processed_input_records
-                == 3
-        },
-        default_timeout_ms(),
-    )
-    .expect("the circuit did not process its input");
+    wait("the circuit to process its input", || {
+        controller
+            .status()
+            .committed()
+            .total_processed_input_records
+            == 3
+    })
+    .unwrap();
     assert!(!controller.pipeline_complete());
 
     // Changes: the source hears of the batch after the endpoint has ended it.
@@ -1920,8 +1878,10 @@ pub fn an_engine_supplies_the_output_source_of_an_endpoint(engine: &dyn Pipeline
         processed_records: Some(controller.status().committed()),
     });
     assert_eq!(script.events_after(2)[3..], [OutputEvent::Delivered]);
-    wait(|| controller.pipeline_complete(), default_timeout_ms())
-        .expect("the endpoint's progress did not follow its source");
+    wait("the endpoint's progress to follow its source", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
 
     let sent = read::csv_updates(&relation(), &script.bytes.lock().unwrap()).unwrap();
     assert_eq!(
@@ -2017,11 +1977,10 @@ pub fn a_batch_that_a_stop_cuts_short_is_not_sent(engine: &dyn PipelineTestEngin
         transaction: 7,
         processed_records: None,
     });
-    wait(
-        || script.waits_to_end.load(Ordering::Acquire),
-        default_timeout_ms(),
-    )
-    .expect("the endpoint never ended the batch");
+    wait("the endpoint to end the batch", || {
+        script.waits_to_end.load(Ordering::Acquire)
+    })
+    .unwrap();
 
     // The stop joins the endpoint's thread, so the thread is done with the
     // source when it returns.
@@ -2057,11 +2016,10 @@ pub fn a_stop_during_a_send_does_not_complete_the_steps(engine: &dyn PipelineTes
         transaction: 7,
         processed_records: Some(pipeline.controller.status().committed()),
     });
-    wait(
-        || script.waits_to_end.load(Ordering::Acquire),
-        default_timeout_ms(),
-    )
-    .expect("the endpoint never ended the batch");
+    wait("the endpoint to end the batch", || {
+        script.waits_to_end.load(Ordering::Acquire)
+    })
+    .unwrap();
 
     // The stop joins the endpoint's thread, so the thread is done with the
     // endpoint when it returns.
@@ -2096,11 +2054,10 @@ pub fn a_commit_that_a_stop_cuts_short_is_not_sent(engine: &dyn PipelineTestEngi
         transaction: 7,
         processed_records: Some(pipeline.controller.status().committed()),
     });
-    wait(
-        || script.waits_to_commit.load(Ordering::Acquire),
-        default_timeout_ms(),
-    )
-    .expect("the endpoint never heard of the processed steps");
+    wait("the endpoint to hear of the processed steps", || {
+        script.waits_to_commit.load(Ordering::Acquire)
+    })
+    .unwrap();
 
     // The stop joins the endpoint's thread, so the thread is done with the
     // source when it returns.
@@ -2197,11 +2154,10 @@ pub fn an_output_source_hears_that_its_endpoint_is_removed(engine: &dyn Pipeline
 
     pipeline.controller.disconnect_output(&pipeline.endpoint_id);
     let events = || pipeline.script.events.lock().unwrap().clone();
-    wait(
-        || events().contains(&OutputEvent::Disconnected),
-        default_timeout_ms(),
-    )
-    .expect("the source did not hear that its endpoint is removed");
+    wait("the source to hear that its endpoint is gone", || {
+        events().contains(&OutputEvent::Disconnected)
+    })
+    .unwrap();
     pipeline.controller.stop().unwrap();
     assert_eq!(
         events(),
@@ -2288,13 +2244,21 @@ struct RecordingDriver {
     /// The open transaction that the driver reports.
     open: Option<OpenTransaction>,
 
-    /// The number of next steps that return while the commit goes on, as the steps of an
-    /// engine whose commit outlasts a step do.
-    unfinished_steps: Arc<AtomicUsize>,
+    /// The steps that return while a commit goes on.
+    unfinished_steps: UnfinishedSteps,
 }
 
-/// How long a step of a [`RecordingDriver`] waits before it returns while the commit goes on.
-const UNFINISHED_STEP_WAIT: Duration = Duration::from_millis(20);
+/// The steps of a [`RecordingDriver`] that return while the commit goes on, as the steps of an
+/// engine whose commit outlasts a step do.
+#[derive(Clone, Default)]
+struct UnfinishedSteps {
+    /// The number of next steps that return early.
+    left: Arc<AtomicUsize>,
+
+    /// How many were left when the controller turned on rebalancing, which it does just before
+    /// it reports that the pipeline started.
+    left_at_start: Arc<Mutex<Option<usize>>>,
+}
 
 impl RecordingDriver {
     /// Records `call`.
@@ -2364,13 +2328,10 @@ impl CircuitDriver for RecordingDriver {
         Ok(())
     }
 
-    /// A step that the commit outlasts waits a moment, and the count falls when it returns.
     fn step(&mut self, max_wait: Duration) -> Result<bool, ControllerError> {
-        let unfinished = self.unfinished_steps.load(Ordering::SeqCst);
-        if unfinished > 0 {
-            sleep(UNFINISHED_STEP_WAIT.min(max_wait));
-            self.unfinished_steps
-                .store(unfinished - 1, Ordering::SeqCst);
+        let left = self.unfinished_steps.left.load(Ordering::SeqCst);
+        if left > 0 {
+            self.unfinished_steps.left.store(left - 1, Ordering::SeqCst);
             return Ok(false);
         }
         self.engine.step(max_wait)
@@ -2463,6 +2424,10 @@ impl CircuitDriver for RecordingDriver {
     }
 
     fn set_auto_rebalance(&mut self, enable: bool) -> Result<(), ControllerError> {
+        if enable {
+            let left = self.unfinished_steps.left.load(Ordering::SeqCst);
+            *self.unfinished_steps.left_at_start.lock().unwrap() = Some(left);
+        }
         self.engine.set_auto_rebalance(enable)
     }
 
@@ -2656,7 +2621,7 @@ fn start_commit_state_test(
                     takes_state,
                     refuses,
                     open,
-                    unfinished_steps: Arc::default(),
+                    unfinished_steps: UnfinishedSteps::default(),
                 }),
                 runtime,
                 catalog,
@@ -2731,7 +2696,7 @@ fn start_open_transaction_test(
                     takes_state: true,
                     refuses: false,
                     open: Some(open),
-                    unfinished_steps: Arc::default(),
+                    unfinished_steps: UnfinishedSteps::default(),
                 }),
                 runtime,
                 catalog,
@@ -2993,14 +2958,11 @@ fn wait_for_call(
     what: &str,
     holds: impl Fn(&DriverCall) -> bool,
 ) {
-    wait(
-        || {
-            controller.request_step();
-            calls.lock().unwrap().iter().any(&holds)
-        },
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .unwrap_or_else(|()| panic!("the driver never saw {what}"));
+    wait(&format!("the driver to see {what}"), || {
+        controller.request_step();
+        calls.lock().unwrap().iter().any(&holds)
+    })
+    .unwrap();
 }
 
 /// The controller tells the driver who starts each transaction with the call that starts it:
@@ -3022,11 +2984,10 @@ pub fn each_transaction_records_who_starts_it(engine: &dyn PipelineTestEngine) {
 
     start_api_transaction(&controller);
     manual.push("2,true,,foo\n");
-    wait(
-        || controller.status().num_total_processed_records() == 2,
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the transaction of the API did not take the record");
+    wait("the transaction of the API to take the record", || {
+        controller.status().num_total_processed_records() == 2
+    })
+    .unwrap();
     commit_api_transaction(&controller);
 
     let endpoint = add_transactional_input(&controller, "transactional");
@@ -3079,11 +3040,10 @@ pub fn a_join_of_a_started_transaction_is_recorded(engine: &dyn PipelineTestEngi
         "the start of the endpoint's transaction",
         |call| call.initiators() == Some(&by_endpoint),
     );
-    wait(
-        || controller.inner.get_transaction_state().is_started(),
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the transaction of the endpoint never started");
+    wait("the transaction of the endpoint to start", || {
+        controller.inner.get_transaction_state().is_started()
+    })
+    .unwrap();
 
     controller.start_transaction().unwrap();
     let joined = Initiators {
@@ -3135,11 +3095,10 @@ pub fn a_join_that_the_engine_fails_to_record_fails(engine: &dyn PipelineTestEng
                 .is_some_and(|initiators| initiators.connectors.contains_key("first"))
         },
     );
-    wait(
-        || controller.inner.get_transaction_state().is_started(),
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the transaction of the endpoint never started");
+    wait("the transaction of the endpoint to start", || {
+        controller.inner.get_transaction_state().is_started()
+    })
+    .unwrap();
 
     assert!(controller.start_transaction().is_err());
     // The API has no transaction to commit.
@@ -3152,28 +3111,25 @@ pub fn a_join_that_the_engine_fails_to_record_fails(engine: &dyn PipelineTestEng
     let second = add_transactional_input(&controller, "second");
     second.start_transaction("other");
     second.push("2,true,,foo\n");
-    wait(
-        || {
-            controller.request_step();
-            errors
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|error| error.contains("initiate a transaction"))
-        },
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the endpoint reported no failed join");
+    wait("the endpoint to report a failed join", || {
+        controller.request_step();
+        errors
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|error| error.contains("initiate a transaction"))
+    })
+    .unwrap();
 
     first.commit_transaction();
     wait(
+        "the transaction to commit once the endpoint that started it committed",
         || {
             controller.request_step();
             controller.inner.get_transaction_state() == TransactionState::None
         },
-        API_TRANSACTION_TIMEOUT_MS,
     )
-    .expect("the transaction did not commit when the endpoint that started it committed");
+    .unwrap();
     controller.stop().unwrap();
 }
 
@@ -3214,25 +3170,22 @@ pub fn an_endpoint_that_opens_inside_its_transaction_continues_it(engine: &dyn P
     );
 
     endpoint.push("1,true,,foo\n");
-    wait(
-        || {
-            controller.request_step();
-            controller.status().num_total_processed_records() == 1
-        },
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the transaction did not take the record");
+    wait("the transaction to take the record", || {
+        controller.request_step();
+        controller.status().num_total_processed_records() == 1
+    })
+    .unwrap();
     assert!(controller.inner.get_transaction_state().is_started());
 
     endpoint.commit_transaction();
     wait(
+        "the transaction to commit once the endpoint committed it",
         || {
             controller.request_step();
             controller.inner.get_transaction_state() == TransactionState::None
         },
-        API_TRANSACTION_TIMEOUT_MS,
     )
-    .expect("the transaction did not commit when the endpoint committed it");
+    .unwrap();
     controller.stop().unwrap();
 }
 
@@ -3274,14 +3227,14 @@ pub fn an_endpoint_continues_no_transaction_that_the_engine_did_not_resume(
 
         endpoint.push("1,true,,foo\n");
         wait(
+            &format!("the input of the endpoint to commit: {case}"),
             || {
                 controller.request_step();
                 controller.status().num_total_processed_records() == 1
                     && controller.inner.get_transaction_state() == TransactionState::None
             },
-            API_TRANSACTION_TIMEOUT_MS,
         )
-        .unwrap_or_else(|_| panic!("the endpoint's input did not commit: {case}"));
+        .unwrap();
         let started_by_the_endpoint = calls.lock().unwrap().iter().any(|call| {
             call.initiators()
                 .is_some_and(|initiators| initiators.connectors.contains_key("transactional"))
@@ -3327,14 +3280,11 @@ fn commit_state_where(
     what: &str,
     holds: impl Fn(&TransactionCommitMetadata) -> bool,
 ) -> TransactionCommitMetadata {
-    wait(
-        || {
-            controller.request_step();
-            commit_states(calls).last().is_some_and(&holds)
-        },
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .unwrap_or_else(|()| panic!("no commit state in which {what}"));
+    wait(&format!("a commit state in which {what}"), || {
+        controller.request_step();
+        commit_states(calls).last().is_some_and(&holds)
+    })
+    .unwrap();
     commit_states(calls).pop().unwrap()
 }
 
@@ -3350,13 +3300,13 @@ fn commit_state_after_record(
 ) -> TransactionCommitMetadata {
     manual.push(&format!("{processed},true,,foo\n"));
     wait(
+        &format!("the controller to process record {processed}"),
         || {
             controller.status().num_total_processed_records() == processed
                 && controller.inner.get_transaction_state() == TransactionState::None
         },
-        API_TRANSACTION_TIMEOUT_MS,
     )
-    .unwrap_or_else(|()| panic!("the controller did not process record {processed}"));
+    .unwrap();
     commit_states(calls)
         .into_iter()
         .find(|commit| commit.state.processed_records == processed)
@@ -3370,11 +3320,10 @@ fn commit_state_after_record(
 fn start_api_transaction(controller: &Controller) -> u64 {
     controller.start_transaction().unwrap();
     controller.request_step();
-    wait(
-        || controller.inner.get_transaction_state().is_started(),
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the transaction never started");
+    wait("the transaction to start", || {
+        controller.inner.get_transaction_state().is_started()
+    })
+    .unwrap();
     controller.inner.get_transaction_number()
 }
 
@@ -3383,11 +3332,10 @@ fn commit_api_transaction(controller: &Controller) {
     controller
         .start_commit_transaction(TransactionToCommit::Open)
         .unwrap();
-    wait(
-        || controller.inner.get_transaction_state() == TransactionState::None,
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the commit never finished");
+    wait("the commit to finish", || {
+        controller.inner.get_transaction_state() == TransactionState::None
+    })
+    .unwrap();
 }
 
 /// A transaction takes its number in the call that opens it, so no thread sees
@@ -3495,11 +3443,10 @@ pub fn the_driver_gets_the_controllers_state_with_each_commit(engine: &dyn Pipel
     let number = start_api_transaction(&controller);
     for processed in [4, 5] {
         manual.push(&format!("{processed},true,,foo\n"));
-        wait(
-            || controller.status().num_total_processed_records() == processed,
-            API_TRANSACTION_TIMEOUT_MS,
-        )
-        .expect("the open transaction did not take a record");
+        wait("the open transaction to take a record", || {
+            controller.status().num_total_processed_records() == processed
+        })
+        .unwrap();
     }
     commit_api_transaction(&controller);
     let recorded = calls.lock().unwrap().clone();
@@ -3528,16 +3475,13 @@ pub fn the_driver_gets_the_controllers_state_with_each_commit(engine: &dyn Pipel
         .input_endpoint_id_by_name(COMMIT_STATE_INPUT)
         .unwrap();
     controller.disconnect_input(&gone);
-    wait(
-        || {
-            controller.request_step();
-            controller
-                .input_endpoint_id_by_name(COMMIT_STATE_INPUT)
-                .is_err()
-        },
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the input endpoint was not removed");
+    wait("the input endpoint to be removed", || {
+        controller.request_step();
+        controller
+            .input_endpoint_id_by_name(COMMIT_STATE_INPUT)
+            .is_err()
+    })
+    .unwrap();
     let replacement = ManualInputEndpoint::with_numbered_positions();
     controller
         .add_input_endpoint(
@@ -3570,16 +3514,13 @@ pub fn an_endpoint_that_closes_leaves_its_name_no_position(engine: &dyn Pipeline
     assert!(commit_position(&first).is_some());
 
     manual.close_when_polled();
-    wait(
-        || {
-            controller.request_step();
-            controller
-                .input_endpoint_id_by_name(COMMIT_STATE_INPUT)
-                .is_err()
-        },
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the closed input endpoint was not removed");
+    wait("the closed input endpoint to be removed", || {
+        controller.request_step();
+        controller
+            .input_endpoint_id_by_name(COMMIT_STATE_INPUT)
+            .is_err()
+    })
+    .unwrap();
 
     // At a barrier from the start, so only a position of the endpoint that is gone could
     // show.
@@ -3708,14 +3649,11 @@ pub fn a_driver_that_takes_no_commit_state_gets_none(engine: &dyn PipelineTestEn
     let (controller, manual, calls) =
         start_commit_state_test(engine, test, Box::new(|e, _| panic!("error: {e}")));
     manual.push("1,true,,foo\n");
-    wait(
-        || {
-            controller.status().num_total_processed_records() == 1
-                && controller.inner.get_transaction_state() == TransactionState::None
-        },
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the controller did not process the record");
+    wait("the controller to process the record", || {
+        controller.status().num_total_processed_records() == 1
+            && controller.inner.get_transaction_state() == TransactionState::None
+    })
+    .unwrap();
     let recorded = calls.lock().unwrap().clone();
     assert!(
         recorded.iter().any(|call| matches!(
@@ -3743,11 +3681,10 @@ pub fn a_refused_commit_state_fails_the_pipeline(engine: &dyn PipelineTestEngine
     };
     let (controller, manual, calls) = start_commit_state_test(engine, test, error_cb);
     manual.push("1,true,,foo\n");
-    wait(
-        || !errors.lock().unwrap().is_empty(),
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the pipeline reported no error");
+    wait("the pipeline to report an error", || {
+        !errors.lock().unwrap().is_empty()
+    })
+    .unwrap();
     assert!(
         errors.lock().unwrap()[0].contains("the driver refuses the state"),
         "the pipeline reported {:?}",
@@ -3781,14 +3718,14 @@ fn idle_pipeline_config() -> PipelineConfig {
 /// # Arguments
 ///
 /// * `engine` - The engine that builds the circuit.
-/// * `unfinished_steps` - The number of next steps that return while the commit goes on.
+/// * `unfinished_steps` - The steps that return while the commit goes on.
 ///
 /// # Returns
 ///
 /// The factory.
 fn long_commit_factory(
     engine: &dyn PipelineTestEngine,
-    unfinished_steps: Arc<AtomicUsize>,
+    unfinished_steps: UnfinishedSteps,
 ) -> CircuitFactory {
     let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
     Box::new(move |params| {
@@ -3817,7 +3754,8 @@ fn long_commit_factory(
 #[engine_test]
 pub fn a_pipeline_starts_after_its_first_commit(engine: &dyn PipelineTestEngine) {
     init_test_logger();
-    let unfinished_steps = Arc::new(AtomicUsize::new(3));
+    let unfinished_steps = UnfinishedSteps::default();
+    unfinished_steps.left.store(3, Ordering::SeqCst);
     let controller = Controller::with_test_config(
         long_commit_factory(engine, unfinished_steps.clone()),
         &engine.open_storage(),
@@ -3825,14 +3763,13 @@ pub fn a_pipeline_starts_after_its_first_commit(engine: &dyn PipelineTestEngine)
         Box::new(|e, _| panic!("error: {e}")),
     )
     .unwrap();
-    // Read at once: a pipeline that starts too early goes on with the steps of the commit.
-    let unfinished = unfinished_steps.load(Ordering::SeqCst);
     let committing = controller.inner.transaction_commit_in_progress();
     controller.stop().unwrap();
 
+    let unfinished = *unfinished_steps.left_at_start.lock().unwrap();
     assert_eq!(
         (unfinished, committing),
-        (0, false),
+        (Some(0), false),
         "the pipeline started while its first transaction was committing"
     );
 }
@@ -3842,7 +3779,7 @@ pub fn a_pipeline_starts_after_its_first_commit(engine: &dyn PipelineTestEngine)
 #[engine_test]
 pub fn an_adhoc_query_reads_tables_and_views_after_a_long_commit(engine: &dyn PipelineTestEngine) {
     init_test_logger();
-    let unfinished_steps = Arc::new(AtomicUsize::new(0));
+    let unfinished_steps = UnfinishedSteps::default();
     let controller = Controller::with_test_config(
         long_commit_factory(engine, unfinished_steps.clone()),
         &engine.open_storage(),
@@ -3855,16 +3792,15 @@ pub fn an_adhoc_query_reads_tables_and_views_after_a_long_commit(engine: &dyn Pi
         controller.start_transaction().unwrap();
         insert_row(&controller, rows).unwrap();
         // The steps from here on are those of the commit.
-        unfinished_steps.store(3, Ordering::SeqCst);
+        unfinished_steps.left.store(3, Ordering::SeqCst);
         controller
             .start_commit_transaction(TransactionToCommit::Open)
             .unwrap();
-        wait(
-            || count_rows(&controller, "test_output1") == i64::from(rows),
-            default_timeout_ms(),
-        )
-        .expect("the view never held the row");
-        assert_eq!(unfinished_steps.load(Ordering::SeqCst), 0);
+        wait("the view to hold the row", || {
+            count_rows(&controller, "test_output1") == i64::from(rows)
+        })
+        .unwrap();
+        assert_eq!(unfinished_steps.left.load(Ordering::SeqCst), 0);
         assert_eq!(count_rows(&controller, "test_input1"), i64::from(rows));
     }
     controller.stop().unwrap();
@@ -3952,10 +3888,10 @@ pub fn a_stop_during_a_step_commits_nothing(engine: &dyn PipelineTestEngine) {
         manual.push("2,true,,foo\n");
         controller.request_step();
         wait(
+            &format!("a step to ask the endpoint for input: {case}"),
             || stopped_at.lock().unwrap().is_some(),
-            API_TRANSACTION_TIMEOUT_MS,
         )
-        .unwrap_or_else(|()| panic!("{case}: no step asked the endpoint for input"));
+        .unwrap();
         controller.stop().unwrap();
 
         let stopped_at = stopped_at.lock().unwrap().unwrap();
@@ -4023,11 +3959,10 @@ pub fn a_checkpoint_of_a_driver_that_takes_the_state_is_its_last_transaction(
     // In an open transaction: the transaction before it, at once.
     let number = start_api_transaction(&controller);
     manual.push("2,true,,foo\n");
-    wait(
-        || controller.status().num_total_processed_records() == 2,
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the open transaction did not take a record");
+    wait("the open transaction to take a record", || {
+        controller.status().num_total_processed_records() == 2
+    })
+    .unwrap();
     let before = controller.checkpoint().unwrap();
     assert!(controller.inner.get_transaction_state().is_started());
     assert!(before.transaction_number < number);
@@ -4061,18 +3996,21 @@ pub fn the_checkpointed_steps_follow_the_commits_of_a_driver_that_takes_the_stat
     let status = controller.status();
     let checkpointed = || *status.checkpoint_notifier.borrow();
 
+    // The circuit thread publishes the count just after the transaction ends.
     let commit = commit_state_after_record(&controller, &manual, &calls, 1);
-    assert!(checkpointed() >= commit.state.step);
+    wait("the first commit to count as a checkpoint", || {
+        checkpointed() >= commit.state.step
+    })
+    .unwrap();
 
     // The steps of an open transaction are no checkpoints.
     let number = start_api_transaction(&controller);
     let at_start = checkpointed();
     manual.push("2,true,,foo\n");
-    wait(
-        || status.num_total_processed_records() == 2,
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the open transaction did not take a record");
+    wait("the open transaction to take a record", || {
+        status.num_total_processed_records() == 2
+    })
+    .unwrap();
     assert_eq!(checkpointed(), at_start);
 
     // Its commit is one.
@@ -4082,7 +4020,11 @@ pub fn the_checkpointed_steps_follow_the_commits_of_a_driver_that_takes_the_stat
         .find(|commit| commit.state.transaction_number == number)
         .expect("the driver got the state of the transaction");
     assert!(commit.state.step > at_start);
-    assert!(checkpointed() >= commit.state.step);
+    wait(
+        "the commit of the open transaction to count as a checkpoint",
+        || checkpointed() >= commit.state.step,
+    )
+    .unwrap();
     controller.stop().unwrap();
 }
 
@@ -4142,31 +4084,38 @@ pub fn a_checkpoint_of_a_driver_that_takes_the_state_needs_storage(
 }
 
 /// A scheduled checkpoint of such a pipeline does nothing, and the one after
-/// it is one interval later.
+/// it is due one interval later.
 #[engine_test(requires(Storage))]
 pub fn a_scheduled_checkpoint_of_a_driver_that_takes_the_state_does_nothing(
     engine: &dyn PipelineTestEngine,
 ) {
+    const INTERVAL: Duration = Duration::from_secs(3600);
+
     let storage = TempDir::new().unwrap();
     let mut settings = commit_state_storage(&storage);
-    settings["fault_tolerance"] = json!({ "model": "at_least_once", "checkpoint_interval": "1s" });
+    settings["fault_tolerance"] =
+        json!({ "model": "at_least_once", "checkpoint_interval": "3600s" });
     let test = CommitStateTest {
         settings,
         ..CommitStateTest::new()
     };
     let (controller, manual, calls) =
         start_commit_state_test(engine, test, Box::new(|e, _| panic!("error: {e}")));
-    let scheduled = || controller.inner.last_checkpoint().timestamp;
-    let start = scheduled();
     commit_state_after_record(&controller, &manual, &calls, 1);
 
-    // The checkpoint falls due after one interval, and again after one more.
-    wait(|| scheduled() > start, API_TRANSACTION_TIMEOUT_MS).expect("no checkpoint was scheduled");
-    let first = scheduled();
-    assert!(first - start >= Duration::from_secs(1));
-    wait(|| scheduled() > first, API_TRANSACTION_TIMEOUT_MS)
-        .expect("no second checkpoint was scheduled");
-    assert!(scheduled() - first >= Duration::from_secs(1));
+    // The interval starts at the last scheduled checkpoint.  Move its start back, so that a
+    // checkpoint falls due, twice.
+    let interval_start = || controller.inner.last_checkpoint().timestamp;
+    for _ in 0..2 {
+        let start = interval_start();
+        controller.inner.last_checkpoint.lock().unwrap().timestamp = start - INTERVAL;
+        controller.inner.unpark_circuit();
+        wait("a checkpoint to be scheduled", || {
+            interval_start() > start - INTERVAL
+        })
+        .unwrap();
+        assert!(interval_start() > start);
+    }
 
     assert!(
         !driver_checkpointed(&calls),
@@ -4201,15 +4150,15 @@ pub fn step_status_reports_committed_records(engine: &dyn PipelineTestEngine) {
     assert_eq!(step_watcher.borrow().total_committed_records, Some(0));
 
     controller.start();
-    wait(|| controller.pipeline_complete(), default_timeout_ms()).unwrap();
-    wait(
-        || {
-            let status = *step_watcher.borrow();
-            status.action == StepAction::Idle && status.total_committed_records == Some(5)
-        },
-        10_000,
-    )
-    .unwrap_or_else(|_| panic!("last step status: {:?}", *step_watcher.borrow()));
+    wait("the pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
+    wait("the step status of five committed records", || {
+        let status = *step_watcher.borrow();
+        status.action == StepAction::Idle && status.total_committed_records == Some(5)
+    })
+    .unwrap_or_else(|timeout| panic!("{timeout}; last step status: {:?}", *step_watcher.borrow()));
     controller.stop().unwrap();
 }
 
@@ -4326,7 +4275,8 @@ pub fn fault_tolerance_mismatch_unregisters_the_endpoint(engine: &dyn PipelineTe
 }
 
 /// Starts an exactly-once pipeline with storage in `tempdir` and waits until it
-/// accepts new input endpoints.
+/// accepts new input endpoints.  A step that a stop interrupts waits for its
+/// input without a limit.
 fn start_exactly_once_controller(engine: &dyn PipelineTestEngine, tempdir: &TempDir) -> Controller {
     let storage_dir = tempdir.path().join("storage");
     create_dir(&storage_dir).unwrap();
@@ -4351,10 +4301,12 @@ fn start_exactly_once_controller(engine: &dyn PipelineTestEngine, tempdir: &Temp
         )
         .unwrap();
 
+    *controller.inner.stop_input_timeout.lock().unwrap() = Duration::MAX;
+
     // `add_input_endpoint` refuses to run while the pipeline is still restoring,
     // which on a fault-tolerant pipeline is the state it starts in.
     controller.start();
-    wait(|| !controller.is_replaying(), default_timeout_ms()).unwrap();
+    wait("the end of the replay", || !controller.is_replaying()).unwrap();
     controller
 }
 
@@ -4375,11 +4327,11 @@ pub fn closed_reader_seek_cursor_is_not_journaled(engine: &dyn PipelineTestEngin
         .controller(
             &identity(&[Some("output")]),
             &config,
-            Box::new(|e, _| tprintln!("controller error: {e}")),
+            Box::new(|e, _| info!("controller error: {e}")),
         )
         .unwrap();
     controller.start();
-    wait(|| !controller.is_replaying(), 10_000).unwrap();
+    wait("the end of the replay", || !controller.is_replaying()).unwrap();
     let input_file = tempdir.path().join("input.csv");
     File::create(&input_file).unwrap();
     let endpoint_config: InputEndpointConfig = serde_json::from_value(json!({
@@ -4421,10 +4373,9 @@ pub fn closed_reader_seek_cursor_is_not_journaled(engine: &dyn PipelineTestEngin
     }));
     let before = controller.status().global_metrics.total_initiated_steps();
     controller.request_step();
-    let stepped = wait(
-        || controller.status().global_metrics.total_committed_steps() > before,
-        10_000,
-    )
+    let stepped = wait("a step to commit", || {
+        controller.status().global_metrics.total_committed_steps() > before
+    })
     .is_ok();
     let checkpoint = controller.checkpoint();
     controller.stop().unwrap();
@@ -4556,6 +4507,8 @@ struct QueueGatedEndpoint {
     request_held: Arc<AtomicBool>,
     /// The commands that the controller sent, in order.
     commands: Arc<Mutex<Vec<&'static str>>>,
+    /// How often the controller has looked whether the reader is closed.
+    closed_looks: Arc<AtomicUsize>,
 }
 
 impl QueueGatedEndpoint {
@@ -4566,6 +4519,7 @@ impl QueueGatedEndpoint {
             request_gate: Arc::new(AtomicBool::new(true)),
             request_held: Arc::new(AtomicBool::new(false)),
             commands: Arc::new(Mutex::new(Vec::new())),
+            closed_looks: Arc::default(),
         }
     }
 }
@@ -4587,34 +4541,25 @@ impl TransportInputEndpoint for QueueGatedEndpoint {
         let inner: Arc<dyn InputReader> =
             Arc::from(self.inner.open(consumer, parser, schema, resume_info)?);
         let (sender, receiver) = mpsc::channel::<InputReaderCommand>();
-        let closed = Arc::new(AtomicBool::new(false));
         thread::spawn({
             let inner = inner.clone();
             let gate = self.gate.clone();
-            let closed = closed.clone();
             move || {
                 for command in receiver {
                     if matches!(command, InputReaderCommand::Queue { .. }) {
-                        while !gate.load(Ordering::Acquire) {
-                            sleep(Duration::from_millis(1));
-                        }
+                        wait("the gate to open", || gate.load(Ordering::Acquire)).unwrap();
                     }
-                    let disconnect = matches!(command, InputReaderCommand::Disconnect);
                     inner.request(command);
-                    if disconnect {
-                        break;
-                    }
                 }
-                closed.store(true, Ordering::Release);
             }
         });
         Ok(Box::new(QueueGatedReader {
             inner,
             sender: Mutex::new(sender),
-            closed,
             request_gate: self.request_gate.clone(),
             request_held: self.request_held.clone(),
             commands: self.commands.clone(),
+            closed_looks: self.closed_looks.clone(),
         }))
     }
 }
@@ -4622,10 +4567,10 @@ impl TransportInputEndpoint for QueueGatedEndpoint {
 struct QueueGatedReader {
     inner: Arc<dyn InputReader>,
     sender: Mutex<mpsc::Sender<InputReaderCommand>>,
-    closed: Arc<AtomicBool>,
     request_gate: Arc<AtomicBool>,
     request_held: Arc<AtomicBool>,
     commands: Arc<Mutex<Vec<&'static str>>>,
+    closed_looks: Arc<AtomicUsize>,
 }
 
 impl InputReader for QueueGatedReader {
@@ -4634,11 +4579,14 @@ impl InputReader for QueueGatedReader {
     }
 
     fn request(&self, command: InputReaderCommand) {
-        if matches!(command, InputReaderCommand::Queue { .. }) {
-            while !self.request_gate.load(Ordering::Acquire) {
-                self.request_held.store(true, Ordering::Release);
-                sleep(Duration::from_millis(1));
-            }
+        if matches!(command, InputReaderCommand::Queue { .. })
+            && !self.request_gate.load(Ordering::Acquire)
+        {
+            self.request_held.store(true, Ordering::Release);
+            wait("the request gate to open", || {
+                self.request_gate.load(Ordering::Acquire)
+            })
+            .unwrap();
         }
         self.commands.lock().unwrap().push(match command {
             InputReaderCommand::Replay { .. } => "Replay",
@@ -4651,7 +4599,8 @@ impl InputReader for QueueGatedReader {
     }
 
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.closed_looks.fetch_add(1, Ordering::AcqRel);
+        self.inner.is_closed()
     }
 
     fn take_completion(&self) -> Option<futures::future::BoxFuture<'static, ()>> {
@@ -4707,10 +4656,9 @@ pub fn resume_info_requires_known_features(engine: &dyn PipelineTestEngine) {
         );
         if known {
             result.unwrap();
-            wait(
-                || opened_with.lock().unwrap().is_some(),
-                default_timeout_ms(),
-            )
+            wait("the endpoint to open", || {
+                opened_with.lock().unwrap().is_some()
+            })
             .unwrap();
             assert_eq!(
                 *opened_with.lock().unwrap(),
@@ -4803,14 +4751,11 @@ pub fn replay_requires_known_features(engine: &dyn PipelineTestEngine) {
                 None,
             )
             .unwrap();
-        wait(
-            || {
-                controller.status().input_status()[&endpoint_id]
-                    .reader
-                    .is_some()
-            },
-            default_timeout_ms(),
-        )
+        wait("the reader of the endpoint", || {
+            controller.status().input_status()[&endpoint_id]
+                .reader
+                .is_some()
+        })
         .unwrap();
 
         let mut metadata = json!({"cursor": 3});
@@ -4973,19 +4918,17 @@ pub fn step_does_not_wait_for_endpoint_without_reader(engine: &dyn PipelineTestE
     entered_rx.recv().unwrap();
     let steps = controller.status().global_metrics.total_completed_steps();
     controller.request_step();
-    let progressed = wait(
-        || controller.status().global_metrics.total_completed_steps() > steps,
-        10_000,
-    )
+    let progressed = wait("a step to complete", || {
+        controller.status().global_metrics.total_completed_steps() > steps
+    })
     .is_ok();
 
     release_tx.send(()).unwrap();
     adder.join().unwrap().unwrap();
     endpoint.push("1,true,,foo\n");
-    let consumed = wait(
-        || controller.status().num_total_processed_records() == 1,
-        10_000,
-    )
+    let consumed = wait("the record to be processed", || {
+        controller.status().num_total_processed_records() == 1
+    })
     .is_ok();
     controller.stop().unwrap();
     assert!(progressed, "step waited for an endpoint that had no reader");
@@ -5150,9 +5093,6 @@ pub fn api_transaction_started_during_commit_does_not_stall_it(engine: &dyn Pipe
         .add_input_endpoint("feeder", endpoint_config, Box::new(feeder.clone()), None)
         .unwrap();
 
-    // Each wait below is for a few steps of a small circuit.
-    const TIMEOUT_MS: u64 = 20_000;
-
     // Transaction X ingests more records than fit in one chunk, so its commit
     // takes more than one step.
     const RECORDS: usize = 100;
@@ -5162,11 +5102,10 @@ pub fn api_transaction_started_during_commit_does_not_stall_it(engine: &dyn Pipe
             .map(|id| format!("{id},true,{id},record-{id}\n"))
             .collect::<String>(),
     );
-    wait(
-        || controller.status().num_total_circuit_input_records() >= RECORDS as u64,
-        TIMEOUT_MS,
-    )
-    .expect("transaction X never ingested its records");
+    wait("transaction X to ingest its records", || {
+        controller.status().num_total_circuit_input_records() >= RECORDS as u64
+    })
+    .unwrap();
 
     // Client Y starts transaction Y right after the first step of X's commit.
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -5182,26 +5121,22 @@ pub fn api_transaction_started_during_commit_does_not_stall_it(engine: &dyn Pipe
     controller
         .start_commit_transaction(TransactionToCommit::Open)
         .unwrap();
-    receiver
-        .recv_timeout(Duration::from_millis(TIMEOUT_MS))
-        .expect("X's commit finished in one step, so the test cannot start Y during it")
+    recv("an unfinished step of X's commit", &receiver)
         .expect("the API refused to start Y during X's commit");
 
     // Y sends no input, so only X's commit can make the circuit thread step.
-    let x_committed = wait(
-        || !controller.inner.get_transaction_state().is_committing(),
-        TIMEOUT_MS,
-    );
+    let x_committed = wait("X's commit to end", || {
+        !controller.inner.get_transaction_state().is_committing()
+    });
 
     // Commit Y, so that the pipeline stops cleanly whatever happened to X.
     controller
         .start_commit_transaction(TransactionToCommit::Open)
         .unwrap();
-    wait(
-        || controller.inner.get_transaction_state() == TransactionState::None,
-        TIMEOUT_MS,
-    )
-    .expect("transaction Y never committed");
+    wait("transaction Y to commit", || {
+        controller.inner.get_transaction_state() == TransactionState::None
+    })
+    .unwrap();
     controller.stop().unwrap();
 
     x_committed.expect("X's commit stalled after Y started");
@@ -5213,9 +5148,8 @@ pub fn api_transaction_started_during_commit_does_not_stall_it(engine: &dyn Pipe
 /// more than one step.
 ///
 /// Input never triggers a step on its own, because it never reaches
-/// `min_batch_size_records` and the buffering delay is an hour.  The clock
-/// ticks once an hour, so it does not trigger steps either.  Only a commit or
-/// [Controller::request_step] does.
+/// `min_batch_size_records` and the buffering delay is an hour.  There is no
+/// clock.  Only a commit or [Controller::request_step] triggers a step.
 ///
 /// Returns the controller, the endpoint, and the controller's transaction
 /// count after the step that the controller takes when it starts.
@@ -5230,7 +5164,7 @@ fn start_api_transaction_test(
         "workers": 4,
         "min_batch_size_records": 1_000_000_000,
         "max_buffering_delay_usecs": 3_600_000_000u64,
-        "clock_resolution_usecs": 3_600_000_000u64,
+        "clock_resolution_usecs": null,
         // A commit processes one chunk of this many records per step.
         "dev_tweaks": { "splitter_chunk_size_records": 1 },
     }))
@@ -5260,19 +5194,14 @@ fn start_api_transaction_test(
         .add_input_endpoint("feeder", endpoint_config, Box::new(feeder.clone()), None)
         .unwrap();
 
-    wait(
-        || controller.status().global_metrics.total_completed_steps() >= 1,
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the controller's first step never ran");
+    wait("the controller's first step to run", || {
+        controller.status().global_metrics.total_completed_steps() >= 1
+    })
+    .unwrap();
     let transactions = controller.inner.get_transaction_number();
 
     (controller, feeder, transactions)
 }
-
-/// Each wait in the API transaction tests is for a few steps of a small
-/// circuit.
-const API_TRANSACTION_TIMEOUT_MS: u64 = 20_000;
 
 /// Pushes records `ids` to `feeder`.
 fn push_records(feeder: &TransactionalInputEndpoint, ids: Range<usize>) {
@@ -5285,16 +5214,13 @@ fn push_records(feeder: &TransactionalInputEndpoint, ids: Range<usize>) {
 /// Waits until `controller` has committed `records` records and has no
 /// transaction, then returns how many transactions it ran after `before`.
 fn transactions_to_commit(controller: &Controller, records: u64, before: u64) -> u64 {
-    wait(
-        || {
-            controller.status().num_total_processed_records() >= records
-                && controller.inner.get_transaction_state() == TransactionState::None
-        },
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .unwrap_or_else(|()| {
+    wait(&format!("{records} records to commit"), || {
+        controller.status().num_total_processed_records() >= records
+            && controller.inner.get_transaction_state() == TransactionState::None
+    })
+    .unwrap_or_else(|timeout| {
         panic!(
-            "only {} of {records} records were committed",
+            "{timeout}; {} did",
             controller.status().num_total_processed_records()
         )
     });
@@ -5326,11 +5252,10 @@ pub fn api_transaction_commit_includes_queued_records(engine: &dyn PipelineTestE
 
     controller.start_transaction().unwrap();
     controller.request_step();
-    wait(
-        || controller.inner.get_transaction_state().is_started(),
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the transaction never started");
+    wait("the transaction to start", || {
+        controller.inner.get_transaction_state().is_started()
+    })
+    .unwrap();
 
     // The step trigger ignores this input, so it is all still queued when the
     // commit request arrives.
@@ -5353,11 +5278,10 @@ pub fn paused_api_transaction_commit_includes_queued_records(engine: &dyn Pipeli
     controller.start_transaction().unwrap();
     push_records(&feeder, 0..100);
     controller.pause();
-    wait(
-        || controller.status().global_metrics.reported_state() == super::PipelineState::Paused,
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the circuit thread never reported the pause");
+    wait("the circuit thread to report the pause", || {
+        controller.status().global_metrics.reported_state() == super::PipelineState::Paused
+    })
+    .unwrap();
     controller
         .start_commit_transaction(TransactionToCommit::Open)
         .unwrap();
@@ -5373,14 +5297,11 @@ pub fn paused_api_transaction_commit_includes_queued_records(engine: &dyn Pipeli
 /// Waits until `controller` has run a transaction after `before` and has no
 /// transaction open, that is, until a commit that the test requested is done.
 fn wait_for_commit(controller: &Controller, before: u64) {
-    wait(
-        || {
-            controller.inner.get_transaction_number() > before
-                && controller.inner.get_transaction_state() == TransactionState::None
-        },
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the commit never finished");
+    wait("the commit to finish", || {
+        controller.inner.get_transaction_number() > before
+            && controller.inner.get_transaction_state() == TransactionState::None
+    })
+    .unwrap();
 }
 
 /// A connector that commits its own part of an API transaction holds back the
@@ -5412,39 +5333,31 @@ pub fn api_transaction_commit_is_not_starved_by_later_input(engine: &dyn Pipelin
     let (controller, feeder, before) = start_api_transaction_test(engine, false);
     controller.start_transaction().unwrap();
     controller.request_step();
-    wait(
-        || controller.inner.get_transaction_state().is_started(),
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the transaction never started");
-
-    // A client sends 100 records every millisecond, faster than the commit
-    // takes them (10 records per step).
-    let stop = Arc::new(AtomicBool::new(false));
-    let sender = {
-        let feeder = feeder.clone();
-        let stop = stop.clone();
-        std::thread::spawn(move || {
-            let mut id = 0;
-            while !stop.load(Ordering::Acquire) {
-                push_records(&feeder, id..id + 100);
-                id += 100;
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        })
-    };
-    wait(
-        || controller.status().num_buffered_input_records() >= 1000,
-        API_TRANSACTION_TIMEOUT_MS,
-    )
+    wait("the transaction to start", || {
+        controller.inner.get_transaction_state().is_started()
+    })
     .unwrap();
+
+    // After the commit request, a client sends 100 records before each step,
+    // more than the 10 that a step takes.
+    let mut sent = 1000;
+    push_records(&feeder, 0..sent);
+    let inner = controller.weak_inner();
+    *controller.inner.step_selection_hook.lock().unwrap() = Some(Box::new(move |_| {
+        if inner
+            .upgrade()
+            .is_some_and(|inner| inner.transaction_commit_requested())
+        {
+            push_records(&feeder, sent..sent + 100);
+            sent += 100;
+        }
+        false
+    }));
 
     controller
         .start_commit_transaction(TransactionToCommit::Open)
         .unwrap();
     wait_for_commit(&controller, before);
-    stop.store(true, Ordering::Release);
-    sender.join().unwrap();
     controller.stop().unwrap();
 }
 
@@ -5455,11 +5368,10 @@ pub fn api_transaction_commit_does_not_wait_for_removed_endpoint(engine: &dyn Pi
     let (controller, feeder, before) = start_api_transaction_test(engine, false);
     controller.start_transaction().unwrap();
     controller.request_step();
-    wait(
-        || controller.inner.get_transaction_state().is_started(),
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the transaction never started");
+    wait("the transaction to start", || {
+        controller.inner.get_transaction_state().is_started()
+    })
+    .unwrap();
     push_records(&feeder, 0..100);
 
     // The first step after the commit request removes the endpoint before it
@@ -5484,11 +5396,10 @@ pub fn retried_api_commit_keeps_its_input(engine: &dyn PipelineTestEngine) {
     let (controller, feeder, before) = start_api_transaction_test(engine, false);
     let tid = controller.start_transaction().unwrap().transaction_id;
     controller.request_step();
-    wait(
-        || controller.inner.get_transaction_state().is_started(),
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the transaction never started");
+    wait("the transaction to start", || {
+        controller.inner.get_transaction_state().is_started()
+    })
+    .unwrap();
     push_records(&feeder, 0..100);
 
     // The first step after the commit request waits, so the commit cannot
@@ -5502,9 +5413,7 @@ pub fn retried_api_commit_keeps_its_input(engine: &dyn PipelineTestEngine) {
     controller
         .start_commit_transaction(TransactionToCommit::Id(tid))
         .unwrap();
-    entered
-        .recv_timeout(Duration::from_millis(API_TRANSACTION_TIMEOUT_MS))
-        .expect("no step ran after the commit request");
+    recv("a step after the commit request", &entered);
 
     let commit_target = || {
         controller
@@ -5574,11 +5483,10 @@ pub fn multihost_api_transaction_committed_before_it_starts(engine: &dyn Pipelin
 
     let step = controller.step_watcher().borrow().step;
     controller.set_coordination_request(StepRequest::new(step, StepAction::Step, StepInputs::None));
-    wait(
-        || controller.step_watcher().borrow().step > step,
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the coordinator's step never ran");
+    wait("the coordinator's step to run", || {
+        controller.step_watcher().borrow().step > step
+    })
+    .unwrap();
 
     assert_eq!(
         controller.inner.get_transaction_state(),
@@ -5614,8 +5522,8 @@ pub fn multihost_step_status_reports_request_seq(engine: &dyn PipelineTestEngine
     let watcher = controller.step_watcher();
     let status = || *watcher.borrow();
     let wait_for = |what: &str, condition: &dyn Fn() -> bool| {
-        wait(condition, 10_000)
-            .unwrap_or_else(|_| panic!("{what}; last step status: {:?}", status()));
+        wait(what, condition)
+            .unwrap_or_else(|timeout| panic!("{timeout}; last step status: {:?}", status()));
     };
 
     // No numbered request yet.
@@ -5624,7 +5532,7 @@ pub fn multihost_step_status_reports_request_seq(engine: &dyn PipelineTestEngine
 
     // The host reports a numbered `Idle` request and starts no step.
     controller.set_coordination_request(StepRequest::new_idle(step).with_seq(1));
-    wait_for("seq 1 never reported", &|| status().request_seq == Some(1));
+    wait_for("the report of seq 1", &|| status().request_seq == Some(1));
     assert_eq!((status().step, status().action), (step, StepAction::Idle));
 
     // The host reports a `Trigger` request even without a reason to step, and
@@ -5632,10 +5540,10 @@ pub fn multihost_step_status_reports_request_seq(engine: &dyn PipelineTestEngine
     controller.set_coordination_request(
         StepRequest::new(step, StepAction::Trigger, StepInputs::All).with_seq(2),
     );
-    wait_for("seq 2 never reported", &|| status().request_seq == Some(2));
+    wait_for("the report of seq 2", &|| status().request_seq == Some(2));
     assert_eq!((status().step, status().action), (step, StepAction::Idle));
     controller.request_step();
-    wait_for("the triggered step never ran", &|| {
+    wait_for("the triggered step", &|| {
         status().step > step && status().action == StepAction::Idle
     });
     assert_eq!(status().request_seq, Some(2));
@@ -5645,7 +5553,7 @@ pub fn multihost_step_status_reports_request_seq(engine: &dyn PipelineTestEngine
     controller.set_coordination_request(
         StepRequest::new(step, StepAction::Step, StepInputs::None).with_seq(3),
     );
-    wait_for("the requested step never ran", &|| {
+    wait_for("the requested step", &|| {
         status().step > step && status().action == StepAction::Idle
     });
     assert_eq!(status().request_seq, Some(3));
@@ -5653,7 +5561,7 @@ pub fn multihost_step_status_reports_request_seq(engine: &dyn PipelineTestEngine
     // An `Idle` request for an older step starts no step.
     let after = status().step;
     controller.set_coordination_request(StepRequest::new_idle(step).with_seq(4));
-    wait_for("seq 4 never reported", &|| status().request_seq == Some(4));
+    wait_for("the report of seq 4", &|| status().request_seq == Some(4));
     assert_eq!((status().step, status().action), (after, StepAction::Idle));
 
     controller.stop().unwrap();
@@ -5691,11 +5599,10 @@ pub fn api_transaction_committed_during_another_commit(engine: &dyn PipelineTest
     // takes more than one step.
     controller.start_transaction().unwrap();
     controller.request_step();
-    wait(
-        || controller.inner.get_transaction_state().is_started(),
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("transaction X never started");
+    wait("transaction X to start", || {
+        controller.inner.get_transaction_state().is_started()
+    })
+    .unwrap();
     push_records(&feeder, 0..100);
 
     // Right after the first step of X's commit, a client starts transaction
@@ -5713,9 +5620,7 @@ pub fn api_transaction_committed_during_another_commit(engine: &dyn PipelineTest
         .start_commit_transaction(TransactionToCommit::Open)
         .unwrap();
     assert!(
-        receiver
-            .recv_timeout(Duration::from_millis(API_TRANSACTION_TIMEOUT_MS))
-            .expect("X's commit finished in one step, so the test cannot run Y during it"),
+        recv("an unfinished step of X's commit", &receiver),
         "the API refused to start Y during X's commit"
     );
 
@@ -5826,9 +5731,7 @@ fn add_gate(controller: &Controller) -> DeferredQueueEndpoint {
 fn hold_next_step(controller: &Controller, gate: &DeferredQueueEndpoint) {
     let polled = gate.arm();
     controller.request_step();
-    polled
-        .recv_timeout(Duration::from_millis(API_TRANSACTION_TIMEOUT_MS))
-        .expect("the step never polled the gate");
+    recv("the step's poll of the gate", &polled);
 }
 
 /// An API transaction's commit includes the records queued before the commit
@@ -5843,11 +5746,10 @@ pub fn api_transaction_commit_during_a_step_includes_queued_records(
 
     controller.start_transaction().unwrap();
     controller.request_step();
-    wait(
-        || controller.inner.get_transaction_state().is_started(),
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the transaction never started");
+    wait("the transaction to start", || {
+        controller.inner.get_transaction_state().is_started()
+    })
+    .unwrap();
 
     hold_next_step(&controller, &gate);
     push_records(&feeder, 0..100);
@@ -5891,11 +5793,10 @@ pub fn api_transaction_commit_during_a_step_includes_records_of_a_new_endpoint(
 
     controller.start_transaction().unwrap();
     controller.request_step();
-    wait(
-        || controller.inner.get_transaction_state().is_started(),
-        API_TRANSACTION_TIMEOUT_MS,
-    )
-    .expect("the transaction never started");
+    wait("the transaction to start", || {
+        controller.inner.get_transaction_state().is_started()
+    })
+    .unwrap();
 
     hold_next_step(&controller, &gate);
     let late = TransactionalInputEndpoint::new();
@@ -5949,7 +5850,7 @@ pub fn adhoc_insert_removed_before_journaling_replays(engine: &dyn PipelineTestE
         .controller(&circuit, &config, Box::new(|e, _| panic!("error: {e}")))
         .unwrap();
     controller.start();
-    wait(|| !controller.is_replaying(), 10_000).unwrap();
+    wait("the end of the replay", || !controller.is_replaying()).unwrap();
 
     // Hold the journal write of the step that consumes the INSERT until the
     // INSERT has disconnected its endpoint.
@@ -5960,17 +5861,14 @@ pub fn adhoc_insert_removed_before_journaling_replays(engine: &dyn PipelineTestE
             if !names.iter().any(|name| is_adhoc(name)) {
                 return false;
             }
-            let removed = wait(
-                || {
-                    inner
-                        .status
-                        .input_status()
-                        .values()
-                        .filter(|status| is_adhoc(&status.endpoint_name))
-                        .all(|status| status.is_removal_requested())
-                },
-                10_000,
-            );
+            let removed = wait("the removal request for the INSERT's endpoint", || {
+                inner
+                    .status
+                    .input_status()
+                    .values()
+                    .filter(|status| is_adhoc(&status.endpoint_name))
+                    .all(|status| status.is_removal_requested())
+            });
             held.store(removed.is_ok(), Ordering::Release);
             true
         }
@@ -5982,8 +5880,11 @@ pub fn adhoc_insert_removed_before_journaling_replays(engine: &dyn PipelineTestE
     .unwrap();
     // The INSERT returns once its step has taken its input, which is before
     // the step is journaled.
-    wait(|| held.load(Ordering::Acquire), 10_000)
-        .expect("the INSERT did not disconnect its endpoint before its step was journaled");
+    wait(
+        "the INSERT to disconnect its endpoint before a step journals it",
+        || held.load(Ordering::Acquire),
+    )
+    .unwrap();
     controller.stop().unwrap();
 
     // Restart from the journal.
@@ -5999,10 +5900,9 @@ pub fn adhoc_insert_removed_before_journaling_replays(engine: &dyn PipelineTestE
         )
         .unwrap_or_else(|e| panic!("replay failed: {e}"));
     controller.start();
-    let replayed = wait(
-        || !controller.is_replaying() || !errors.lock().unwrap().is_empty(),
-        10_000,
-    );
+    let replayed = wait("the end of the replay", || {
+        !controller.is_replaying() || !errors.lock().unwrap().is_empty()
+    });
     let errors = errors.lock().unwrap().clone();
     replayed.expect("replay never finished");
     assert!(errors.is_empty(), "replay failed: {errors:?}");
@@ -6041,25 +5941,27 @@ pub fn adhoc_insert_removed_before_collection_replays(engine: &dyn PipelineTestE
             if !names.iter().any(|name| is_adhoc(name)) {
                 return false;
             }
-            let removed = wait(
-                || {
-                    inner
-                        .status
-                        .input_status()
-                        .values()
-                        .filter(|status| is_adhoc(&status.endpoint_name))
-                        .all(|status| status.is_removal_requested())
-                },
-                10_000,
-            );
+            let removed = wait("the removal request for the INSERT's endpoint", || {
+                inner
+                    .status
+                    .input_status()
+                    .values()
+                    .filter(|status| is_adhoc(&status.endpoint_name))
+                    .all(|status| status.is_removal_requested())
+            });
             held.store(removed.is_ok(), Ordering::Release);
             true
         }
     }));
     insert_row(&controller, 1).unwrap();
-    wait(|| held.load(Ordering::Acquire), 10_000)
-        .expect("the INSERT did not disconnect its endpoint before the step collected its input");
-    let _ = wait(|| count_rows(&controller, "test_input1") >= 1, 10_000);
+    wait(
+        "the INSERT to disconnect its endpoint before a step collects its input",
+        || held.load(Ordering::Acquire),
+    )
+    .unwrap();
+    let _ = wait("a row in `test_input1`", || {
+        count_rows(&controller, "test_input1") >= 1
+    });
     assert_eq!(count_rows(&controller, "test_input1"), 1);
     controller.stop().unwrap();
 
@@ -6076,10 +5978,9 @@ pub fn adhoc_insert_removed_before_collection_replays(engine: &dyn PipelineTestE
         )
         .unwrap_or_else(|e| panic!("restart failed: {e}"));
     controller.start();
-    let replayed = wait(
-        || !controller.is_replaying() || !errors.lock().unwrap().is_empty(),
-        10_000,
-    );
+    let replayed = wait("the end of the replay", || {
+        !controller.is_replaying() || !errors.lock().unwrap().is_empty()
+    });
     let errors = errors.lock().unwrap().clone();
     assert!(errors.is_empty(), "replay failed: {errors:?}");
     replayed.expect("replay never finished");
@@ -6115,13 +6016,10 @@ pub fn adhoc_insert_before_stop_replays(engine: &dyn PipelineTestEngine) {
             if !takes_adhoc_rows(inner, names) {
                 return false;
             }
-            let stopped = wait(
-                || {
-                    inner.state() == super::PipelineState::Terminated
-                        && inner.status.input_status().is_empty()
-                },
-                10_000,
-            );
+            let stopped = wait("the stopped pipeline to remove its endpoints", || {
+                inner.state() == super::PipelineState::Terminated
+                    && inner.status.input_status().is_empty()
+            });
             held.store(stopped.is_ok(), Ordering::Release);
             true
         }
@@ -6134,7 +6032,9 @@ pub fn adhoc_insert_before_stop_replays(engine: &dyn PipelineTestEngine) {
     );
 
     let controller = restart_from_journal(engine, &config);
-    let _ = wait(|| count_rows(&controller, "test_input1") >= 1, 10_000);
+    let _ = wait("a row in `test_input1`", || {
+        count_rows(&controller, "test_input1") >= 1
+    });
     assert_eq!(
         count_rows(&controller, "test_input1"),
         1,
@@ -6174,10 +6074,9 @@ fn restart_from_journal(engine: &dyn PipelineTestEngine, config: &PipelineConfig
         )
         .unwrap_or_else(|e| panic!("restart failed: {e}"));
     controller.start();
-    let replayed = wait(
-        || !controller.is_replaying() || !errors.lock().unwrap().is_empty(),
-        10_000,
-    );
+    let replayed = wait("the end of the replay", || {
+        !controller.is_replaying() || !errors.lock().unwrap().is_empty()
+    });
     let errors = errors.lock().unwrap().clone();
     assert!(errors.is_empty(), "replay failed: {errors:?}");
     replayed.expect("replay never finished");
@@ -6321,7 +6220,10 @@ pub fn adhoc_insert_with_slow_input_before_stop_replays(engine: &dyn PipelineTes
     }));
 
     insert_row(&controller, 1).unwrap();
-    wait(|| insert_step.load(Ordering::Acquire), 10_000).expect("no step took the INSERT's rows");
+    wait("a step to take the INSERT's rows", || {
+        insert_step.load(Ordering::Acquire)
+    })
+    .unwrap();
 
     // Give `slow` a record to report, and wait until the step has collected
     // the INSERT's reply, so that it waits for `slow` alone.
@@ -6330,22 +6232,19 @@ pub fn adhoc_insert_with_slow_input_before_stop_replays(engine: &dyn PipelineTes
         "2,true,,slow"
     )
     .unwrap();
-    wait(
-        || {
-            let statuses = controller.status().input_status();
-            statuses[&slow_id]
-                .metrics
-                .buffered_records
-                .load(Ordering::Acquire)
-                > 0
-                && statuses.values().all(|status| {
-                    !status.endpoint_name.starts_with("adhoc-ingress-")
-                        || status.progress.lock().unwrap().is_none()
-                })
-        },
-        10_000,
-    )
-    .expect("the step did not collect the INSERT's input");
+    wait("the step to collect the INSERT's input", || {
+        let statuses = controller.status().input_status();
+        statuses[&slow_id]
+            .metrics
+            .buffered_records
+            .load(Ordering::Acquire)
+            > 0
+            && statuses.values().all(|status| {
+                !status.endpoint_name.starts_with("adhoc-ingress-")
+                    || status.progress.lock().unwrap().is_none()
+            })
+    })
+    .unwrap();
 
     // `slow` answers only after the stop removed it.
     controller.initiate_stop();
@@ -6361,7 +6260,9 @@ pub fn adhoc_insert_with_slow_input_before_stop_replays(engine: &dyn PipelineTes
     );
 
     let controller = restart_from_journal(engine, &config);
-    let _ = wait(|| count_rows(&controller, "test_input1") >= 2, 10_000);
+    let _ = wait("two rows in `test_input1`", || {
+        count_rows(&controller, "test_input1") >= 2
+    });
     assert_eq!(
         count_rows(&controller, "test_input1"),
         2,
@@ -6392,17 +6293,15 @@ pub fn reused_input_name_before_stop_replays(engine: &dyn PipelineTestEngine) {
     add_file_input(&controller, &tempdir, "other", "other.csv");
     let steps = controller.status().global_metrics.total_completed_steps();
     controller.request_step();
-    wait(
-        || controller.status().global_metrics.total_completed_steps() > steps,
-        10_000,
-    )
-    .expect("no step journaled the first endpoint");
+    wait("a step to journal the first endpoint", || {
+        controller.status().global_metrics.total_completed_steps() > steps
+    })
+    .unwrap();
     controller.disconnect_input(&old_id);
-    wait(
-        || controller.input_endpoint_id_by_name("source").is_err(),
-        10_000,
-    )
-    .expect("the first endpoint was never removed");
+    wait("the first endpoint to be removed", || {
+        controller.input_endpoint_id_by_name("source").is_err()
+    })
+    .unwrap();
 
     // Hold the step that polls the new `source` until the stop has removed the
     // endpoints.
@@ -6414,20 +6313,20 @@ pub fn reused_input_name_before_stop_replays(engine: &dyn PipelineTestEngine) {
                 return false;
             }
             held.store(true, Ordering::Release);
-            wait(
-                || {
-                    inner.state() == super::PipelineState::Terminated
-                        && inner.status.input_status().is_empty()
-                },
-                10_000,
-            )
-            .expect("the stop never came");
+            wait("the stop to come", || {
+                inner.state() == super::PipelineState::Terminated
+                    && inner.status.input_status().is_empty()
+            })
+            .unwrap();
             true
         }
     }));
     add_file_input(&controller, &tempdir, "source", "new.csv");
     controller.request_step();
-    wait(|| held.load(Ordering::Acquire), 10_000).expect("no step polled the new endpoint");
+    wait("a step to poll the new endpoint", || {
+        held.load(Ordering::Acquire)
+    })
+    .unwrap();
     controller.stop().unwrap();
 
     let controller = restart_from_journal(engine, &config);
@@ -6458,11 +6357,10 @@ pub fn terminated_without_stop_keeps_endpoints(engine: &dyn PipelineTestEngine) 
     add_file_input(&controller, &tempdir, "source", "source.csv");
     let steps = controller.status().global_metrics.total_completed_steps();
     controller.request_step();
-    wait(
-        || controller.status().global_metrics.total_completed_steps() > steps,
-        10_000,
-    )
-    .expect("no step journaled the endpoint");
+    wait("a step to journal the endpoint", || {
+        controller.status().global_metrics.total_completed_steps() > steps
+    })
+    .unwrap();
 
     // Terminate the pipeline, without a stop, during a later step.
     let held = Arc::new(AtomicBool::new(false));
@@ -6478,7 +6376,10 @@ pub fn terminated_without_stop_keeps_endpoints(engine: &dyn PipelineTestEngine) 
         }
     }));
     controller.request_step();
-    wait(|| held.load(Ordering::Acquire), 10_000).expect("no step polled the endpoint");
+    wait("a step to poll the endpoint", || {
+        held.load(Ordering::Acquire)
+    })
+    .unwrap();
     controller.stop().unwrap();
 
     let controller = restart_from_journal(engine, &config);
@@ -6490,7 +6391,7 @@ pub fn terminated_without_stop_keeps_endpoints(engine: &dyn PipelineTestEngine) 
 }
 
 /// A stop must finish even if an input endpoint never answers the step in
-/// progress.  The step gives up after `STOP_INPUT_TIMEOUT` and journals
+/// progress.  The step gives up after `stop_input_timeout` and journals
 /// nothing, and the pipeline can restart from its journal.
 #[engine_test(requires(Storage, FaultTolerance))]
 pub fn silent_input_at_stop_times_out(engine: &dyn PipelineTestEngine) {
@@ -6514,20 +6415,16 @@ pub fn silent_input_at_stop_times_out(engine: &dyn PipelineTestEngine) {
         }
     }));
     controller.request_step();
-    wait(|| polled.load(Ordering::Acquire), 10_000).expect("no step polled the endpoint");
+    wait("a step to poll the endpoint", || {
+        polled.load(Ordering::Acquire)
+    })
+    .unwrap();
 
     // Stop in a thread, so that a stop that never finishes fails the test.
-    let start = std::time::Instant::now();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || sender.send(controller.stop()).unwrap());
-    receiver
-        .recv_timeout(super::STOP_INPUT_TIMEOUT * 6)
-        .expect("the stop never finished")
-        .unwrap();
-    assert!(
-        start.elapsed() >= super::STOP_INPUT_TIMEOUT,
-        "the step did not wait for the endpoint before it gave up"
-    );
+    *controller.inner.stop_input_timeout.lock().unwrap() = Duration::ZERO;
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || sender.send(controller.stop()).unwrap());
+    recv("the end of the stop", &receiver).unwrap();
     // Let the file reader see its `Disconnect`, so that its thread ends.
     silent.forward_held();
 
@@ -6571,17 +6468,23 @@ pub fn input_disconnected_before_journaling_replays(engine: &dyn PipelineTestEng
                 return false;
             }
             reached.store(true, Ordering::Release);
-            let _ = wait(|| released.load(Ordering::Acquire), 10_000);
+            let _ = wait("the test to release the step", || {
+                released.load(Ordering::Acquire)
+            });
             true
         }
     }));
     send_ingress(&endpoint, 2..4);
-    wait(|| reached.load(Ordering::Acquire), 10_000)
-        .expect("the second request's step was never journaled");
+    wait("the second request's step to be journaled", || {
+        reached.load(Ordering::Acquire)
+    })
+    .unwrap();
     controller.disconnect_input(&endpoint_id);
     released.store(true, Ordering::Release);
-    wait(|| count_rows(&controller, "test_input1") == 4, 10_000)
-        .expect("the second request's rows never arrived");
+    wait("the second request's rows to arrive", || {
+        count_rows(&controller, "test_input1") == 4
+    })
+    .unwrap();
     controller.stop().unwrap();
 
     // Restart from the journal.
@@ -6597,10 +6500,9 @@ pub fn input_disconnected_before_journaling_replays(engine: &dyn PipelineTestEng
         )
         .unwrap_or_else(|e| panic!("restart failed: {e}"));
     controller.start();
-    let replayed = wait(
-        || !controller.is_replaying() || !errors.lock().unwrap().is_empty(),
-        10_000,
-    );
+    let replayed = wait("the end of the replay", || {
+        !controller.is_replaying() || !errors.lock().unwrap().is_empty()
+    });
     let errors = errors.lock().unwrap().clone();
     assert!(errors.is_empty(), "replay failed: {errors:?}");
     replayed.expect("replay never finished");
@@ -6650,25 +6552,41 @@ pub fn input_reported_after_disconnect_replays(engine: &dyn PipelineTestEngine) 
         let inner = endpoint.inner.clone();
         move || send_ingress(&inner, 0..2)
     });
-    wait(|| asked.load(Ordering::Acquire), 10_000).expect("no step asked the endpoint for input");
+    wait("a step to ask the endpoint for input", || {
+        asked.load(Ordering::Acquire)
+    })
+    .unwrap();
+    wait("the endpoint to buffer the rows", || {
+        controller.status().num_buffered_input_records() == 2
+    })
+    .unwrap();
 
-    // Disconnect the endpoint, and only then let it answer.  A controller that
-    // stopped waiting for the answer would remove the endpoint meanwhile, so
-    // give it the time to.
+    // Disconnect the endpoint, and only then let it answer.  Each round of the
+    // step's wait looks once whether the endpoint has closed, so the third look
+    // from now shows that a whole round after the disconnect kept the endpoint.
     controller.disconnect_input(&endpoint_id);
-    let _ = wait(
+    let looks = endpoint.closed_looks.load(Ordering::Acquire);
+    let is_kept = || {
+        controller
+            .status()
+            .input_status()
+            .contains_key(&endpoint_id)
+    };
+    wait(
+        "the step to look at the closed endpoint three more times",
         || {
-            !controller
-                .status()
-                .input_status()
-                .contains_key(&endpoint_id)
+            controller.inner.unpark_circuit();
+            endpoint.closed_looks.load(Ordering::Acquire) >= looks + 3 || !is_kept()
         },
-        500,
-    );
+    )
+    .unwrap();
+    assert!(is_kept(), "the step did not wait for the endpoint's answer");
     endpoint.gate.store(true, Ordering::Release);
     request.join().unwrap();
-    wait(|| count_rows(&controller, "test_input1") == 2, 10_000)
-        .expect("the endpoint's rows never arrived");
+    wait("the endpoint's rows to arrive", || {
+        count_rows(&controller, "test_input1") == 2
+    })
+    .unwrap();
     controller.stop().unwrap();
 
     // Restart from the journal.
@@ -6684,10 +6602,9 @@ pub fn input_reported_after_disconnect_replays(engine: &dyn PipelineTestEngine) 
         )
         .unwrap_or_else(|e| panic!("restart failed: {e}"));
     controller.start();
-    let replayed = wait(
-        || !controller.is_replaying() || !errors.lock().unwrap().is_empty(),
-        10_000,
-    );
+    let replayed = wait("the end of the replay", || {
+        !controller.is_replaying() || !errors.lock().unwrap().is_empty()
+    });
     let errors = errors.lock().unwrap().clone();
     assert!(errors.is_empty(), "replay failed: {errors:?}");
     replayed.expect("replay never finished");
@@ -6724,7 +6641,9 @@ pub fn input_collected_while_stopping_replays(engine: &dyn PipelineTestEngine) {
                 return false;
             }
             held.store(true, Ordering::Release);
-            let _ = wait(|| inner.status.input_status().is_empty(), 10_000);
+            let _ = wait("the removal of the endpoint", || {
+                inner.status.input_status().is_empty()
+            });
             true
         }
     }));
@@ -6743,8 +6662,10 @@ pub fn input_collected_while_stopping_replays(engine: &dyn PipelineTestEngine) {
             send_ingress(&endpoint, 0..2);
         }
     });
-    wait(|| held.load(Ordering::Acquire), 10_000)
-        .expect("the new endpoint's step was never journaled");
+    wait("the new endpoint's step to be journaled", || {
+        held.load(Ordering::Acquire)
+    })
+    .unwrap();
     controller.stop().unwrap();
     request.join().unwrap();
 
@@ -6761,10 +6682,9 @@ pub fn input_collected_while_stopping_replays(engine: &dyn PipelineTestEngine) {
         )
         .unwrap_or_else(|e| panic!("restart failed: {e}"));
     controller.start();
-    let replayed = wait(
-        || !controller.is_replaying() || !errors.lock().unwrap().is_empty(),
-        10_000,
-    );
+    let replayed = wait("the end of the replay", || {
+        !controller.is_replaying() || !errors.lock().unwrap().is_empty()
+    });
     let errors = errors.lock().unwrap().clone();
     assert!(errors.is_empty(), "replay failed: {errors:?}");
     replayed.expect("replay never finished");
@@ -6804,19 +6724,20 @@ pub fn input_disconnected_while_paused_is_removed_without_step(engine: &dyn Pipe
             None,
         )
         .unwrap();
+    wait_for_requested_step(&controller);
     let steps = controller.status().global_metrics.total_completed_steps();
 
     controller.disconnect_input(&endpoint_id);
     wait(
+        "the paused pipeline to remove the disconnected endpoint",
         || {
             !controller
                 .status()
                 .input_status()
                 .contains_key(&endpoint_id)
         },
-        10_000,
     )
-    .expect("the paused pipeline never removed the disconnected endpoint");
+    .unwrap();
     assert_eq!(
         controller.status().global_metrics.total_completed_steps(),
         steps
@@ -6865,7 +6786,7 @@ pub fn input_disconnected_before_checkpoint_is_not_restored(engine: &dyn Pipelin
         )
         .unwrap();
     controller.start();
-    wait(|| !controller.is_replaying(), 10_000).unwrap();
+    wait("the end of the replay", || !controller.is_replaying()).unwrap();
 
     // A step journals the endpoint and its input.
     let name = "http";
@@ -6900,10 +6821,9 @@ pub fn input_disconnected_before_checkpoint_is_not_restored(engine: &dyn Pipelin
         )
         .unwrap_or_else(|e| panic!("restart failed: {e}"));
     controller.start();
-    let replayed = wait(
-        || !controller.is_replaying() || !errors.lock().unwrap().is_empty(),
-        10_000,
-    );
+    let replayed = wait("the end of the replay", || {
+        !controller.is_replaying() || !errors.lock().unwrap().is_empty()
+    });
     let errors = errors.lock().unwrap().clone();
     assert!(errors.is_empty(), "restart failed: {errors:?}");
     replayed.expect("replay never finished");
@@ -6911,7 +6831,9 @@ pub fn input_disconnected_before_checkpoint_is_not_restored(engine: &dyn Pipelin
         controller.input_endpoint_id_by_name(name).is_err(),
         "the restart brought back the disconnected endpoint"
     );
-    let _ = wait(|| count_rows(&controller, "test_input1") >= 2, 10_000);
+    let _ = wait("two rows in `test_input1`", || {
+        count_rows(&controller, "test_input1") >= 2
+    });
     assert_eq!(count_rows(&controller, "test_input1"), 2);
     controller.stop().unwrap();
 }
@@ -6962,16 +6884,21 @@ pub fn disconnected_input_is_not_restarted(engine: &dyn PipelineTestEngine) {
     let sent = |endpoint: &QueueGatedEndpoint, command| {
         endpoint.commands.lock().unwrap().contains(&command)
     };
-    wait(
-        || sent(&gated, "Extend") && sent(&witness, "Extend"),
-        10_000,
-    )
-    .expect("the endpoints never started");
+    wait("the endpoints to start", || {
+        sent(&gated, "Extend") && sent(&witness, "Extend")
+    })
+    .unwrap();
     let paused = |endpoint: &QueueGatedEndpoint| sent(endpoint, "Pause");
     controller.pause_input_endpoint("gated").unwrap();
     controller.pause_input_endpoint("witness").unwrap();
-    wait(|| paused(&gated) && paused(&witness), 10_000).expect("the endpoints never paused");
-    wait(|| asked.load(Ordering::Acquire), 10_000).expect("no step asked `gated` for input");
+    wait("the endpoints to pause", || {
+        paused(&gated) && paused(&witness)
+    })
+    .unwrap();
+    wait("a step to ask `gated` for input", || {
+        asked.load(Ordering::Acquire)
+    })
+    .unwrap();
 
     controller.disconnect_input(&ids[0]);
 
@@ -6996,11 +6923,10 @@ pub fn disconnected_input_is_not_restarted(engine: &dyn PipelineTestEngine) {
 
     controller.start_input_endpoint("gated").unwrap();
     controller.start_input_endpoint("witness").unwrap();
-    wait(
-        || witness.commands.lock().unwrap().last() == Some(&"Extend"),
-        10_000,
-    )
-    .expect("the backpressure thread never restarted `witness`");
+    wait("the backpressure thread to restart `witness`", || {
+        witness.commands.lock().unwrap().last() == Some(&"Extend")
+    })
+    .unwrap();
     let commands = gated.commands.lock().unwrap().clone();
     let disconnect = commands
         .iter()
@@ -7035,28 +6961,31 @@ pub fn input_disconnected_while_queued_gets_queue_first(engine: &dyn PipelineTes
             None,
         )
         .unwrap();
-    wait(
-        || endpoint.commands.lock().unwrap().contains(&"Extend"),
-        10_000,
-    )
-    .expect("the endpoint never started");
+    wait("the endpoint to start", || {
+        endpoint.commands.lock().unwrap().contains(&"Extend")
+    })
+    .unwrap();
 
     // Hold a step inside its request for input.
     endpoint.request_gate.store(false, Ordering::Release);
     controller.request_step();
-    wait(|| endpoint.request_held.load(Ordering::Acquire), 10_000)
-        .expect("no step asked the endpoint for input");
+    wait("a step to ask the endpoint for input", || {
+        endpoint.request_held.load(Ordering::Acquire)
+    })
+    .unwrap();
 
-    // Disconnect meanwhile.  Before the fix, `Disconnect` arrived at once.
+    // Disconnect meanwhile.  The disconnect must wait for the lock that the
+    // step holds during its request.
     let disconnector = thread::spawn({
         let inner = controller.inner.clone();
         move || inner.disconnect_input(&id)
     });
-    let overtook = wait(
-        || endpoint.commands.lock().unwrap().contains(&"Disconnect"),
-        500,
-    )
-    .is_ok();
+    let overtook = || endpoint.commands.lock().unwrap().contains(&"Disconnect");
+    wait("the disconnect to start", || {
+        overtook() || controller.status().inputs.is_locked_exclusive()
+    })
+    .unwrap();
+    let overtook = overtook();
     endpoint.request_gate.store(true, Ordering::Release);
     disconnector.join().unwrap();
 
@@ -7108,8 +7037,9 @@ fn send_ingress_with_force(endpoint: &HttpInputEndpoint, ids: Range<u32>, force:
         )
         .await
         .unwrap();
+        let started = tokio::time::Instant::now();
         endpoint
-            .complete_request(payload, force, None, tokio::time::Instant::now())
+            .complete_request(payload, force, None, started)
             .await
             .unwrap();
     });
@@ -7117,16 +7047,13 @@ fn send_ingress_with_force(endpoint: &HttpInputEndpoint, ids: Range<u32>, force:
 
 /// Waits until the input that `token` identifies completes.
 fn wait_for_completion(controller: &Controller, token: &CompletionToken) {
-    wait(
-        || {
-            matches!(
-                controller.completion_status(token),
-                Ok(Some(step)) if controller.status().global_metrics.total_completed_steps() >= step
-            )
-        },
-        default_timeout_ms(),
-    )
-    .expect("the /ingress input never completed");
+    wait("the /ingress input to complete", || {
+        matches!(
+            controller.completion_status(token),
+            Ok(Some(step)) if controller.status().global_metrics.total_completed_steps() >= step
+        )
+    })
+    .unwrap();
 }
 
 /// Replay must not feed a journaled step's input to the circuit while it
@@ -7175,7 +7102,7 @@ pub fn replay_does_not_feed_http_input_during_commit(engine: &dyn PipelineTestEn
         .controller(&circuit, &config, Box::new(|e, _| panic!("error: {e}")))
         .unwrap();
     controller.start();
-    wait(|| !controller.is_replaying(), default_timeout_ms()).unwrap();
+    wait("the end of the replay", || !controller.is_replaying()).unwrap();
     let first_tid = controller.start_transaction().unwrap().transaction_id;
     let token = ingress_rows(&controller, FIRST, 0..RECORDS);
     controller
@@ -7200,8 +7127,8 @@ pub fn replay_does_not_feed_http_input_during_commit(engine: &dyn PipelineTestEn
                 let first_pending =
                     |state: &TransactionState| state.tid().is_some_and(|tid| tid <= first_tid);
                 let _ = wait(
+                    "the commit to start or the first transaction to end",
                     || state().is_some_and(|state| state.is_committing() || !first_pending(&state)),
-                    default_timeout_ms(),
                 );
                 flushed_in_commit.store(
                     state().is_some_and(|state| state.is_committing() && first_pending(&state)),
@@ -7225,10 +7152,9 @@ pub fn replay_does_not_feed_http_input_during_commit(engine: &dyn PipelineTestEn
         .unwrap_or_else(|e| panic!("replay failed: {e}"));
     let _ = restarted.set(controller.clone());
     controller.start();
-    let replayed = wait(
-        || !controller.is_replaying() || !errors.lock().unwrap().is_empty(),
-        default_timeout_ms(),
-    );
+    let replayed = wait("the end of the replay", || {
+        !controller.is_replaying() || !errors.lock().unwrap().is_empty()
+    });
     let errors = errors.lock().unwrap().clone();
     assert!(errors.is_empty(), "replay failed: {errors:?}");
     replayed.expect("replay never finished");
@@ -7237,10 +7163,9 @@ pub fn replay_does_not_feed_http_input_during_commit(engine: &dyn PipelineTestEn
         "replay handed the second request's input to its endpoint during a commit"
     );
     // Replay can finish before the ad hoc snapshot includes its last step.
-    let _ = wait(
-        || count_rows(&controller, "test_input1") > RECORDS as i64,
-        default_timeout_ms(),
-    );
+    let _ = wait("the row after the replayed records", || {
+        count_rows(&controller, "test_input1") > RECORDS as i64
+    });
     assert_eq!(count_rows(&controller, "test_input1"), RECORDS as i64 + 1);
     controller.stop().unwrap();
 }
@@ -7279,7 +7204,7 @@ pub fn replay_fails_if_input_is_fed_before_commit(engine: &dyn PipelineTestEngin
         .controller(&circuit, &config, Box::new(|e, _| panic!("error: {e}")))
         .unwrap();
     controller.start();
-    wait(|| !controller.is_replaying(), default_timeout_ms()).unwrap();
+    wait("the end of the replay", || !controller.is_replaying()).unwrap();
     controller.start_transaction().unwrap();
     let token = ingress_rows(&controller, FIRST, 0..10);
     controller
@@ -7308,8 +7233,10 @@ pub fn replay_fails_if_input_is_fed_before_commit(engine: &dyn PipelineTestEngin
         )
         .unwrap_or_else(|e| panic!("restart failed: {e}"));
     controller.start();
-    wait(|| !errors.lock().unwrap().is_empty(), default_timeout_ms())
-        .expect("replay did not detect input fed before a commit");
+    wait("replay to detect input fed before a commit", || {
+        !errors.lock().unwrap().is_empty()
+    })
+    .unwrap();
     let errors = errors.lock().unwrap().clone();
     assert!(
         errors
@@ -7350,7 +7277,7 @@ pub fn replay_does_not_wait_for_endpoint_without_journaled_input(engine: &dyn Pi
         .controller(&circuit, &config, Box::new(|e, _| panic!("error: {e}")))
         .unwrap();
     controller.start();
-    wait(|| !controller.is_replaying(), default_timeout_ms()).unwrap();
+    wait("the end of the replay", || !controller.is_replaying()).unwrap();
 
     // Register BLOCKED.  Its `open` blocks until the test sends on `open_gate`.
     let (open_gate, gate) = std::sync::mpsc::channel();
@@ -7371,16 +7298,13 @@ pub fn replay_does_not_wait_for_endpoint_without_journaled_input(engine: &dyn Pi
             )
         }
     });
-    wait(
-        || {
-            controller
-                .status()
-                .input_status()
-                .values()
-                .any(|status| status.endpoint_name == BLOCKED)
-        },
-        default_timeout_ms(),
-    )
+    wait("the blocked endpoint in the status", || {
+        controller
+            .status()
+            .input_status()
+            .values()
+            .any(|status| status.endpoint_name == BLOCKED)
+    })
     .unwrap();
 
     // The checkpoint records BLOCKED, and the step that takes OPENED's row
@@ -7393,7 +7317,8 @@ pub fn replay_does_not_wait_for_endpoint_without_journaled_input(engine: &dyn Pi
     controller.stop().unwrap();
 
     // Restart from the checkpoint and the journal.  The restart replays the
-    // journal, so a replay that waits forever blocks it: give it a deadline.
+    // journal, so a replay that waits forever blocks it: restart on another
+    // thread.
     let errors = Arc::new(Mutex::new(Vec::new()));
     let (sender, receiver) = std::sync::mpsc::channel();
     // The restart runs on a thread of its own, which cannot borrow the engine, so it takes the
@@ -7411,15 +7336,12 @@ pub fn replay_does_not_wait_for_endpoint_without_journaled_input(engine: &dyn Pi
             ));
         }
     });
-    let controller = receiver
-        .recv_timeout(Duration::from_secs(30))
-        .expect("restart never finished")
+    let controller = recv("the restarted controller", &receiver)
         .unwrap_or_else(|e| panic!("restart failed: {e}"));
     controller.start();
-    let replayed = wait(
-        || !controller.is_replaying() || !errors.lock().unwrap().is_empty(),
-        default_timeout_ms(),
-    );
+    let replayed = wait("the end of the replay", || {
+        !controller.is_replaying() || !errors.lock().unwrap().is_empty()
+    });
     let errors = errors.lock().unwrap().clone();
     assert!(errors.is_empty(), "replay failed: {errors:?}");
     replayed.expect("replay never finished");
@@ -7465,11 +7387,10 @@ pub fn replay_failure_is_recorded_as_fatal_error(engine: &dyn PipelineTestEngine
         .controller(&circuit, &config, Box::new(|e, _| panic!("error: {e}")))
         .unwrap();
     controller.start();
-    wait(
-        || controller.status().num_total_processed_records() == 3,
-        default_timeout_ms(),
-    )
-    .expect("the input was never processed");
+    wait("the input to be processed", || {
+        controller.status().num_total_processed_records() == 3
+    })
+    .unwrap();
     controller.stop().unwrap();
 
     // Change the input, with the same length, so that the replay reads
@@ -7484,11 +7405,10 @@ pub fn replay_failure_is_recorded_as_fatal_error(engine: &dyn PipelineTestEngine
         })
         .unwrap();
     controller.start();
-    wait(
-        || controller.status().global_metrics.get_state() == crate::PipelineState::Terminated,
-        default_timeout_ms(),
-    )
-    .expect("the replay failure did not stop the pipeline");
+    wait("the replay failure to stop the pipeline", || {
+        controller.status().global_metrics.get_state() == crate::PipelineState::Terminated
+    })
+    .unwrap();
 
     let fatal_error = controller
         .status()
@@ -7583,8 +7503,11 @@ fn restored_adhoc_insert(engine: &dyn PipelineTestEngine, fault_tolerance: bool,
         .controller(&circuit, &config, Box::new(|e, _| panic!("error: {e}")))
         .unwrap();
     controller.start();
-    wait(|| !controller.is_replaying(), 10_000).unwrap();
-    wait(|| controller.pipeline_complete(), 10_000).expect("the new pipeline never completed");
+    wait("the end of the replay", || !controller.is_replaying()).unwrap();
+    wait("the new pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
 
     // While the pipeline is paused, an INSERT adds its endpoint and then
     // waits for the pipeline to run.  Take a checkpoint in that window.
@@ -7593,8 +7516,10 @@ fn restored_adhoc_insert(engine: &dyn PipelineTestEngine, fault_tolerance: bool,
         let controller = controller.clone();
         move || insert_row(&controller, 1)
     });
-    wait(|| !adhoc_input_endpoints(&controller).is_empty(), 10_000)
-        .expect("the INSERT never added its endpoint");
+    wait("the INSERT to add its endpoint", || {
+        !adhoc_input_endpoints(&controller).is_empty()
+    })
+    .unwrap();
     controller.checkpoint().unwrap();
     if resume {
         controller.start();
@@ -7618,10 +7543,9 @@ fn restored_adhoc_insert(engine: &dyn PipelineTestEngine, fault_tolerance: bool,
         )
         .unwrap_or_else(|e| panic!("restart failed: {e}"));
     controller.start();
-    let started = wait(
-        || !controller.is_replaying() || !errors.lock().unwrap().is_empty(),
-        10_000,
-    );
+    let started = wait("the end of the replay", || {
+        !controller.is_replaying() || !errors.lock().unwrap().is_empty()
+    });
     assert!(
         errors.lock().unwrap().is_empty(),
         "restart failed: {:?}",
@@ -7630,8 +7554,10 @@ fn restored_adhoc_insert(engine: &dyn PipelineTestEngine, fault_tolerance: bool,
     started.expect("replay never finished");
 
     assert_eq!(adhoc_input_endpoints(&controller), Vec::<String>::new());
-    wait(|| controller.pipeline_complete(), 10_000)
-        .expect("the pipeline never completed after the restart");
+    wait("the pipeline to complete after the restart", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
 
     // Ad hoc INSERTs still work, and only an INSERT that completed and was
     // journaled before the stop survives it.
@@ -7639,10 +7565,9 @@ fn restored_adhoc_insert(engine: &dyn PipelineTestEngine, fault_tolerance: bool,
     let expected = if resume && fault_tolerance { 2 } else { 1 };
     // An INSERT returns once its step has taken its input, before the ad hoc
     // snapshot includes it.
-    let _ = wait(
-        || count_rows(&controller, "test_input1") >= expected,
-        default_timeout_ms(),
-    );
+    let _ = wait("the expected rows in `test_input1`", || {
+        count_rows(&controller, "test_input1") >= expected
+    });
     assert_eq!(count_rows(&controller, "test_input1"), expected);
     controller.stop().unwrap();
 }
@@ -7765,14 +7690,13 @@ pub fn replay_removes_endpoint_missing_from_checkpoint(engine: &dyn PipelineTest
         .controller(&circuit, &config, Box::new(|e, _| panic!("error: {e}")))
         .unwrap();
     controller.start();
-    wait(|| !controller.is_replaying(), default_timeout_ms()).unwrap();
+    wait("the end of the replay", || !controller.is_replaying()).unwrap();
 
     // Insert a row and wait for the INSERT's endpoint to go away.
     insert_row(&controller, 1).unwrap();
-    wait(
-        || adhoc_input_endpoints(&controller).is_empty(),
-        default_timeout_ms(),
-    )
+    wait("the removal of the INSERT's endpoint", || {
+        adhoc_input_endpoints(&controller).is_empty()
+    })
     .unwrap();
 
     // No step has journaled the removal yet, so the checkpoint omits the
@@ -7797,17 +7721,15 @@ pub fn replay_removes_endpoint_missing_from_checkpoint(engine: &dyn PipelineTest
         )
         .unwrap_or_else(|e| panic!("restart failed: {e}"));
     controller.start();
-    let replayed = wait(
-        || !controller.is_replaying() || !errors.lock().unwrap().is_empty(),
-        default_timeout_ms(),
-    );
+    let replayed = wait("the end of the replay", || {
+        !controller.is_replaying() || !errors.lock().unwrap().is_empty()
+    });
     let errors = errors.lock().unwrap().clone();
     assert!(errors.is_empty(), "replay failed: {errors:?}");
     replayed.expect("replay never finished");
-    let _ = wait(
-        || count_rows(&controller, "test_input1") >= 2,
-        default_timeout_ms(),
-    );
+    let _ = wait("two rows in `test_input1`", || {
+        count_rows(&controller, "test_input1") >= 2
+    });
     assert_eq!(count_rows(&controller, "test_input1"), 2);
     controller.stop().unwrap();
 }
@@ -7855,7 +7777,7 @@ impl TransactionalInputEndpoint {
         let mut guard = self.details.lock().unwrap();
         let details = guard.as_mut().unwrap();
         let parsed = details.parser.parse(data.as_bytes(), None);
-        details.queue.push(parsed, Timestamp::now());
+        details.queue.push(parsed, Timestamp::UNIX_EPOCH);
         self.closed.store(true, Ordering::Release);
         guard.take();
     }
@@ -7864,7 +7786,7 @@ impl TransactionalInputEndpoint {
     /// has already opened it, ahead of the input queued next.
     fn start_transaction(&self, label: &str) {
         self.push_entry(
-            InputQueueEntry::new_with_aux(Timestamp::now(), ())
+            InputQueueEntry::new_with_aux(Timestamp::UNIX_EPOCH, ())
                 .with_start_transaction(Some(Some(label.to_string()))),
         );
     }
@@ -7874,7 +7796,7 @@ impl TransactionalInputEndpoint {
     /// has done this.
     fn commit_transaction(&self) {
         self.push_entry(
-            InputQueueEntry::new_with_aux(Timestamp::now(), ()).with_commit_transaction(true),
+            InputQueueEntry::new_with_aux(Timestamp::UNIX_EPOCH, ()).with_commit_transaction(true),
         );
     }
 
@@ -7883,7 +7805,7 @@ impl TransactionalInputEndpoint {
         let mut guard = self.details.lock().unwrap();
         let details = guard.as_mut().unwrap();
         let parsed = details.parser.parse(data.as_bytes(), None);
-        details.queue.push(parsed, Timestamp::now());
+        details.queue.push(parsed, Timestamp::UNIX_EPOCH);
     }
 
     fn push_entry(&self, entry: InputQueueEntry<(), Box<dyn InputBuffer>>) {
@@ -7895,6 +7817,50 @@ impl TransactionalInputEndpoint {
             .queue
             .push_entry(entry, Vec::new());
     }
+}
+
+/// The rounds of the circuit thread's loop that [`steps_in_rounds`] watches.
+const ROUNDS: u64 = 20;
+
+/// Wakes the circuit thread until it has gone `rounds` times through the part of
+/// its loop that takes commands, handles checkpoints, and selects the
+/// inputs of the next step, or has ended.  The first round can have begun before
+/// the call.
+fn wait_for_rounds(controller: &Controller, rounds: u64) {
+    let done = Arc::new(AtomicU64::new(0));
+    *controller.inner.step_selection_hook.lock().unwrap() = Some(Box::new({
+        let done = done.clone();
+        move |_| done.fetch_add(1, Ordering::AcqRel) + 1 == rounds
+    }));
+    wait("the circuit thread to finish every round", || {
+        controller.inner.unpark_circuit();
+        done.load(Ordering::Acquire) == rounds
+            || controller.inner.state() == super::PipelineState::Terminated
+    })
+    .unwrap();
+}
+
+/// Returns the number of steps that the circuit thread takes in [`ROUNDS`]
+/// rounds of its loop.  A thread that spins takes a step in each round; one that
+/// has nothing to do parks in each.
+fn steps_in_rounds(controller: &Controller) -> u64 {
+    let metrics = &controller.status().global_metrics;
+    let before = metrics.total_initiated_steps();
+    wait_for_rounds(controller, ROUNDS);
+    // The thread takes commands again after it has acted on the last round.
+    wait_for_earlier_commands(controller);
+    metrics.total_initiated_steps() - before
+}
+
+/// Checks that the requested suspend, whose result goes to `receiver`, still
+/// waits after the circuit thread has tried it once more.
+fn assert_suspend_waits<T>(controller: &Controller, receiver: &mpsc::Receiver<T>) {
+    wait_for_rounds(controller, 2);
+    let activity = controller.checkpoint_activity();
+    assert!(
+        matches!(activity, CheckpointActivity::Delayed { .. }) && receiver.try_recv().is_err(),
+        "the suspend does not wait for the barrier: {activity:?}"
+    );
 }
 
 /// A fatally failed reader stays visible, but its unflushed input cannot be
@@ -7916,7 +7882,7 @@ pub fn failed_connector_with_buffered_input_does_not_spin_the_circuit(
         .controller(
             &identity(&[None, None]),
             &config,
-            Box::new(|e, _| tprintln!("controller error: {e}")),
+            Box::new(|e, _| info!("controller error: {e}")),
         )
         .unwrap();
     controller.start();
@@ -7941,11 +7907,8 @@ pub fn failed_connector_with_buffered_input_does_not_spin_the_circuit(
     assert!(failed.is_closed());
     assert_eq!(controller.status().num_buffered_input_records(), 100);
 
-    // Match the existing committed-connector spin test: no input, clock or
-    // checkpoint timer can legitimately keep taking steps during this window.
-    let before = controller.status().global_metrics.total_initiated_steps();
-    sleep(Duration::from_secs(1));
-    let steps = controller.status().global_metrics.total_initiated_steps() - before;
+    // No input, clock or checkpoint timer can keep taking steps here.
+    let steps = steps_in_rounds(&controller);
     let retained_fatal = controller
         .status()
         .input_status()
@@ -7965,10 +7928,9 @@ pub fn failed_connector_with_buffered_input_does_not_spin_the_circuit(
 
     // Parking must not become a hang: the other reader can still advance.
     healthy.push("2,true,,bar\n");
-    let progressed = wait(
-        || controller.status().num_total_processed_records() == 1,
-        10_000,
-    )
+    let progressed = wait("the record to be processed", || {
+        controller.status().num_total_processed_records() == 1
+    })
     .is_ok();
     controller.stop().unwrap();
 
@@ -7977,8 +7939,8 @@ pub fn failed_connector_with_buffered_input_does_not_spin_the_circuit(
         "the failed connector lost its status or error"
     );
     assert!(
-        steps < 10,
-        "the circuit took {steps} empty steps in a second after its reader failed"
+        steps < ROUNDS / 2,
+        "the circuit took {steps} empty steps in {ROUNDS} rounds after its reader failed"
     );
     assert!(
         !polls_failed,
@@ -8120,62 +8082,58 @@ pub fn committed_connector_input_does_not_spin_the_circuit(engine: &dyn Pipeline
     holder.start_transaction("t");
     committer.start_transaction("t");
     committer.push("1,true,,foo\n");
-    wait(
-        || participates("holder") && participates("committer"),
-        default_timeout_ms(),
-    )
-    .expect("the connectors never opened a transaction");
+    wait("the connectors to open a transaction", || {
+        participates("holder") && participates("committer")
+    })
+    .unwrap();
 
     // `committer` commits its part. From here the controller stops polling it.
     committer.commit_transaction();
-    wait(|| committed("committer"), default_timeout_ms())
-        .expect("the connector never committed its part of the transaction");
+    wait(
+        "the connector to commit its part of the transaction",
+        || committed("committer"),
+    )
+    .unwrap();
 
     // Input it buffers now cannot be consumed until the transaction commits.
     committer.push(&"2,true,,foo\n".repeat(100));
-    wait(
-        || controller.status().num_buffered_input_records() == 100,
-        default_timeout_ms(),
-    )
-    .expect("the committed connector's input was consumed after all");
+    wait("100 buffered records of the committed connector", || {
+        controller.status().num_buffered_input_records() == 100
+    })
+    .unwrap();
 
     // Nothing the next step can consume is buffered, so the circuit thread
     // must stay parked.
-    let before = controller.status().global_metrics.total_initiated_steps();
-    sleep(Duration::from_secs(1));
-    let steps = controller.status().global_metrics.total_initiated_steps() - before;
+    let steps = steps_in_rounds(&controller);
     assert!(
-        steps < 10,
-        "the circuit thread took {steps} steps in a second with nothing to consume"
+        steps < ROUNDS / 2,
+        "the circuit thread took {steps} steps in {ROUNDS} rounds with nothing to consume"
     );
 
     // The pipeline is parked, not wedged: input on the connector that is still
     // polled gets processed.
     let processed = controller.status().num_total_processed_records();
     holder.push("3,true,,foo\n");
-    wait(
-        || controller.status().num_total_processed_records() > processed,
-        default_timeout_ms(),
-    )
-    .expect("input on a polled connector was never processed");
+    wait("input on a polled connector to be processed", || {
+        controller.status().num_total_processed_records() > processed
+    })
+    .unwrap();
 
     // Committing the transaction releases the backlog.
     holder.commit_transaction();
-    wait(
-        || controller.status().num_buffered_input_records() == 0,
-        default_timeout_ms(),
-    )
-    .expect("the backlog was never consumed after the transaction committed");
+    wait("the backlog to be consumed after the commit", || {
+        controller.status().num_buffered_input_records() == 0
+    })
+    .unwrap();
 
     // The step that drains the backlog is not the one that ends the
     // transaction: the circuit thread clears the state on a later pass, once
     // it sees the commit finished. Waiting for that is not the same as
     // asserting it, which raced the commit under load.
-    wait(
-        || controller.inner.get_transaction_state() == TransactionState::None,
-        default_timeout_ms(),
-    )
-    .expect("the transaction never finished committing");
+    wait("the transaction to finish committing", || {
+        controller.inner.get_transaction_state() == TransactionState::None
+    })
+    .unwrap();
 
     controller.stop().unwrap();
 }
@@ -8305,7 +8263,7 @@ impl ManualInputEndpoint {
         let mut guard = self.details.lock().unwrap();
         let details = guard.as_mut().unwrap();
         let parsed = details.parser.parse(data.as_bytes(), None);
-        details.queue.push(parsed, Timestamp::now());
+        details.queue.push(parsed, Timestamp::UNIX_EPOCH);
     }
 
     /// Flushes the queued records to the circuit and reports them to the
@@ -8351,30 +8309,37 @@ pub fn paused_pipeline_does_not_poll_buffered_input(engine: &dyn PipelineTestEng
 
     // A running pipeline takes buffered input.
     endpoint.push("1,true,,foo\n2,true,,foo\n");
-    wait(|| status.num_total_processed_records() == 2, 10_000)
-        .expect("a running pipeline did not take buffered input");
+    wait("a running pipeline to take buffered input", || {
+        status.num_total_processed_records() == 2
+    })
+    .unwrap();
 
     // A paused pipeline does not, even in a step that something else requests.
     controller.pause();
-    wait(|| reported_state() == super::PipelineState::Paused, 10_000)
-        .expect("the circuit thread never reported the pause");
+    wait("the circuit thread to report the pause", || {
+        reported_state() == super::PipelineState::Paused
+    })
+    .unwrap();
     endpoint.push("3,true,,foo\n");
     let steps = status.global_metrics.total_completed_steps();
     controller.request_step();
-    wait(
-        || status.global_metrics.total_completed_steps() > steps,
-        10_000,
-    )
-    .expect("no step");
+    wait("a step", || {
+        status.global_metrics.total_completed_steps() > steps
+    })
+    .unwrap();
     assert_eq!(status.num_total_processed_records(), 2);
     assert_eq!(status.num_buffered_input_records(), 1);
 
     // Starting the pipeline releases the input.
     controller.start();
-    wait(|| reported_state() == super::PipelineState::Running, 10_000)
-        .expect("the circuit thread never reported the start");
-    wait(|| status.num_total_processed_records() == 3, 10_000)
-        .expect("a started pipeline did not take buffered input");
+    wait("the circuit thread to report the start", || {
+        reported_state() == super::PipelineState::Running
+    })
+    .unwrap();
+    wait("a started pipeline to take buffered input", || {
+        status.num_total_processed_records() == 3
+    })
+    .unwrap();
     controller.stop().unwrap();
 }
 
@@ -8418,36 +8383,33 @@ pub fn paused_suspend_polls_barrier_input(engine: &dyn PipelineTestEngine) {
 
     // The endpoint reaches a barrier.
     endpoint.push("1,true,,foo\n");
-    wait(|| status.num_total_processed_records() == 1, 10_000)
-        .expect("a running pipeline did not take buffered input");
+    wait("a running pipeline to take buffered input", || {
+        status.num_total_processed_records() == 1
+    })
+    .unwrap();
     assert!(status.input_status()[&id].is_barrier());
 
     // While paused, the endpoint buffers input that passes the barrier.  A step
     // does not take it.
     controller.pause();
-    wait(
-        || status.global_metrics.reported_state() == super::PipelineState::Paused,
-        10_000,
-    )
-    .expect("the circuit thread never reported the pause");
+    wait("the circuit thread to report the pause", || {
+        status.global_metrics.reported_state() == super::PipelineState::Paused
+    })
+    .unwrap();
     endpoint.push("2,true,,foo\n");
     endpoint.release_barrier();
     let steps = status.global_metrics.total_completed_steps();
     controller.request_step();
-    wait(
-        || status.global_metrics.total_completed_steps() > steps,
-        10_000,
-    )
-    .expect("no step");
+    wait("a step", || {
+        status.global_metrics.total_completed_steps() > steps
+    })
+    .unwrap();
     assert_eq!(status.num_total_processed_records(), 1);
 
     // A suspend takes it.
     let (sender, receiver) = mpsc::channel();
     controller.start_suspend(Box::new(move |result| sender.send(result).unwrap()));
-    receiver
-        .recv_timeout(Duration::from_secs(20))
-        .expect("the suspend waited for the pipeline to start")
-        .expect("the suspend failed");
+    recv("the end of the suspend", &receiver).expect("the suspend failed");
     assert_eq!(status.num_total_processed_records(), 2);
     let _ = controller.stop();
 }
@@ -8485,8 +8447,10 @@ pub fn paused_pipeline_polls_until_it_first_runs(engine: &dyn PipelineTestEngine
     endpoint.push("1,true,,foo\n");
     controller.request_step();
     let status = controller.status();
-    wait(|| status.num_total_processed_records() == 1, 10_000)
-        .expect("a pipeline that never ran did not poll its endpoint");
+    wait("a pipeline that never ran to poll its endpoint", || {
+        status.num_total_processed_records() == 1
+    })
+    .unwrap();
     controller.stop().unwrap();
 }
 
@@ -8502,11 +8466,12 @@ pub fn paused_pipeline_polls_until_it_first_runs(engine: &dyn PipelineTestEngine
 #[engine_test(requires(WallClock))]
 pub fn step_request_at_start_polls_all_inputs(engine: &dyn PipelineTestEngine) {
     init_test_logger();
-    // With an hour between ticks, only a step request adds a tick.
+    // With a millennium between ticks, only a step request adds a tick.
+    const MILLENNIUM_USECS: u64 = 1000 * 365 * 24 * 3600 * 1_000_000;
     let config: PipelineConfig = serde_json::from_value(json!({
         "name": "test",
         "workers": 1,
-        "clock_resolution_usecs": 3_600_000_000u64,
+        "clock_resolution_usecs": MILLENNIUM_USECS,
     }))
     .unwrap();
     let controller = engine
@@ -8525,11 +8490,10 @@ pub fn step_request_at_start_polls_all_inputs(engine: &dyn PipelineTestEngine) {
     // Only a pipeline that ran selects the inputs of a paused step.
     controller.start();
     controller.pause();
-    wait(
-        || metrics.reported_state() == super::PipelineState::Paused,
-        10_000,
-    )
-    .expect("the circuit thread never reported the pause");
+    wait("the circuit thread to report the pause", || {
+        metrics.reported_state() == super::PipelineState::Paused
+    })
+    .unwrap();
 
     // Hold the circuit thread after it selects the inputs of a paused step.
     let (entered_sender, entered) = mpsc::channel();
@@ -8543,9 +8507,7 @@ pub fn step_request_at_start_polls_all_inputs(engine: &dyn PipelineTestEngine) {
         true
     }));
     controller.inner.unpark_circuit();
-    entered
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the circuit thread did not select paused inputs");
+    recv("a selection of the paused inputs", &entered);
 
     // The circuit thread waits, so the number of ticks does not change.
     let ticks = status.num_total_processed_records();
@@ -8555,8 +8517,10 @@ pub fn step_request_at_start_polls_all_inputs(engine: &dyn PipelineTestEngine) {
     controller.request_step();
     release.send(()).unwrap();
 
-    wait(|| status.num_total_processed_records() == ticks + 1, 10_000)
-        .expect("the clock did not tick after the start");
+    wait("the clock to tick after the start", || {
+        status.num_total_processed_records() == ticks + 1
+    })
+    .unwrap();
     controller.stop().unwrap();
 }
 
@@ -8612,12 +8576,16 @@ pub fn multihost_paused_step_polls_only_http_input(engine: &dyn PipelineTestEngi
         StepAction::Step,
         StepInputs::Paused,
     ));
-    wait(|| controller.step_watcher().borrow().step > step, 10_000)
-        .expect("the coordinator's step never ran");
+    wait("the coordinator's step to run", || {
+        controller.step_watcher().borrow().step > step
+    })
+    .unwrap();
 
     let status = controller.status();
-    wait(|| status.num_total_processed_records() == 2, 10_000)
-        .expect("the step did not take the HTTP input");
+    wait("the step to take the HTTP input", || {
+        status.num_total_processed_records() == 2
+    })
+    .unwrap();
     let manual_buffered = status.input_status()[&manual_id]
         .metrics
         .buffered_records
@@ -8673,10 +8641,9 @@ pub fn closed_reader_final_progress_is_collected(engine: &dyn PipelineTestEngine
             .is_some()
     );
     controller.request_step();
-    let collected = wait(
-        || controller.status().num_total_processed_records() == 3,
-        10_000,
-    )
+    let collected = wait("three records to be processed", || {
+        controller.status().num_total_processed_records() == 3
+    })
     .is_ok();
     let pending = controller
         .status()
@@ -8816,27 +8783,30 @@ pub fn removed_input_endpoint_input_is_still_counted(engine: &dyn PipelineTestEn
     );
 
     controller.disconnect_input(&endpoint_id);
-    wait(|| controller.pipeline_complete(), 10_000)
-        .expect("the input of a removed endpoint was never counted as processed");
+    wait(
+        "the input of a removed endpoint to count as processed",
+        || controller.pipeline_complete(),
+    )
+    .unwrap();
     assert_eq!(controller.status().num_total_processed_records(), 3);
 
     // Same again, except that the endpoint reports the input only after it is
     // gone.  An endpoint that keeps to the `InputReader` contract cannot, but
     // the count must survive one that does not.
-    wait(
-        || {
-            !controller
-                .status()
-                .input_status()
-                .contains_key(&endpoint_id)
-        },
-        10_000,
-    )
-    .expect("the disconnected endpoint was never removed");
+    wait("the disconnected endpoint to be removed", || {
+        !controller
+            .status()
+            .input_status()
+            .contains_key(&endpoint_id)
+    })
+    .unwrap();
     endpoint.push("4,true,,foo\n5,true,,foo\n6,true,,foo\n");
     endpoint.release();
-    wait(|| controller.pipeline_complete(), 10_000)
-        .expect("input reported after the endpoint was removed was never counted as processed");
+    wait(
+        "input reported after the removal of the endpoint to count as processed",
+        || controller.pipeline_complete(),
+    )
+    .unwrap();
     assert_eq!(controller.status().num_total_processed_records(), 6);
 
     controller.stop().unwrap();
@@ -9138,7 +9108,7 @@ pub fn ft_send_snapshot_delivered_once(engine: &dyn PipelineTestEngine) {
             .unwrap();
         controller.start();
 
-        wait(|| !controller.is_replaying(), 10_000).unwrap();
+        wait("the end of the replay", || !controller.is_replaying()).unwrap();
         wait_for_records(&controller, &[total_records]);
         controller.checkpoint().unwrap();
         controller.stop().unwrap();
@@ -9240,7 +9210,7 @@ pub fn ft_send_snapshot_resent_on_flag_flip(engine: &dyn PipelineTestEngine) {
             )
             .unwrap();
         controller.start();
-        wait(|| !controller.is_replaying(), 10_000).unwrap();
+        wait("the end of the replay", || !controller.is_replaying()).unwrap();
         wait_for_records(&controller, &[expected_total]);
         controller.checkpoint().unwrap();
         controller.stop().unwrap();
@@ -9425,7 +9395,7 @@ pub fn ft_send_snapshot_delta_delivered_while_paused(engine: &dyn PipelineTestEn
         )
         .unwrap();
     controller.start();
-    wait(|| !controller.is_replaying(), 10_000).unwrap();
+    wait("the end of the replay", || !controller.is_replaying()).unwrap();
     wait_for_records(&controller, &[500]);
     controller.checkpoint().unwrap();
     controller.stop().unwrap();
@@ -9513,7 +9483,7 @@ fn start_output_pause_controller(
         )
         .unwrap();
     controller.start();
-    wait(|| !controller.is_replaying(), 10_000).unwrap();
+    wait("the end of the replay", || !controller.is_replaying()).unwrap();
     controller
 }
 
@@ -9596,22 +9566,15 @@ pub fn output_connector_pause_drops_output(engine: &dyn PipelineTestEngine) {
     append_input(&input_path, 100..200);
     wait_for_records(&controller, &[100, 200]);
 
-    // The dropped output still counts as processed. `wait_for_records` returned
-    // when the running connector transmitted its last record, and the two
-    // connectors drain independently, so wait for the paused one to get there
-    // rather than sampling it at that instant.
+    // The dropped output still counts as processed.
     let processed = controller
         .status()
         .global_metrics
         .num_total_processed_records();
-    wait(
-        || {
-            output_endpoint_metrics(&controller, "test_output1").total_processed_input_records
-                == processed
-        },
-        10_000,
-    )
-    .unwrap();
+    assert_eq!(
+        output_endpoint_metrics(&controller, "test_output1").total_processed_input_records,
+        processed
+    );
 
     // Nothing accumulates in the paused connector's queue: the entries it
     // receives carry no records.
@@ -9709,11 +9672,14 @@ pub fn output_connector_pause_flushes_the_output_buffer(engine: &dyn PipelineTes
         .output_buffer_config
         .enable_output_buffer = true;
 
-    // The buffered connector holds its output; the unbuffered one shows that
-    // the pipeline produced it.
+    // The buffered connector holds its output.
     append_input(&input_path, 0..100);
     let controller = start_output_pause_controller(engine, &config);
-    wait_for_records(&controller, &[0, 100]);
+    wait("the buffer to hold the output", || {
+        output_endpoint_metrics(&controller, "test_output1").buffered_records == 100
+    })
+    .unwrap();
+    assert_eq!(count_endpoint_records(&controller, 0), 0);
 
     // Pausing flushes the buffer.
     controller.pause_output_endpoint("test_output1").unwrap();
@@ -9727,13 +9693,10 @@ pub fn output_connector_pause_flushes_the_output_buffer(engine: &dyn PipelineTes
         .status()
         .global_metrics
         .num_total_processed_records();
-    wait(
-        || {
-            let paused = output_endpoint_metrics(&controller, "test_output1");
-            paused.total_processed_input_records == processed && paused.buffered_records == 0
-        },
-        10_000,
-    )
+    wait("the paused endpoint to drop its output", || {
+        let paused = output_endpoint_metrics(&controller, "test_output1");
+        paused.total_processed_input_records == processed && paused.buffered_records == 0
+    })
     .unwrap();
 
     controller.stop().unwrap();
@@ -9787,22 +9750,16 @@ pub(crate) fn checkpoint_buffered_output(
     buffer.enable_output_buffer = true;
     buffer.max_output_buffer_size_records = records;
     let controller = start_output_pause_controller(engine, &config);
-    wait(
-        || {
-            output_endpoint_metrics(&controller, "test_output1").total_processed_input_records
-                == records as u64
-        },
-        OUTPUT_TIMEOUT_MS,
-    )
-    .expect("the endpoint did not process the input");
+    wait("the endpoint to process the input", || {
+        output_endpoint_metrics(&controller, "test_output1").total_processed_input_records
+            == records as u64
+    })
+    .unwrap();
     let (sender, receiver) = mpsc::channel();
     controller.start_checkpoint(Box::new(move |result| {
         let _ = sender.send(result);
     }));
-    let checkpoint = receiver
-        .recv_timeout(Duration::from_millis(OUTPUT_TIMEOUT_MS))
-        .expect("the checkpoint did not finish")
-        .unwrap();
+    let checkpoint = recv("the end of the checkpoint", &receiver).unwrap();
     assert_eq!(
         checkpoint.output_statistics["test_output1"].transmitted_records,
         records as u64
@@ -9916,7 +9873,7 @@ pub fn buffered_output_thread_starts_with_endpoint_counts(engine: &dyn PipelineT
     });
 
     // The thread reports an entry before it looks at `disconnect` again.
-    wait(|| queue.is_empty(), OUTPUT_TIMEOUT_MS).expect("the thread did not take the step");
+    wait("the thread to take the step", || queue.is_empty()).unwrap();
     disconnect.store(true, Ordering::Release);
     unparker.unpark();
     thread.join().unwrap();
@@ -9944,19 +9901,17 @@ pub fn buffered_output_keeps_replayed_counts_during_transaction(engine: &dyn Pip
 
     // Leave one record in the journal. Its commit is too small to flush the buffer.
     append_input(&input, 2..3);
-    wait(
-        || output_endpoint_metrics(&controller, "test_output1").buffered_records == 1,
-        OUTPUT_TIMEOUT_MS,
-    )
-    .expect("the endpoint did not buffer the third record");
+    wait("the endpoint to buffer the third record", || {
+        output_endpoint_metrics(&controller, "test_output1").buffered_records == 1
+    })
+    .unwrap();
     controller.stop().unwrap();
 
     let controller = start_output_pause_controller(engine, &config);
-    wait(
-        || output_endpoint_metrics(&controller, "test_output1").total_processed_input_records == 3,
-        OUTPUT_TIMEOUT_MS,
-    )
-    .expect("the endpoint did not send the replayed record");
+    wait("the endpoint to send the replayed record", || {
+        output_endpoint_metrics(&controller, "test_output1").total_processed_input_records == 3
+    })
+    .unwrap();
     controller.start_transaction().unwrap();
     check_buffered_transaction_counts(&controller, &input, 3);
     controller.stop().unwrap();
@@ -9975,8 +9930,11 @@ fn check_buffered_transaction_counts(controller: &Controller, input: &Path, reco
 
     // The commit enters the buffer after the endpoint reports the empty
     // transaction step. It is too small to flush the buffer.
-    wait(|| metrics().buffered_records == 1, OUTPUT_TIMEOUT_MS)
-        .expect("the endpoint did not buffer the record of the transaction");
+    wait(
+        "the endpoint to buffer the record of the transaction",
+        || metrics().buffered_records == 1,
+    )
+    .unwrap();
     let after = metrics();
     assert_eq!(
         (
@@ -10023,23 +9981,24 @@ pub fn replayed_output_bypasses_output_buffer(engine: &dyn PipelineTestEngine) {
     let controller = start_output_pause_controller(engine, &config);
     let metrics = || output_endpoint_metrics(&controller, "test_output1");
     update("insert");
-    wait(|| metrics().buffered_records == 1, OUTPUT_TIMEOUT_MS)
-        .expect("the endpoint did not buffer the insert");
+    wait("the endpoint to buffer the insert", || {
+        metrics().buffered_records == 1
+    })
+    .unwrap();
     // A pause flushes the buffer, so the sink gets the insert.  Wait for the
     // buffer count to go back to zero, so that the next wait sees the delete.
     controller.pause_output_endpoint("test_output1").unwrap();
-    wait(
-        || {
-            let metrics = metrics();
-            metrics.transmitted_records == 1 && metrics.buffered_records == 0
-        },
-        OUTPUT_TIMEOUT_MS,
-    )
-    .expect("the endpoint did not flush the insert");
+    wait("the endpoint to flush the insert", || {
+        let metrics = metrics();
+        metrics.transmitted_records == 1 && metrics.buffered_records == 0
+    })
+    .unwrap();
     controller.start_output_endpoint("test_output1").unwrap();
     update("delete");
-    wait(|| metrics().buffered_records == 1, OUTPUT_TIMEOUT_MS)
-        .expect("the endpoint did not buffer the delete");
+    wait("the endpoint to buffer the delete", || {
+        metrics().buffered_records == 1
+    })
+    .unwrap();
     controller.stop().unwrap();
     let weights = || {
         let updates = read::csv_updates(&relation(), &std::fs::read(&output).unwrap()).unwrap();
@@ -10051,8 +10010,10 @@ pub fn replayed_output_bypasses_output_buffer(engine: &dyn PipelineTestEngine) {
     // then the delete.
     let controller = start_output_pause_controller(engine, &config);
     let metrics = || output_endpoint_metrics(&controller, "test_output1");
-    wait(|| metrics().transmitted_records == 2, OUTPUT_TIMEOUT_MS)
-        .expect("the endpoint did not send the replayed transactions");
+    wait("the endpoint to send the replayed transactions", || {
+        metrics().transmitted_records == 2
+    })
+    .unwrap();
     assert_eq!(metrics().buffered_records, 0);
     controller.stop().unwrap();
     assert_eq!(weights(), [1, -1]);
@@ -10111,7 +10072,7 @@ pub fn replayed_multi_step_commit_bypasses_output_buffer(engine: &dyn PipelineTe
             .controller(&circuit, &config, Box::new(|e, _| panic!("error: {e}")))
             .unwrap();
         controller.start();
-        wait(|| !controller.is_replaying(), OUTPUT_TIMEOUT_MS).unwrap();
+        wait("the end of the replay", || !controller.is_replaying()).unwrap();
         controller
     };
 
@@ -10130,11 +10091,10 @@ pub fn replayed_multi_step_commit_bypasses_output_buffer(engine: &dyn PipelineTe
     controller
         .start_commit_transaction(TransactionToCommit::Open)
         .unwrap();
-    wait(
-        || metrics().buffered_records == RECORDS as u64,
-        OUTPUT_TIMEOUT_MS,
-    )
-    .expect("the endpoint did not buffer the transaction");
+    wait("the endpoint to buffer the transaction", || {
+        metrics().buffered_records == RECORDS as u64
+    })
+    .unwrap();
     assert!(
         several_steps.load(Ordering::Acquire),
         "the commit took one step, so the test does not replay a commit of several steps"
@@ -10143,11 +10103,10 @@ pub fn replayed_multi_step_commit_bypasses_output_buffer(engine: &dyn PipelineTe
 
     let controller = start();
     let metrics = || output_endpoint_metrics(&controller, "test_output1");
-    wait(
-        || metrics().transmitted_records == RECORDS as u64,
-        OUTPUT_TIMEOUT_MS,
-    )
-    .expect("the endpoint did not send the replayed transaction");
+    wait("the endpoint to send the replayed transaction", || {
+        metrics().transmitted_records == RECORDS as u64
+    })
+    .unwrap();
     assert_eq!(metrics().buffered_records, 0);
     controller.stop().unwrap();
     let output = std::fs::read(dir.path().join("output1.csv")).unwrap();
@@ -10174,13 +10133,17 @@ pub fn replayed_open_transaction_bypasses_output_buffer(engine: &dyn PipelineTes
 
     let controller = start_output_pause_controller(engine, &config);
     let metrics = || output_endpoint_metrics(&controller, "test_output1");
-    wait(|| metrics().transmitted_records == 1, OUTPUT_TIMEOUT_MS)
-        .expect("the endpoint did not send the replayed transaction");
+    wait("the endpoint to send the replayed transaction", || {
+        metrics().transmitted_records == 1
+    })
+    .unwrap();
     assert_eq!(metrics().buffered_records, 0);
 
     append_input(&input, 1..2);
-    wait(|| metrics().buffered_records == 1, OUTPUT_TIMEOUT_MS)
-        .expect("the endpoint did not buffer the output after the replay");
+    wait("the endpoint to buffer the output after the replay", || {
+        metrics().buffered_records == 1
+    })
+    .unwrap();
     assert_eq!(metrics().transmitted_records, 1);
     controller.stop().unwrap();
 }
@@ -10206,27 +10169,23 @@ pub fn buffered_output_keeps_deferred_snapshot_counts_during_transaction(
         .add_output_endpoint("out", &config, Box::new(DiscardOutputEndpoint), None)
         .unwrap();
     let metrics = || output_endpoint_metrics(&controller, "out");
-    wait(
-        || metrics().total_processed_input_records == 1,
-        OUTPUT_TIMEOUT_MS,
-    )
-    .expect("the paused endpoint did not process the first record");
+    wait("the paused endpoint to process the first record", || {
+        metrics().total_processed_input_records == 1
+    })
+    .unwrap();
     assert_eq!(metrics().transmitted_records, 0);
 
     // Starting the endpoint requests a step. Its snapshot includes both records.
     push_records(&feeder, 1..2);
     controller.start_output_endpoint("out").unwrap();
-    wait(
-        || {
-            let endpoint = metrics();
-            endpoint.transmitted_records == 2
-                && endpoint.total_processed_input_records == 2
-                && endpoint.total_processed_steps
-                    == controller.status().committed().total_processed_steps
-        },
-        OUTPUT_TIMEOUT_MS,
-    )
-    .expect("the endpoint did not deliver the deferred snapshot");
+    wait("the endpoint to deliver the deferred snapshot", || {
+        let endpoint = metrics();
+        endpoint.transmitted_records == 2
+            && endpoint.total_processed_input_records == 2
+            && endpoint.total_processed_steps
+                == controller.status().committed().total_processed_steps
+    })
+    .unwrap();
     check_next_transaction_counts(&controller, &feeder, 2);
     controller.stop().unwrap();
 }
@@ -10256,16 +10215,13 @@ fn check_buffered_output_counts_during_transaction(
         .add_output_endpoint("out", &config, Box::new(DiscardOutputEndpoint), None)
         .unwrap();
     let metrics = || output_endpoint_metrics(&controller, "out");
-    wait(
-        || {
-            let endpoint = metrics();
-            endpoint.transmitted_records == u64::from(send_snapshot)
-                && endpoint.total_processed_input_records == 1
-                && endpoint.total_processed_steps
-                    == controller.status().committed().total_processed_steps
-        },
-        OUTPUT_TIMEOUT_MS,
-    )
+    wait("the endpoint to process the first record", || {
+        let endpoint = metrics();
+        endpoint.transmitted_records == u64::from(send_snapshot)
+            && endpoint.total_processed_input_records == 1
+            && endpoint.total_processed_steps
+                == controller.status().committed().total_processed_steps
+    })
     .unwrap();
     check_next_transaction_counts(&controller, &feeder, 1);
     controller.stop().unwrap();
@@ -10289,7 +10245,10 @@ fn check_next_transaction_counts(
         .unwrap();
 
     // The commit enters the buffer after the output thread reports the empty transaction step.
-    wait(|| metrics().buffered_records == 1, OUTPUT_TIMEOUT_MS).unwrap();
+    wait("the record to be buffered", || {
+        metrics().buffered_records == 1
+    })
+    .unwrap();
     let after = metrics();
     assert_eq!(
         (
@@ -10390,7 +10349,7 @@ pub fn oversized_transaction_output_overlaps_next_transaction(engine: &dyn Pipel
         "workers": 4,
         "min_batch_size_records": 1_000_000_000,
         "max_buffering_delay_usecs": 3_600_000_000u64,
-        "clock_resolution_usecs": 3_600_000_000u64,
+        "clock_resolution_usecs": null,
     }))
     .unwrap();
     let controller = engine
@@ -10447,7 +10406,7 @@ pub fn oversized_transaction_output_overlaps_next_transaction(engine: &dyn Pipel
     let before = controller.inner.get_transaction_number();
     commit(0..TXN);
     wait_for_commit(&controller, before);
-    wait(|| blocked.load(Ordering::Acquire), 10_000).unwrap();
+    wait("the sink to block", || blocked.load(Ordering::Acquire)).unwrap();
 
     // Transaction 2 runs and commits while the connector is still writing
     // transaction 1's output.
@@ -10459,9 +10418,19 @@ pub fn oversized_transaction_output_overlaps_next_transaction(engine: &dyn Pipel
     // Now two oversized batches are queued, so the circuit stalls, and
     // transaction 3 cannot start until the connector catches up.
     let before = controller.inner.get_transaction_number();
+    let metrics = &controller.status().global_metrics;
+    let has_stalled = || metrics.output_stall_start.lock().unwrap().is_some();
+    let has_run = || controller.inner.get_transaction_number() > before;
+    // Forget the stall so far, if any, to see the one after the commit request.
+    metrics.update_output_stall_start(false);
     commit(2 * TXN..3 * TXN);
+    wait("the circuit thread to notice the commit request", || {
+        controller.inner.unpark_circuit();
+        has_stalled() || has_run()
+    })
+    .unwrap();
     assert!(
-        wait(|| controller.inner.get_transaction_number() > before, 1_000).is_err(),
+        !has_run(),
         "transaction 3 ran while two oversized output batches were queued"
     );
     assert_eq!(
@@ -10472,21 +10441,17 @@ pub fn oversized_transaction_output_overlaps_next_transaction(engine: &dyn Pipel
     // Once the connector writes, everything goes through.
     hold.store(false, Ordering::Release);
     wait_for_commit(&controller, before);
-    wait(
-        || {
-            output_endpoint_metrics(&controller, "test_output1").transmitted_records
-                == 3 * TXN as u64
-        },
-        10_000,
-    )
+    wait("the output of three transactions", || {
+        output_endpoint_metrics(&controller, "test_output1").transmitted_records == 3 * TXN as u64
+    })
     .unwrap();
     controller.stop().unwrap();
 }
 
-/// An output batch that takes `free_time` to free.
+/// An output batch whose free ends only when the test says so.
 ///
 /// To free a large batch that is in memory takes a long time, because each
-/// record has values to drop. This batch has no records, so it sleeps instead.
+/// record has values to drop. This batch has no records, so it waits instead.
 /// Clones share one payload.  The last clone to drop does the free.
 #[derive(Clone)]
 struct SlowFreeBatch {
@@ -10496,15 +10461,19 @@ struct SlowFreeBatch {
 }
 
 struct SlowFree {
-    free_time: Duration,
     /// Set when the free starts.
     freeing: Arc<AtomicBool>,
+    /// Cleared by the test to let the free end.
+    hold: Arc<AtomicBool>,
 }
 
 impl Drop for SlowFree {
     fn drop(&mut self) {
         self.freeing.store(true, Ordering::Release);
-        sleep(self.free_time);
+        // A panic in `drop` could abort the process, so ignore a timeout.
+        let _ = wait("the test to release the batch", || {
+            !self.hold.load(Ordering::Acquire)
+        });
     }
 }
 
@@ -10658,6 +10627,7 @@ impl Encoder for NullEncoder {
 struct SlowFreeOutput {
     controller: Controller,
     freeing: Arc<AtomicBool>,
+    hold: Arc<AtomicBool>,
     disconnect: Arc<AtomicBool>,
     unparker: crossbeam::sync::Unparker,
     thread: thread::JoinHandle<()>,
@@ -10706,24 +10676,15 @@ impl SlowFreeOutput {
             .output_endpoint_id_by_name("test_output1")
             .unwrap();
 
-        // A big batch that takes 2 s to free, then a small batch.  The
+        // A big batch whose free the test holds, then a small batch.  The
         // endpoint starts with 1 processed step, so the steps start above it.
         let queue = Arc::new(BatchQueue::new());
         let freeing = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(AtomicBool::new(true));
         let first = Self::FIRST_STEP;
-        for (step, len, free_time, freeing) in [
-            (
-                first,
-                20 * Self::MAX_QUEUED,
-                Duration::from_secs(2),
-                freeing.clone(),
-            ),
-            (
-                first + 1,
-                1,
-                Duration::ZERO,
-                Arc::new(AtomicBool::new(false)),
-            ),
+        for (step, len, freeing, hold) in [
+            (first, 20 * Self::MAX_QUEUED, freeing.clone(), hold.clone()),
+            (first + 1, 1, Arc::default(), Arc::default()),
         ] {
             controller.inner.status.enqueue_batch(endpoint_id, len);
             queue.push(BatchQueueEntry {
@@ -10732,7 +10693,7 @@ impl SlowFreeOutput {
                 batch_type: OutputBatchType::Delta,
                 data: Some(Arc::new(SlowFreeBatch {
                     len,
-                    _payload: Arc::new(SlowFree { free_time, freeing }),
+                    _payload: Arc::new(SlowFree { freeing, hold }),
                 })),
                 processed_records: Some(super::stats::ProcessedRecords {
                     total_processed_input_records: 0,
@@ -10772,6 +10733,7 @@ impl SlowFreeOutput {
         Self {
             controller,
             freeing,
+            hold,
             disconnect,
             unparker,
             thread,
@@ -10780,14 +10742,18 @@ impl SlowFreeOutput {
 
     /// Waits until the big batch starts to free.
     fn wait_for_free(&self) {
-        wait(|| self.freeing.load(Ordering::Acquire), 10_000).unwrap();
+        wait("the free of the big batch to start", || {
+            self.freeing.load(Ordering::Acquire)
+        })
+        .unwrap();
     }
 
+    /// Lets the free of the big batch end, and stops.
     fn stop(self) {
-        wait(
-            || output_endpoint_metrics(&self.controller, "test_output1").queued_records == 0,
-            10_000,
-        )
+        self.hold.store(false, Ordering::Release);
+        wait("the queue of the endpoint to drain", || {
+            output_endpoint_metrics(&self.controller, "test_output1").queued_records == 0
+        })
         .unwrap();
         self.disconnect.store(true, Ordering::Release);
         self.unparker.unpark();
@@ -10925,7 +10891,7 @@ pub fn output_connector_pause_lifts_backpressure(engine: &dyn PipelineTestEngine
     controller.start();
 
     // Wait until the connector is stuck in a write it will never finish.
-    wait(|| blocked.load(Ordering::Acquire), 10_000).unwrap();
+    wait("the sink to block", || blocked.load(Ordering::Acquire)).unwrap();
 
     // Pause it while its queue is still well under the threshold, then feed the
     // pipeline far more records than the threshold allows to be queued.
@@ -10934,16 +10900,13 @@ pub fn output_connector_pause_lifts_backpressure(engine: &dyn PipelineTestEngine
     assert!(queued_when_paused < MAX_QUEUED as u64);
 
     append_input(&input_path, 100..100 + AFTER_PAUSE);
-    wait(
-        || {
-            controller
-                .status()
-                .global_metrics
-                .num_total_processed_records()
-                >= (100 + AFTER_PAUSE) as u64
-        },
-        30_000,
-    )
+    wait("the input to be processed", || {
+        controller
+            .status()
+            .global_metrics
+            .num_total_processed_records()
+            >= (100 + AFTER_PAUSE) as u64
+    })
     .unwrap();
 
     // The endpoint is still stuck, and its queue never grew: the records the
@@ -11122,17 +11085,14 @@ pub fn output_endpoint_callbacks_reach_status_and_metrics(engine: &dyn PipelineT
     append_input(&input_path, 0..10);
     wait_for_records(&controller, &[10]);
     gauge.store(0, Ordering::Release);
-    wait(
-        || {
-            let status = controller.output_endpoint_status("test_output1").unwrap();
-            status.metrics.num_transport_errors > 0
-                && matches!(
-                    status.health.as_ref().map(|h| &h.status),
-                    Some(ConnectorHealthStatus::Healthy)
-                )
-        },
-        default_timeout_ms(),
-    )
+    wait("the endpoint to recover from the transport error", || {
+        let status = controller.output_endpoint_status("test_output1").unwrap();
+        status.metrics.num_transport_errors > 0
+            && matches!(
+                status.health.as_ref().map(|h| &h.status),
+                Some(ConnectorHealthStatus::Healthy)
+            )
+    })
     .unwrap();
     let status = controller.output_endpoint_status("test_output1").unwrap();
     let transport_errors = status.transport_errors.unwrap_or_default();
@@ -11291,9 +11251,7 @@ pub fn output_endpoint_error_at_shutdown_is_not_reported(engine: &dyn PipelineTe
 
     controller.start();
     append_input(&input_path, 0..10);
-    entered_rx
-        .recv_timeout(Duration::from_millis(default_timeout_ms()))
-        .unwrap();
+    recv("the end of a batch", &entered_rx);
 
     // Fail `batch_end` only after the stop has begun.
     controller.initiate_stop();
@@ -11408,35 +11366,30 @@ pub fn checkpoint_publishes_only_after_output_completes(engine: &dyn PipelineTes
 
     // The pipeline processes every record, but the connector is stuck in a
     // write that never finishes, so none of them can complete.
-    wait(|| blocked.load(Ordering::Acquire), default_timeout_ms()).unwrap();
-    wait(
-        || {
-            controller
-                .status()
-                .global_metrics
-                .num_total_processed_records()
-                >= RECORDS as u64
-        },
-        default_timeout_ms(),
-    )
+    wait("the sink to block", || blocked.load(Ordering::Acquire)).unwrap();
+    wait("the input to be processed", || {
+        controller
+            .status()
+            .global_metrics
+            .num_total_processed_records()
+            >= RECORDS as u64
+    })
     .unwrap();
     assert_eq!(
         output_endpoint_metrics(&controller, "test_output1").transmitted_records,
         0
     );
 
+    let (waiting_sender, waiting) = mpsc::channel();
+    *controller.status().output_wait_hook.lock().unwrap() =
+        Some(Box::new(move || waiting_sender.send(()).unwrap()));
+
     let before = published_checkpoints(engine, &config);
     let (sender, receiver) = oneshot::channel();
     controller.start_checkpoint(Box::new(move |result| sender.send(result).unwrap()));
 
-    // A checkpoint directory means the operators have written their state, so
-    // the checkpoint is past the point where it used to be published.  Give a
-    // premature publication time to appear: committing that state is a set of
-    // flushes on files that are already written, so it finishes long inside
-    // this window.
-    wait(|| checkpoint_dir_exists(&storage_dir), default_timeout_ms()).unwrap();
-    sleep(Duration::from_secs(2));
-
+    // Only the connector holds the publication back now.
+    recv("the checkpoint's wait for the output", &waiting);
     assert_eq!(
         output_endpoint_metrics(&controller, "test_output1").transmitted_records,
         0,
@@ -11553,7 +11506,7 @@ impl HeldCheckpoint {
             .unwrap();
         controller.start();
 
-        wait(|| blocked.load(Ordering::Acquire), default_timeout_ms()).unwrap();
+        wait("the sink to block", || blocked.load(Ordering::Acquire)).unwrap();
         wait_for_processed_records(&controller, HELD_RECORDS);
         let (sender, first) = oneshot::channel();
         controller.start_checkpoint(Box::new(move |result| {
@@ -11561,7 +11514,10 @@ impl HeldCheckpoint {
                 .send(result.map(|checkpoint| checkpoint.processed_records))
                 .unwrap()
         }));
-        wait(|| checkpoint_dir_exists(&storage_dir), default_timeout_ms()).unwrap();
+        wait("the directory of the checkpoint", || {
+            checkpoint_dir_exists(&storage_dir)
+        })
+        .unwrap();
 
         // The pipeline keeps processing input while the first checkpoint waits.
         append_input(&input_path, HELD_RECORDS..2 * HELD_RECORDS);
@@ -11588,17 +11544,26 @@ impl HeldCheckpoint {
 /// Waits until `controller` has processed at least `records` records.
 #[track_caller]
 fn wait_for_processed_records(controller: &Controller, records: usize) {
-    wait(
-        || {
-            controller
-                .status()
-                .global_metrics
-                .num_total_processed_records()
-                >= records as u64
-        },
-        default_timeout_ms(),
-    )
+    wait("the input to be processed", || {
+        controller
+            .status()
+            .global_metrics
+            .num_total_processed_records()
+            >= records as u64
+    })
     .unwrap();
+}
+
+/// Waits until the circuit thread has run the step that was requested before
+/// this call, if any: it takes the request, and takes commands again only after
+/// the step.
+fn wait_for_requested_step(controller: &Controller) {
+    let step_requested = &controller.status().global_metrics.step_requested;
+    wait("a step to take the request", || {
+        !step_requested.load(Ordering::Acquire)
+    })
+    .unwrap();
+    wait_for_earlier_commands(controller);
 }
 
 /// Waits until the circuit thread has taken every command sent before this
@@ -11689,9 +11654,7 @@ pub fn stop_cancels_a_checkpoint_that_waits_for_output(engine: &dyn PipelineTest
 
     // The stop does not join the checkpoint thread, so wait for its result
     // before the look at storage.
-    let result = background
-        .recv_timeout(Duration::from_millis(default_timeout_ms()))
-        .expect("the checkpoint thread did not end after the stop");
+    let result = recv("the result of the checkpoint", &background);
     assert_eq!(result, Err(ControllerError::ControllerExit.to_string()));
     assert!(
         published_checkpoints(engine, &held.config).is_empty(),
@@ -11725,11 +11688,10 @@ pub fn stop_cancels_a_checkpoint_that_waits_for_output(engine: &dyn PipelineTest
         .unwrap();
     controller.start();
     let status = controller.inner.status.clone();
-    wait(
-        || status.num_total_completed_records() >= 2 * HELD_RECORDS as u64,
-        default_timeout_ms(),
-    )
-    .expect("the restarted pipeline did not complete the output");
+    wait("the restarted pipeline to complete the output", || {
+        status.num_total_completed_records() >= 2 * HELD_RECORDS as u64
+    })
+    .unwrap();
     controller.stop().unwrap();
     let lines = output
         .lock()
@@ -11814,16 +11776,13 @@ pub fn checkpoint_state_file_names_its_own_circuit(engine: &dyn PipelineTestEngi
         )
         .unwrap();
     controller.start();
-    wait(
-        || {
-            controller
-                .status()
-                .global_metrics
-                .num_total_processed_records()
-                >= RECORDS as u64
-        },
-        default_timeout_ms(),
-    )
+    wait("the input to be processed", || {
+        controller
+            .status()
+            .global_metrics
+            .num_total_processed_records()
+            >= RECORDS as u64
+    })
     .unwrap();
 
     // Two checkpoints, because a `state.json` that names the checkpoint before
@@ -11882,7 +11841,7 @@ pub fn stored_state_records_runtime_version(engine: &dyn PipelineTestEngine) {
     assert_eq!(initial.runtime_version.as_deref(), version);
 
     controller.start();
-    wait(|| !controller.is_replaying(), default_timeout_ms()).unwrap();
+    wait("the end of the replay", || !controller.is_replaying()).unwrap();
     let uuid = controller
         .checkpoint()
         .unwrap()
@@ -11963,10 +11922,9 @@ fn test_restart_from_newest_published_checkpoint(
             .num_total_processed_records()
     };
     let wait_processed = |controller: &Controller, records: usize| {
-        wait(
-            || processed_records(controller) >= records as u64,
-            default_timeout_ms(),
-        )
+        wait("the input to be processed", || {
+            processed_records(controller) >= records as u64
+        })
         .unwrap();
     };
     let checkpoint_after = |controller: &Controller, records: usize| {
@@ -11992,7 +11950,7 @@ fn test_restart_from_newest_published_checkpoint(
     let controller = start_controller();
     if fault_tolerant {
         // Replay runs before `start`, so check the count after it ends.
-        wait(|| !controller.is_replaying(), default_timeout_ms()).unwrap();
+        wait("the end of the replay", || !controller.is_replaying()).unwrap();
         assert_eq!(
             processed_records(&controller),
             3 * RECORDS as u64,
@@ -12399,13 +12357,10 @@ fn start_aliased_index_controller(
 /// * `n_records` - Number of input records, each producing one output record.
 #[track_caller]
 fn check_endpoint_transmitted(controller: &Controller, endpoint_name: &str, n_records: u64) {
-    wait(
-        || {
-            output_endpoint_metrics(controller, endpoint_name).total_processed_input_records
-                >= n_records
-        },
-        OUTPUT_TIMEOUT_MS,
-    )
+    wait("the endpoint to process the records", || {
+        output_endpoint_metrics(controller, endpoint_name).total_processed_input_records
+            >= n_records
+    })
     .unwrap();
     assert_eq!(
         output_endpoint_metrics(controller, endpoint_name).transmitted_records,
@@ -12503,16 +12458,13 @@ pub fn aliased_index_connector_receives_the_snapshot(engine: &dyn PipelineTestEn
 
         let controller = start_aliased_index_controller(engine, &input_path, index, json!({}));
         append_input(&input_path, 0..100);
-        wait(
-            || {
-                controller
-                    .status()
-                    .global_metrics
-                    .num_total_processed_records()
-                    >= 100
-            },
-            OUTPUT_TIMEOUT_MS,
-        )
+        wait("the input to be processed", || {
+            controller
+                .status()
+                .global_metrics
+                .num_total_processed_records()
+                >= 100
+        })
         .unwrap();
 
         // Attach the connector after the view holds every record, so that
@@ -12520,10 +12472,10 @@ pub fn aliased_index_connector_receives_the_snapshot(engine: &dyn PipelineTestEn
         let index_output = attach_aliased_index_output(&controller, index, true);
 
         wait(
+            &format!("the snapshot to reach the connector on '{index}'"),
             || output_endpoint_metrics(&controller, "index_output").transmitted_records >= 100,
-            OUTPUT_TIMEOUT_MS,
         )
-        .unwrap_or_else(|()| panic!("the connector on '{index}' received no snapshot"));
+        .unwrap();
         controller.stop().unwrap();
 
         check_debezium_ids(&index_output, 0..100);
@@ -12581,16 +12533,13 @@ pub fn connector_attached_between_transactions_receives_no_earlier_output(
 
     // The view has no connector while it processes these records.
     append_input(&input_path, 0..100);
-    wait(
-        || {
-            controller
-                .status()
-                .global_metrics
-                .num_total_processed_records()
-                >= 100
-        },
-        OUTPUT_TIMEOUT_MS,
-    )
+    wait("the input to be processed", || {
+        controller
+            .status()
+            .global_metrics
+            .num_total_processed_records()
+            >= 100
+    })
     .unwrap();
 
     // Attach a connector between transactions, then feed an explicit
@@ -12610,22 +12559,17 @@ pub fn connector_attached_between_transactions_receives_no_earlier_output(
         .unwrap();
     controller.start_transaction().unwrap();
     append_input(&input_path, 100..200);
-    wait(
-        || controller.status().num_total_circuit_input_records() >= 200,
-        OUTPUT_TIMEOUT_MS,
-    )
+    wait("the circuit to take 200 records", || {
+        controller.status().num_total_circuit_input_records() >= 200
+    })
     .unwrap();
 
     controller
         .start_commit_transaction(TransactionToCommit::Open)
         .unwrap();
-    wait(
-        || {
-            output_endpoint_metrics(&controller, "test_output1").total_processed_input_records
-                >= 200
-        },
-        OUTPUT_TIMEOUT_MS,
-    )
+    wait("the endpoint to process 200 records", || {
+        output_endpoint_metrics(&controller, "test_output1").total_processed_input_records >= 200
+    })
     .unwrap();
     controller.stop().unwrap();
 
@@ -12920,45 +12864,7 @@ fn wait_for_output(
     expected_ids: Range<usize>,
     csv_file_path: &Path,
 ) {
-    let expect_n = initial_n_records + expected_ids.len();
-
-    println!("wait for records {initial_n_records}..{}", expect_n);
-
-    let mut last_n = 0;
-
-    // Make sure that the entire input shows up in the output file.
-    wait(
-        || {
-            let n = controller
-                .status()
-                .output_status()
-                .get(&0)
-                .unwrap()
-                .transmitted_records() as usize;
-            if n > last_n {
-                println!("received {n} records");
-                last_n = n;
-            }
-            n >= expect_n
-        },
-        10_000,
-    )
-    .unwrap();
-
-    // No more records should arrive, but give the controller some time
-    // to send some more in case there's a bug.
-    sleep(Duration::from_millis(100));
-
-    // Then verify that the number is as expected.
-    assert_eq!(
-        controller
-            .status()
-            .output_status()
-            .get(&0)
-            .unwrap()
-            .transmitted_records(),
-        expect_n as u64
-    );
+    wait_for_records(controller, &[initial_n_records + expected_ids.len()]);
 
     // Read output and compare. Our output adapter, which is not
     // fault-tolerant, truncates the output file to length 0 each
@@ -13015,11 +12921,6 @@ pub fn input_batch_wakes_the_circuit_thread(engine: &dyn PipelineTestEngine) {
         .unwrap();
     let status = controller.status();
 
-    let parker = Parker::new();
-    let batch = BufferSize {
-        records: 1,
-        bytes: 1,
-    };
     // A backlog no step will consume, of the kind a connector that has
     // committed the in-progress transaction leaves behind.
     status.input_batch_global(
@@ -13027,43 +12928,88 @@ pub fn input_batch_wakes_the_circuit_thread(engine: &dyn PipelineTestEngine) {
             records: 1_000,
             bytes: 1_000,
         },
-        parker.unparker(),
+        Parker::new().unparker(),
     );
-    parker.park_timeout(Duration::ZERO);
 
-    status.input_batch_global(batch, parker.unparker());
-
+    let mut circuit_thread = Parker::new();
+    status.input_batch_global(
+        BufferSize {
+            records: 1,
+            bytes: 1,
+        },
+        circuit_thread.unparker(),
+    );
     controller.stop().unwrap();
-
-    // Set, so `park` returns without blocking. Unset, this waits the full
-    // timeout and the assertion fails.
-    let start = Instant::now();
-    parker.park_timeout(Duration::from_secs(10));
-    assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "buffering input did not wake the circuit thread"
-    );
+    take_wakeup(&mut circuit_thread);
 }
 
-/// The idle step timer fires after [IDLE_STEP_INTERVAL] with no step, and then
-/// at most once in each interval.
+/// Waits until `parker` has a wakeup, and takes it.
+#[track_caller]
+fn take_wakeup(parker: &mut Parker) {
+    let parked = std::mem::take(parker);
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        parked.park();
+        let _ = sender.send(parked);
+    });
+    *parker = recv("a wakeup", &receiver);
+}
+
+/// Returns a time from which a test computes all other times that it passes to
+/// the code under test.
+#[cfg(test)]
+pub(super) fn some_instant() -> Instant {
+    Instant::now()
+}
+
+/// Under high memory pressure, the idle step timer fires after 5 s with no
+/// step, and then at most once in each interval.
 #[test]
 fn idle_step_timer() {
-    let start = Instant::now();
-    let at = |secs: u64| start + Duration::from_secs(secs);
+    let start = some_instant();
     let mut timer = IdleStepTimer::new(start);
+    let mut due = |secs: u64, steps: Step| {
+        let now = start + Duration::from_secs(secs);
+        timer.due(now, Some(MemoryPressure::High), steps, steps)
+    };
 
-    assert!(!timer.due(at(0), 0));
-    assert!(!timer.due(at(4), 0));
-    assert!(timer.due(at(5), 0));
+    assert!(!due(0, 0));
+    assert!(!due(4, 0));
+    assert!(due(5, 0));
     // Rate limit: not again in the same interval.
-    assert!(!timer.due(at(6), 0));
-    assert!(timer.due(at(10), 0));
+    assert!(!due(6, 0));
+    assert!(due(10, 0));
 
     // A step restarts the timer.
-    assert!(!timer.due(at(11), 1));
-    assert!(!timer.due(at(15), 1));
-    assert!(timer.due(at(16), 1));
+    assert!(!due(11, 1));
+    assert!(!due(15, 1));
+    assert!(due(16, 1));
+}
+
+/// The idle step timer never fires without high memory pressure, or while a
+/// step runs or a transaction is open.
+#[test]
+fn idle_step_timer_needs_pressure_and_an_idle_circuit() {
+    let start = some_instant();
+    let later = start + Duration::from_secs(3600);
+    for (pressure, committed_steps, due) in [
+        (None, 1, false),
+        (Some(MemoryPressure::Low), 1, false),
+        (Some(MemoryPressure::Moderate), 1, false),
+        (Some(MemoryPressure::High), 0, false),
+        (Some(MemoryPressure::High), 1, true),
+        (Some(MemoryPressure::Critical), 1, true),
+    ] {
+        let mut timer = IdleStepTimer {
+            steps: 1,
+            since: start,
+        };
+        assert_eq!(
+            timer.due(later, pressure, committed_steps, 1),
+            due,
+            "{pressure:?}, {committed_steps} of 1 steps committed"
+        );
+    }
 }
 
 /// The push timer waits for the newest checkpoint until the pipeline has
@@ -13071,7 +13017,7 @@ fn idle_step_timer() {
 #[test]
 fn timed_push_waits_for_a_checkpoint_that_is_not_pushed() {
     let interval = Duration::from_secs(10);
-    let pushed_at = Instant::now();
+    let pushed_at = some_instant();
     let pushed = uuid::Uuid::now_v7();
     let newest = uuid::Uuid::now_v7();
     let last_sync = LastCheckpoint {
@@ -13143,22 +13089,27 @@ pub fn push_timer_wakes_only_a_pipeline_that_pushes_by_itself(engine: &dyn Pipel
     controller.stop().unwrap();
     inner.status.unset_step_requested(StepInputs::All);
 
+    let interval = Duration::from_secs(10);
+    let start = inner.last_checkpoint().timestamp;
     let mut trigger = StepTrigger::new(inner);
     trigger.checkpoint_interval = None;
+    trigger.sync_interval = Some(interval);
     let pushed = LastCheckpoint {
-        timestamp: Instant::now(),
+        timestamp: start,
         id: Some(uuid::Uuid::now_v7()),
     };
     let newest = LastCheckpoint {
-        timestamp: Instant::now(),
+        timestamp: start,
         id: Some(uuid::Uuid::now_v7()),
     };
+    let expiry = start + interval;
     let selection = StepSelection {
         inputs: StepInputs::All,
         committed: HashSet::new(),
     };
-    let decide = |trigger: &mut StepTrigger, request: Option<StepRequest>| {
+    let decide = |trigger: &mut StepTrigger, now: Instant, request: Option<StepRequest>| {
         trigger.trigger(
+            now,
             newest.clone(),
             pushed.clone(),
             false,
@@ -13173,27 +13124,24 @@ pub fn push_timer_wakes_only_a_pipeline_that_pushes_by_itself(engine: &dyn Pipel
     };
 
     // Before the timer expires, an idle pipeline parks until it.
-    let interval = Duration::from_secs(3600);
-    trigger.sync_interval = Some(interval);
     assert_eq!(
-        decide(&mut trigger, None),
-        Action::Park(Some(pushed.timestamp + interval))
+        decide(&mut trigger, start, None),
+        Action::Park(Some(expiry))
     );
 
     // Once the timer expires, the pipeline pushes its newest checkpoint.
-    trigger.sync_interval = Some(Duration::ZERO);
     assert_eq!(
-        decide(&mut trigger, None),
+        decide(&mut trigger, expiry, None),
         Action::SyncCheckpoint(newest.id.unwrap())
     );
 
     // A host that waits for its coordinator parks without that deadline.
     let request = StepRequest::new(0, StepAction::Trigger, StepInputs::All);
-    let Action::Park(deadline) = decide(&mut trigger, Some(request)) else {
+    let Action::Park(deadline) = decide(&mut trigger, expiry, Some(request)) else {
         panic!("a host with nothing to do must park");
     };
     assert!(
-        deadline.is_none_or(|deadline| deadline > Instant::now()),
+        deadline.is_none_or(|deadline| deadline > expiry),
         "the host parks until {deadline:?}, which has passed, so its circuit thread spins"
     );
 }
@@ -13226,20 +13174,23 @@ pub fn requested_checkpoint_does_not_spin(engine: &dyn PipelineTestEngine) {
     controller.stop().unwrap();
     inner.status.unset_step_requested(StepInputs::All);
 
+    let interval = Duration::from_secs(10);
+    let start = inner.last_checkpoint().timestamp;
     let mut trigger = StepTrigger::new(inner);
-    // The checkpoint timer expires at once.
-    trigger.checkpoint_interval = Some(Duration::ZERO);
+    trigger.checkpoint_interval = Some(interval);
     trigger.sync_interval = None;
     let last_checkpoint = LastCheckpoint {
-        timestamp: Instant::now(),
+        timestamp: start,
         id: Some(uuid::Uuid::now_v7()),
     };
+    let expiry = start + interval;
     let selection = StepSelection {
         inputs: StepInputs::All,
         committed: HashSet::new(),
     };
     let decide = |trigger: &mut StepTrigger, checkpoint_requested: bool| {
         trigger.trigger(
+            expiry,
             last_checkpoint.clone(),
             last_checkpoint.clone(),
             false,
@@ -13259,7 +13210,7 @@ pub fn requested_checkpoint_does_not_spin(engine: &dyn PipelineTestEngine) {
         panic!("an idle pipeline that waits for a checkpoint must park");
     };
     assert!(
-        deadline.is_none_or(|deadline| deadline > Instant::now()),
+        deadline.is_none_or(|deadline| deadline > expiry),
         "the pipeline parks until {deadline:?}, which has passed, so its circuit thread spins"
     );
 }
@@ -13292,7 +13243,7 @@ pub fn partial_step_defers_its_step_request(engine: &dyn PipelineTestEngine) {
     let mut trigger = StepTrigger::new(inner.clone());
     trigger.checkpoint_interval = None;
     let last = LastCheckpoint {
-        timestamp: Instant::now(),
+        timestamp: inner.last_checkpoint().timestamp,
         id: None,
     };
     let decide = |trigger: &mut StepTrigger, inputs: StepInputs| {
@@ -13301,6 +13252,7 @@ pub fn partial_step_defers_its_step_request(engine: &dyn PipelineTestEngine) {
             committed: HashSet::new(),
         };
         let action = trigger.trigger(
+            last.timestamp,
             last.clone(),
             last.clone(),
             false,
@@ -13339,19 +13291,6 @@ pub fn partial_step_defers_its_step_request(engine: &dyn PipelineTestEngine) {
     }
 }
 
-/// Waits until `controller` takes no step for 1 s, so that the steps after
-/// `start()` are done, and returns the step count.
-fn wait_for_idle(controller: &Controller) -> u64 {
-    let steps = || controller.status().global_metrics.total_initiated_steps();
-    loop {
-        let before = steps();
-        sleep(Duration::from_secs(1));
-        if steps() == before {
-            return before;
-        }
-    }
-}
-
 /// An idle pipeline under high memory pressure takes a step, so that the ad-hoc
 /// snapshot releases batches that merges or spills replaced.
 #[engine_test]
@@ -13376,23 +13315,28 @@ pub fn idle_pipeline_steps_under_memory_pressure(engine: &dyn PipelineTestEngine
         .unwrap();
     controller.start();
 
+    // Nothing else requests a step: the pipeline has no input and no clock.
+    wait_for_requested_step(&controller);
     let steps = || controller.status().global_metrics.total_initiated_steps();
-    let before = wait_for_idle(&controller);
-    let timeout = IDLE_STEP_INTERVAL + Duration::from_secs(10);
-    wait(|| steps() > before, timeout.as_millis() as u64)
-        .expect("an idle pipeline under memory pressure did not step");
+    let before = steps();
+    wait("an idle pipeline under memory pressure to step", || {
+        steps() > before
+    })
+    .unwrap();
 
     controller.stop().unwrap();
 }
 
-/// Without memory pressure, an idle pipeline takes no step.
+/// An idle pipeline without high memory pressure takes no step, however long it is idle.
 #[engine_test]
 pub fn idle_pipeline_does_not_step_without_memory_pressure(engine: &dyn PipelineTestEngine) {
     init_test_logger();
 
+    // More memory than any test process uses, whatever the host has.
     let config: PipelineConfig = serde_json::from_value(json!({
         "name": "test",
         "workers": 1,
+        "max_rss": ConfigSize::from_mb(1 << 30),
         "clock_resolution_usecs": null,
         "inputs": {}
     }))
@@ -13405,23 +13349,23 @@ pub fn idle_pipeline_does_not_step_without_memory_pressure(engine: &dyn Pipeline
         )
         .unwrap();
     controller.start();
+    wait_for_requested_step(&controller);
 
-    // The limit comes from the host's available memory, so a host that is
-    // short of memory can have high pressure. This test checks nothing then.
-    let pressure = controller.inner.runtime.memory_pressure();
-    if pressure.is_some_and(|(pressure, _)| pressure >= MemoryPressure::High) {
-        info!("skipping the test: memory pressure is {pressure:?}");
-        controller.stop().unwrap();
-        return;
-    }
-
+    let mut samples = controller.status().time_series_notifier.subscribe();
+    // The statistics thread sends a sample after each look at the idle circuit. The first one can
+    // come from a look that began before the call.
+    let mut wait_for_a_look = || {
+        for _ in 0..2 {
+            wait("the statistics thread", || samples.try_recv().is_ok()).unwrap();
+        }
+    };
+    wait_for_a_look();
     let steps = || controller.status().global_metrics.total_initiated_steps();
-    let before = wait_for_idle(&controller);
-    let timeout = IDLE_STEP_INTERVAL + Duration::from_secs(3);
-    assert!(
-        wait(|| steps() > before, timeout.as_millis() as u64).is_err(),
-        "an idle pipeline without memory pressure stepped"
-    );
+    let before = steps();
+    *controller.inner.idle_clock_offset.lock().unwrap() = IDLE_STEP_INTERVAL;
+    wait_for_a_look();
+    wait_for_requested_step(&controller);
+    assert_eq!(steps(), before, "an idle pipeline stepped");
 
     controller.stop().unwrap();
 }
@@ -13545,7 +13489,7 @@ pub fn failed_input_at_barrier_fails_suspend(engine: &dyn PipelineTestEngine) {
         engine,
         &storage_dir,
         &[2000],
-        Box::new(|e, _| tprintln!("controller error: {e}")),
+        Box::new(|e, _| info!("controller error: {e}")),
     );
     wait_for_records(&controller, &[1000]);
     assert!(
@@ -13558,31 +13502,29 @@ pub fn failed_input_at_barrier_fails_suspend(engine: &dyn PipelineTestEngine) {
     );
 
     set_failure(input.to_str().unwrap());
-    wait(
-        || {
-            controller
-                .status()
-                .input_status()
-                .get(&0)
-                .is_none_or(|status| status.fatal_error.lock().unwrap().is_some())
-        },
-        default_timeout_ms(),
-    )
-    .expect("the input endpoint did not fail");
+    wait("the input endpoint to fail", || {
+        controller
+            .status()
+            .input_status()
+            .get(&0)
+            .is_none_or(|status| status.fatal_error.lock().unwrap().is_some())
+    })
+    .unwrap();
 
     // The controller sees that the endpoint stopped during a step. This
     // pipeline has no clock and no new input, so request steps.
-    for _ in 0..10 {
-        controller.request_step();
-        sleep(Duration::from_millis(200));
-    }
+    wait(
+        "the controller to see that the input endpoint stopped",
+        || {
+            controller.request_step();
+            controller.permanent_checkpoint_errors().is_some()
+        },
+    )
+    .unwrap();
 
     let (sender, receiver) = mpsc::channel();
     controller.start_suspend(Box::new(move |result| sender.send(result).unwrap()));
-    let result = receiver
-        .recv_timeout(Duration::from_secs(30))
-        .expect("suspend did not complete within 30s of the input endpoint failing at a barrier");
-    let error = result
+    let error = recv("the result of the suspend", &receiver)
         .expect_err("suspend succeeded although the failed input endpoint holds a barrier")
         .to_string();
     assert!(
@@ -13717,31 +13659,30 @@ pub fn suspend_barrier(engine: &dyn PipelineTestEngine) {
         .from_writer(&input_file);
 
     // Write records to the input file.
-    tprintln!("Writing records 0..4000");
+    info!("Writing records 0..4000");
     for id in 0..4000 {
         writer.serialize(for_id(id)).unwrap();
     }
     writer.flush().unwrap();
 
     // Start pipeline.
-    tprintln!("start pipeline");
+    info!("start pipeline");
 
     let controller = start_controller(engine, &storage_dir, &[5000]);
 
     // Wait for the records that are not in the checkpoint to be
     // processed or replayed.
-    tprintln!("wait for 4000 records 0..4000");
+    info!("wait for 4000 records 0..4000");
     wait_for_records(&controller, &[4000]);
 
     // Suspend.
     let (sender, receiver) = mpsc::channel();
-    tprintln!("start suspend");
+    info!("start suspend");
     let suspend_request_step = controller.status().global_metrics.total_initiated_steps();
     controller.start_suspend(Box::new(move |result| sender.send(result).unwrap()));
 
     // Suspend should not succeed, because of the barrier.
-    sleep(Duration::from_millis(1000));
-    receiver.try_recv().unwrap_err();
+    assert_suspend_waits(&controller, &receiver);
 
     // Write 1000 more records.
     for id in 4000..5000 {
@@ -13750,14 +13691,11 @@ pub fn suspend_barrier(engine: &dyn PipelineTestEngine) {
     writer.flush().unwrap();
 
     // Suspend should now succeed, because we crossed the barrier.
-    receiver
-        .recv_timeout(Duration::from_millis(100000))
-        .unwrap()
-        .unwrap();
+    recv("the result of the suspend", &receiver).unwrap();
     assert_bounded_suspend_steps(&controller, suspend_request_step);
 
     // Stop controller.
-    tprintln!("stop controller");
+    info!("stop controller");
     controller.stop().unwrap();
 
     // Read output and compare. Our output adapter, which is not
@@ -13771,26 +13709,24 @@ pub fn suspend_barrier(engine: &dyn PipelineTestEngine) {
     let controller = start_controller(engine, &storage_dir, &[5000]);
     wait_for_records(&controller, &[5000]);
 
-    tprintln!("start suspend");
+    info!("start suspend");
     let (sender, receiver) = mpsc::channel();
     let mut sender = Some(sender);
 
     for i in 0..5 {
-        // Make sure suspend hasn't completed yet.
-        receiver.try_recv().unwrap_err();
+        if i > 0 {
+            assert_suspend_waits(&controller, &receiver);
+        }
 
         let start = (i + 5) * 1000;
         let end = start + 1000;
-        tprintln!("writing records {start}..{end}");
+        info!("writing records {start}..{end}");
         for id in start..end {
             writer.serialize(for_id(id)).unwrap();
         }
         writer.flush().unwrap();
-        tprintln!("waiting for {end} records");
-        // After the first iteration a suspend is pending: the controller only
-        // advances barrier inputs while re-attempting the checkpoint each step,
-        // so output can lag under CI CPU load. Use the longer budget.
-        wait_for_records_within(&controller, &[end], SUSPEND_OUTPUT_TIMEOUT_MS);
+        info!("waiting for {end} records");
+        wait_for_records(&controller, &[end]);
         check_file_contents(&(output_path(&storage_dir, 0)), 5000..end);
 
         if let Some(sender) = sender.take() {
@@ -13804,10 +13740,7 @@ pub fn suspend_barrier(engine: &dyn PipelineTestEngine) {
     }
 
     // Suspend should now succeed, because we crossed the barrier.
-    receiver
-        .recv_timeout(Duration::from_millis(100000))
-        .unwrap()
-        .unwrap();
+    recv("the result of the suspend", &receiver).unwrap();
 }
 
 /// Test suspend when barriers are involved, with multiple inputs.
@@ -13849,7 +13782,7 @@ fn suspend_multiple_barriers(engine: &dyn PipelineTestEngine, n_inputs: usize) {
         .collect::<Vec<_>>();
 
     // Write records to the input files.
-    tprintln!("Writing 1000 records to each of {n_inputs} files");
+    info!("Writing 1000 records to each of {n_inputs} files");
     for writer in writers.iter_mut().take(n_inputs) {
         for id in 0..1000 {
             writer.serialize(for_id(id)).unwrap();
@@ -13858,7 +13791,7 @@ fn suspend_multiple_barriers(engine: &dyn PipelineTestEngine, n_inputs: usize) {
     }
 
     // Start pipeline.
-    tprintln!("start pipeline");
+    info!("start pipeline");
 
     // The barrier for input 0 is record 0,
     // for input 1 is record 1000,
@@ -13869,7 +13802,7 @@ fn suspend_multiple_barriers(engine: &dyn PipelineTestEngine, n_inputs: usize) {
 
     // Wait for the first 1000 records in each file to be read and copied to the
     // output.
-    tprintln!("wait for 1000 records in each file");
+    info!("wait for 1000 records in each file");
     let mut written = repeat_n(1000, n_inputs).collect::<Vec<_>>();
     wait_for_records(&controller, &written);
 
@@ -13879,7 +13812,7 @@ fn suspend_multiple_barriers(engine: &dyn PipelineTestEngine, n_inputs: usize) {
     // we're past all the barriers; otherwise, it will not complete due to
     // barriers, since each input only has 1000 records so far.
     let (sender, receiver) = mpsc::channel();
-    tprintln!("start suspend");
+    info!("start suspend");
     let suspend_request_step = controller.status().global_metrics.total_initiated_steps();
     controller.start_suspend(Box::new(move |result| sender.send(result).unwrap()));
 
@@ -13900,11 +13833,10 @@ fn suspend_multiple_barriers(engine: &dyn PipelineTestEngine, n_inputs: usize) {
         .any(|(&written, &barrier)| written < barrier)
     {
         // Suspend shouldn't have succeeded; check.
-        sleep(Duration::from_millis(1000));
-        receiver.try_recv().unwrap_err();
+        assert_suspend_waits(&controller, &receiver);
 
         // Write 1000 more records to the `next` input.
-        tprintln!("writing 1000 more records to test_input{}", next + 1);
+        info!("writing 1000 more records to test_input{}", next + 1);
         for id in written[next]..written[next] + 1000 {
             writers[next].serialize(for_id(id)).unwrap();
         }
@@ -13918,30 +13850,24 @@ fn suspend_multiple_barriers(engine: &dyn PipelineTestEngine, n_inputs: usize) {
         // We won't get any more records on output from inputs that have reached
         // their barrier, so the writes to inputs 0 and 1 won't have any effect
         // here.
-        tprintln!("total written: {written:?}");
+        info!("total written: {written:?}");
         let expect = expectations(&written, &barriers);
-        // A suspend is pending here: the controller only advances barrier inputs
-        // while re-attempting the checkpoint each step, so output can lag far
-        // behind under CI CPU load. Use the longer budget.
-        wait_for_records_within(&controller, &expect, SUSPEND_OUTPUT_TIMEOUT_MS);
+        wait_for_records(&controller, &expect);
         for (i, expectation) in expect.iter().enumerate().take(n_inputs) {
             check_file_contents(&output_path(&storage_dir, i), 0..*expectation);
         }
     }
 
     // Suspend should now succeed, because we crossed the barrier.
-    receiver
-        .recv_timeout(Duration::from_millis(100000))
-        .unwrap()
-        .unwrap();
+    recv("the result of the suspend", &receiver).unwrap();
     assert_bounded_suspend_steps(&controller, suspend_request_step);
 
     // Stop controller.
-    tprintln!("stop controller");
+    info!("stop controller");
     controller.stop().unwrap();
 
     // Check output one more time.
-    tprintln!("check output one more time now that controller is stopped");
+    info!("check output one more time now that controller is stopped");
     let expect = expectations(&written, &barriers);
     for (i, e) in expect.iter().enumerate().take(n_inputs) {
         check_file_contents(&output_path(&storage_dir, i), 0..*e);
@@ -13949,7 +13875,7 @@ fn suspend_multiple_barriers(engine: &dyn PipelineTestEngine, n_inputs: usize) {
 
     // Now restart the controller and wait for all the records that we wrote
     // beyond the barriers get copied to output (and nothing else).
-    tprintln!("restart controller and wait for records beyond the barriers");
+    info!("restart controller and wait for records beyond the barriers");
     let controller = start_controller(engine, &storage_dir, &barriers);
     wait_for_records(&controller, &written);
     for i in 0..n_inputs {
@@ -14811,7 +14737,10 @@ pub fn preprocessor(engine: &dyn PipelineTestEngine) {
         .unwrap();
 
     controller.start();
-    wait(|| controller.pipeline_complete(), default_timeout_ms()).unwrap();
+    wait("the pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
 
     let result = controller
         .execute_query_text_sync("select * from test_output1 order by id")
@@ -14904,7 +14833,10 @@ pub fn decryption_preprocessor(engine: &dyn PipelineTestEngine) {
         .unwrap();
 
     controller.start();
-    wait(|| controller.pipeline_complete(), default_timeout_ms()).unwrap();
+    wait("the pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
 
     let result = controller
         .execute_query_text_sync("select * from test_output1 order by id")
@@ -15048,7 +14980,10 @@ pub fn base64_csv_preprocessor(engine: &dyn PipelineTestEngine) {
         .unwrap();
 
     controller.start();
-    wait(|| controller.pipeline_complete(), default_timeout_ms()).unwrap();
+    wait("the pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
 
     let result = controller
         .execute_query_text_sync("select * from test_output1 order by id")
@@ -15168,7 +15103,10 @@ pub fn base64_sponge_csv_preprocessor(engine: &dyn PipelineTestEngine) {
         .unwrap();
 
     controller.start();
-    wait(|| controller.pipeline_complete(), default_timeout_ms()).unwrap();
+    wait("the pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
 
     let result = controller
         .execute_query_text_sync("select * from test_output1 order by id")
@@ -15189,10 +15127,8 @@ pub fn base64_sponge_csv_preprocessor(engine: &dyn PipelineTestEngine) {
 /// during a coordinated checkpoint flow (prepare → delayed → in_progress → idle).
 #[engine_test(requires(Storage, Checkpoints, FaultTolerance))]
 pub fn checkpoint_activity_state_transitions(engine: &dyn PipelineTestEngine) {
-    use feldera_types::checkpoint::CheckpointActivity;
     use feldera_types::coordination::CheckpointCoordination;
     use feldera_types::suspend::TemporarySuspendError;
-    use jiff::Timestamp;
 
     init_test_logger();
 
@@ -15278,50 +15214,37 @@ pub fn checkpoint_activity_state_transitions(engine: &dyn PipelineTestEngine) {
     // This sets coordination_prepare_checkpoint = true, which will
     // cause the checkpoint to stall in "Ready" state (only the
     // Coordination temporary error remains).
-    let before_prepare = Timestamp::now();
     controller.prepare_checkpoint(None);
 
     // Wait for the checkpoint coordination to reach Ready state.
     // In Ready state, only TemporarySuspendError::Coordination is blocking.
-    wait(
-        || {
-            matches!(
-                *controller.checkpoint_watcher().borrow(),
-                Some(CheckpointCoordination::Ready)
-            )
-        },
-        10_000,
-    )
-    .expect("checkpoint coordination should reach Ready state");
+    wait("checkpoint coordination to reach Ready state", || {
+        matches!(
+            *controller.checkpoint_watcher().borrow(),
+            Some(CheckpointCoordination::Ready)
+        )
+    })
+    .unwrap();
 
     // At this point, checkpoint_activity() should report Delayed with
     // the Coordination reason.
     let activity = controller.checkpoint_activity();
-    match &activity {
-        CheckpointActivity::Delayed {
-            reasons,
-            delayed_since,
-        } => {
-            assert!(
-                reasons
-                    .iter()
-                    .any(|r| matches!(r, TemporarySuspendError::Coordination)),
-                "expected Coordination reason in {reasons:?}"
-            );
-            // The delay timestamp should have been set around our prepare time.
-            assert!(
-                *delayed_since >= before_prepare,
-                "delayed_since {delayed_since:?} should be >= before_prepare {before_prepare:?}"
-            );
-        }
-        other => panic!("expected Delayed, got {other:?}"),
-    }
+    let CheckpointActivity::Delayed {
+        reasons,
+        delayed_since,
+    } = activity
+    else {
+        panic!("expected Delayed, got {activity:?}");
+    };
+    assert!(
+        reasons
+            .iter()
+            .any(|r| matches!(r, TemporarySuspendError::Coordination)),
+        "expected Coordination reason in {reasons:?}"
+    );
 
     // checkpoint_delay_started should be set, checkpoint_started should not.
-    assert!(
-        controller.checkpoint_delay_started().is_some(),
-        "checkpoint_delay_started should be set in Delayed state"
-    );
+    assert_eq!(controller.checkpoint_delay_started(), Some(delayed_since));
     assert!(
         controller.checkpoint_started().is_none(),
         "checkpoint_started should not be set before InProgress"
@@ -15331,16 +15254,13 @@ pub fn checkpoint_activity_state_transitions(engine: &dyn PipelineTestEngine) {
     controller.release_checkpoint();
 
     // Wait for the checkpoint to complete (Done).
-    wait(
-        || {
-            matches!(
-                *controller.checkpoint_watcher().borrow(),
-                Some(CheckpointCoordination::Done)
-            )
-        },
-        10_000,
-    )
-    .expect("checkpoint coordination should reach Done state");
+    wait("checkpoint coordination to reach Done state", || {
+        matches!(
+            *controller.checkpoint_watcher().borrow(),
+            Some(CheckpointCoordination::Done)
+        )
+    })
+    .unwrap();
 
     // After completion, activity should be Idle and timestamps cleared.
     let activity = controller.checkpoint_activity();
@@ -15365,9 +15285,7 @@ pub fn checkpoint_activity_state_transitions(engine: &dyn PipelineTestEngine) {
 /// set during the write.
 #[engine_test(requires(Storage, Checkpoints, FaultTolerance))]
 pub fn checkpoint_activity_async_checkpoint(engine: &dyn PipelineTestEngine) {
-    use feldera_types::checkpoint::CheckpointActivity;
     use feldera_types::coordination::CheckpointCoordination;
-    use jiff::Timestamp;
 
     init_test_logger();
 
@@ -15438,31 +15356,32 @@ pub fn checkpoint_activity_async_checkpoint(engine: &dyn PipelineTestEngine) {
     controller.start();
     wait_for_records(&controller, &[10]);
 
-    // Use the async start_checkpoint so we can observe the InProgress state
-    // from another thread.
+    // The hook runs on the circuit thread while it writes the checkpoint.
+    let (observed_sender, observed) = mpsc::channel();
+    *controller.inner.checkpoint_snapshot_hook.lock().unwrap() = Some(Box::new({
+        let controller = controller.clone();
+        move || {
+            let coordination = controller.checkpoint_watcher().borrow().clone();
+            observed_sender
+                .send((coordination, controller.checkpoint_started()))
+                .unwrap()
+        }
+    }));
+
     let (sender, receiver) = oneshot::channel();
-    let before_checkpoint = Timestamp::now();
     controller.start_checkpoint(Box::new(move |result| sender.send(result).unwrap()));
 
-    // Poll until we see either InProgress or Done.  The checkpoint may
-    // complete very quickly, so we accept either.
-    wait(
-        || {
-            let coord = controller.checkpoint_watcher().borrow().clone();
-            if matches!(coord, Some(CheckpointCoordination::InProgress)) {
-                // Also verify the timestamp.
-                if let Some(started) = controller.checkpoint_started() {
-                    assert!(
-                        started >= before_checkpoint,
-                        "checkpoint_started {started:?} should be >= before_checkpoint {before_checkpoint:?}"
-                    );
-                }
-            }
-            matches!(coord, Some(CheckpointCoordination::Done))
-        },
-        10_000,
-    )
-    .expect("checkpoint should complete");
+    let (coordination, started) = recv("the state during the checkpoint", &observed);
+    assert_eq!(coordination, Some(CheckpointCoordination::InProgress));
+    assert!(started.is_some(), "checkpoint_started should be set");
+
+    wait("the checkpoint to complete", || {
+        matches!(
+            *controller.checkpoint_watcher().borrow(),
+            Some(CheckpointCoordination::Done)
+        )
+    })
+    .unwrap();
 
     // After completion, both timestamps should be cleared.
     assert!(
@@ -15533,7 +15452,10 @@ pub fn permanent_checkpoint_errors_without_storage(engine: &dyn PipelineTestEngi
         .unwrap();
 
     controller.start();
-    wait(|| controller.pipeline_complete(), default_timeout_ms()).unwrap();
+    wait("the pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
 
     // With storage disabled, permanent_checkpoint_errors should report
     // StorageRequired.
@@ -15635,8 +15557,10 @@ pub fn bootstrap_restarts_the_input_of_a_changed_table(engine: &dyn PipelineTest
     };
     let read_all_input = |controller: &Controller| {
         controller.start();
-        wait(|| controller.pipeline_complete(), default_timeout_ms())
-            .expect("the pipeline never read all of its input");
+        wait("the pipeline to read all of its input", || {
+            controller.pipeline_complete()
+        })
+        .unwrap();
     };
 
     let controller = engine
@@ -15709,8 +15633,6 @@ mod queue_limit_tests {
     use crate::ControllerStatus;
     use crate::controller::stats::InputEndpointStatus;
     use feldera_types::config::InputEndpointConfig;
-    use std::sync::mpsc;
-    use std::thread;
     use uuid::Uuid;
 
     fn make_endpoint(
@@ -15883,15 +15805,7 @@ mod queue_limit_tests {
     fn backpressure_unparked_when_records_threshold_crossed() {
         let (status, endpoint_id) = make_status_with_endpoint(10, Some(u64::MAX));
 
-        let parker = Parker::new();
-        let unparker = parker.unparker().clone();
-        let (tx, rx) = mpsc::channel::<()>();
-
-        // Park a thread so we can observe the unpark signal.
-        thread::spawn(move || {
-            parker.park();
-            let _ = tx.send(());
-        });
+        let mut backpressure_thread = Parker::new();
 
         // Add exactly the threshold number of records in one batch.
         status.input_batch_from_endpoint(
@@ -15900,13 +15814,9 @@ mod queue_limit_tests {
                 records: 10,
                 bytes: 1,
             },
-            &unparker,
+            backpressure_thread.unparker(),
         );
-
-        assert!(
-            rx.recv_timeout(Duration::from_millis(100)).is_ok(),
-            "backpressure thread was not unparked when records threshold was crossed"
-        );
+        take_wakeup(&mut backpressure_thread);
     }
 
     /// The backpressure thread is unparked when a batch causes the buffered
@@ -15916,14 +15826,7 @@ mod queue_limit_tests {
     fn backpressure_unparked_when_bytes_threshold_crossed() {
         let (status, endpoint_id) = make_status_with_endpoint(1_000_000, Some(500));
 
-        let parker = Parker::new();
-        let unparker = parker.unparker().clone();
-        let (tx, rx) = mpsc::channel::<()>();
-
-        thread::spawn(move || {
-            parker.park();
-            let _ = tx.send(());
-        });
+        let mut backpressure_thread = Parker::new();
 
         // One record + exactly the byte threshold; records stays far below limit.
         status.input_batch_from_endpoint(
@@ -15932,62 +15835,20 @@ mod queue_limit_tests {
                 records: 1,
                 bytes: 500,
             },
-            &unparker,
+            backpressure_thread.unparker(),
         );
-
-        assert!(
-            rx.recv_timeout(Duration::from_millis(100)).is_ok(),
-            "backpressure thread was not unparked when bytes threshold was crossed"
-        );
+        take_wakeup(&mut backpressure_thread);
     }
 
-    /// The backpressure thread is unparked only when a threshold is *crossed*,
-    /// not on every subsequent batch once already above the threshold.
+    /// A batch wakes the backpressure thread only if it takes the endpoint
+    /// across a threshold, not if the endpoint is already above it.
     #[test]
-    fn backpressure_unparked_only_on_threshold_crossing() {
-        let (status, endpoint_id) = make_status_with_endpoint(10, Some(u64::MAX));
-
-        // First batch: crosses the records threshold → unpark.
-        let parker1 = Parker::new();
-        let unparker1 = parker1.unparker().clone();
-        let (tx1, rx1) = mpsc::channel::<()>();
-        thread::spawn(move || {
-            parker1.park();
-            let _ = tx1.send(());
-        });
-        status.input_batch_from_endpoint(
-            endpoint_id,
-            BufferSize {
-                records: 10,
-                bytes: 0,
-            },
-            &unparker1,
-        );
-        assert!(
-            rx1.recv_timeout(Duration::from_millis(100)).is_ok(),
-            "first batch crossing threshold should unpark"
-        );
-
-        // Second batch: already above threshold, no new crossing → no unpark.
-        let parker2 = Parker::new();
-        let unparker2 = parker2.unparker().clone();
-        let (tx2, rx2) = mpsc::channel::<()>();
-        thread::spawn(move || {
-            parker2.park();
-            let _ = tx2.send(());
-        });
-        status.input_batch_from_endpoint(
-            endpoint_id,
-            BufferSize {
-                records: 5,
-                bytes: 0,
-            },
-            &unparker2,
-        );
-        assert!(
-            rx2.recv_timeout(Duration::from_millis(50)).is_err(),
-            "second batch above threshold should not unpark again"
-        );
+    fn only_the_batch_that_crosses_a_threshold_fills_the_endpoint() {
+        let endpoint = make_endpoint(10, Some(u64::MAX));
+        let records = |records| BufferSize { records, bytes: 0 };
+        assert!(!endpoint.buffer_input(records(9)));
+        assert!(endpoint.buffer_input(records(1)));
+        assert!(!endpoint.buffer_input(records(5)));
     }
 }
 
@@ -16079,7 +15940,10 @@ pub fn postprocessor(engine: &dyn PipelineTestEngine) {
         .unwrap();
 
     controller.start();
-    wait(|| controller.pipeline_complete(), default_timeout_ms()).unwrap();
+    wait("the pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
 
     let result = controller
         .execute_query_text_sync("select * from test_output1 order by id")
@@ -16208,7 +16072,7 @@ pub fn a_transport_error_text_is_in_the_log_only_for_an_allowed_transport(
             inner.output_transport_error(id, name, false, error, None);
         }
     }
-    wait(|| errors.lock().unwrap().len() >= 6, default_timeout_ms()).unwrap();
+    wait("six errors", || errors.lock().unwrap().len() >= 6).unwrap();
     controller.stop().unwrap();
 
     let errors = errors.lock().unwrap();
@@ -16283,7 +16147,7 @@ pub fn a_postprocessor_error_is_not_in_the_log(engine: &dyn PipelineTestEngine) 
         )
         .unwrap();
     controller.start();
-    wait(|| !errors.lock().unwrap().is_empty(), default_timeout_ms()).unwrap();
+    wait("an error", || !errors.lock().unwrap().is_empty()).unwrap();
     controller.stop().unwrap();
 
     let errors = errors.lock().unwrap();
@@ -16389,7 +16253,10 @@ pub fn encryption_postprocessor(engine: &dyn PipelineTestEngine) {
         .unwrap();
 
     controller.start();
-    wait(|| controller.pipeline_complete(), default_timeout_ms()).unwrap();
+    wait("the pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
     controller.stop().unwrap();
 
     // Read the raw output file and decrypt it.
@@ -16529,7 +16396,10 @@ pub fn base64_postprocessor(engine: &dyn PipelineTestEngine) {
         .unwrap();
 
     controller.start();
-    wait(|| controller.pipeline_complete(), default_timeout_ms()).unwrap();
+    wait("the pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
     controller.stop().unwrap();
 
     // Read the raw output and base64-decode it; the result must be parseable CSV.
@@ -16655,7 +16525,10 @@ pub fn postprocessor_error_reported(engine: &dyn PipelineTestEngine) {
         .unwrap();
 
     controller.start();
-    wait(|| controller.pipeline_complete(), default_timeout_ms()).unwrap();
+    wait("the pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
     controller.stop().unwrap();
 
     let errors = captured.lock().unwrap();
@@ -16901,14 +16774,15 @@ fn test_one_oversized_output_batch_does_not_fill_the_queue() {
         status.add_output(&id, name, &output_config, None, true, Arc::default());
     }
 
-    let parker = Parker::new();
-    let unparker = parker.unparker().clone();
     let processed = ProcessedRecords {
         total_processed_input_records: 0,
         total_processed_steps: 1,
     };
 
     for id in [0, 1] {
+        let mut circuit_thread = Parker::new();
+        let unparker = circuit_thread.unparker().clone();
+
         // One oversized batch, then empty batches that only carry progress.
         status.enqueue_batch(id, BIG);
         status.enqueue_batch(id, 0);
@@ -16925,19 +16799,13 @@ fn test_one_oversized_output_batch_does_not_fill_the_queue() {
         // Writing the oversized batch leaves one non-empty batch, so the queue is
         // no longer full, though still over the limit, and the endpoint must wake
         // the circuit.
-        parker.park_timeout(Duration::ZERO);
         if id == 0 {
             status.output_batch(id, Some(processed), BIG, &unparker);
         } else {
             status.buffer_batch(id, BIG, &unparker);
         }
         assert!(!status.output_buffers_full(), "endpoint {id}");
-        let start = Instant::now();
-        parker.park_timeout(Duration::from_secs(10));
-        assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "endpoint {id}: draining the queue did not wake the circuit thread"
-        );
+        take_wakeup(&mut circuit_thread);
 
         // Drain the rest, so the next endpoint starts from an empty queue.
         for n in [0, 0, SECOND] {
@@ -16994,31 +16862,26 @@ fn test_output_dequeue_under_the_limit_wakes_the_circuit() {
         status.add_output(&id, name, &output_config, None, true, Arc::default());
     }
 
-    let parker = Parker::new();
-    let unparker = parker.unparker().clone();
     let processed = ProcessedRecords {
         total_processed_input_records: 0,
         total_processed_steps: 1,
     };
 
     for id in [0, 1] {
+        let mut circuit_thread = Parker::new();
+        let unparker = circuit_thread.unparker().clone();
+
         // Two small batches, so that the queue is not empty after one leaves.
         // An empty queue wakes the circuit for another reason.
         status.enqueue_batch(id, SMALL);
         status.enqueue_batch(id, SMALL);
 
-        parker.park_timeout(Duration::ZERO);
         if id == 0 {
             status.output_batch(id, Some(processed), SMALL, &unparker);
         } else {
             status.buffer_batch(id, SMALL, &unparker);
         }
-        let start = Instant::now();
-        parker.park_timeout(Duration::from_secs(10));
-        assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "endpoint {id}: a dequeue under the limit did not wake the circuit thread"
-        );
+        take_wakeup(&mut circuit_thread);
 
         // Drain the rest, so the next endpoint starts from an empty queue.
         if id == 0 {
@@ -17162,9 +17025,7 @@ fn test_checkpoint_output_wait_ends_at_shutdown() {
             let _ = sender.send(result);
         }
     });
-    let result = receiver
-        .recv_timeout(Duration::from_millis(default_timeout_ms()))
-        .expect("the wait for the output did not end when the pipeline stopped");
+    let result = recv("the end of the wait for the output", &receiver);
     assert!(
         matches!(result, Err(ControllerError::ControllerExit)),
         "{result:?}"
@@ -17521,53 +17382,28 @@ pub fn transaction_with_a_backlog_leaves_views_on_the_same_input_prefix(
     transaction_view_consistency(engine, 200_000, 100, true, 0);
 }
 
-/// How long to keep repeating a reproduction test, in seconds.
+/// How many times a reproduction test runs its body: once, or the value of
+/// `FELDERA_REPRO_PASSES`.
 ///
-/// One pass by default, so the tests' cost is unchanged.  The failure in
-/// feldera/cloud#1934 is a rare race that has only ever been seen on arm64, and
-/// one pass is one sample; set `FELDERA_REPRO_SECONDS` to spend a CI job
-/// hunting it on real arm64 hardware instead.
-fn repro_budget() -> Option<Duration> {
-    std::env::var("FELDERA_REPRO_SECONDS")
-        .ok()
-        .and_then(|seconds| seconds.parse::<u64>().ok())
-        .filter(|seconds| *seconds > 0)
-        .map(Duration::from_secs)
+/// The failure in feldera/cloud#1934 is a rare race that has only ever been seen on arm64, and
+/// one pass is one sample; set the variable to spend a CI job hunting it on real arm64
+/// hardware.
+fn repro_passes() -> u64 {
+    std::env::var("FELDERA_REPRO_PASSES").map_or(1, |passes| {
+        passes
+            .parse()
+            .expect("FELDERA_REPRO_PASSES is not a number of passes")
+    })
 }
 
-/// Runs `body` once, or repeatedly until `FELDERA_REPRO_SECONDS` is spent.
-fn repeat_for_budget(name: &str, mut body: impl FnMut()) {
-    let Some(budget) = repro_budget() else {
-        body();
-        return;
-    };
-    let start = Instant::now();
-    let mut passes = 0;
-    while start.elapsed() < budget {
-        body();
-        passes += 1;
-    }
-    info!(
-        "{name}: {passes} passes in {:.1}s",
-        start.elapsed().as_secs_f64()
-    );
-}
-
-/// Like [`wait`], but polls every 100us instead of every 10ms.  Used around
-/// transaction boundaries, where a 10ms gap lets the circuit drain thousands of
-/// records outside any transaction.
-fn wait_fast<P>(mut predicate: P, timeout_ms: u64) -> Result<(), ()>
-where
-    P: FnMut() -> bool,
-{
-    let start = Instant::now();
-    while !predicate() {
-        if start.elapsed() >= Duration::from_millis(timeout_ms) {
-            return Err(());
-        }
-        sleep(Duration::from_micros(100));
-    }
-    Ok(())
+/// Waits until `condition` holds, like [`wait`], but checks it at each step of
+/// the circuit.  Used around transaction boundaries, where a pause between two
+/// checks lets the circuit drain thousands of records outside any transaction.
+fn wait_at_steps(controller: &Controller, what: &str, mut condition: impl FnMut() -> bool) {
+    let mut steps = controller.step_watcher();
+    TOKIO
+        .block_on(completes(what, steps.wait_for(|_| condition())))
+        .expect("the circuit thread stopped");
 }
 
 /// The same invariant across many transactions instead of one.
@@ -17585,27 +17421,27 @@ where
 /// * neither view ever goes backwards from one snapshot to the next.
 #[engine_test(requires(Storage))]
 pub fn many_transactions_leave_views_on_the_same_input_prefix(engine: &dyn PipelineTestEngine) {
-    repeat_for_budget("many_transactions", || {
-        transaction_rounds(engine, 200_000, 4_000, 16, 0)
-    });
+    for _ in 0..repro_passes() {
+        transaction_rounds(engine, 200_000, 4_000, 16, 0);
+    }
 }
 
 /// Same, with one group per record instead of sixteen, so the aggregate carries
 /// a large trace and the circuit merges and spills while the transaction runs.
 #[engine_test(requires(Storage))]
 pub fn many_transactions_with_a_high_cardinality_aggregate(engine: &dyn PipelineTestEngine) {
-    repeat_for_budget("high_cardinality", || {
-        transaction_rounds(engine, 200_000, 4_000, 200_000, 0)
-    });
+    for _ in 0..repro_passes() {
+        transaction_rounds(engine, 200_000, 4_000, 200_000, 0);
+    }
 }
 
 /// Same, with kilobyte records, so each step carries far more bytes and spends
 /// far longer in parse, exchange, and spill.
 #[engine_test(requires(Storage))]
 pub fn many_transactions_with_large_records(engine: &dyn PipelineTestEngine) {
-    repeat_for_budget("large_records", || {
-        transaction_rounds(engine, 50_000, 4_000, 16, 1_024)
-    });
+    for _ in 0..repro_passes() {
+        transaction_rounds(engine, 50_000, 4_000, 16, 1_024);
+    }
 }
 
 /// Ingests `records` in many transactions and checks every snapshot that the
@@ -17742,27 +17578,25 @@ fn transaction_rounds(
             let end = std::cmp::min(appended + appended_per_transaction, records);
             append(appended..end);
             appended = end;
-            wait_fast(|| processed() >= target, default_timeout_ms())
-                .expect("timed out waiting for a transaction to ingest its slice");
+            wait_at_steps(&controller, "the input of a transaction", || {
+                processed() >= target
+            });
 
             controller
                 .start_commit_transaction(TransactionToCommit::Open)
                 .unwrap();
-            wait_fast(
-                || controller.inner.get_transaction_state() == TransactionState::None,
-                default_timeout_ms(),
-            )
-            .expect("timed out waiting for a commit to finish");
+            wait_at_steps(&controller, "the end of a commit", || {
+                controller.inner.get_transaction_state() == TransactionState::None
+            });
 
             rounds += 1;
         }
 
         // The connector follows the file, so the input has no end to wait for.
-        wait(
-            || controller.status().num_total_completed_records() == records,
-            default_timeout_ms(),
-        )
-        .expect("timed out waiting for the pipeline to complete");
+        wait("the pipeline to complete", || {
+            controller.status().num_total_completed_records() == records
+        })
+        .unwrap();
 
         drop(stop_samplers);
         // Each sampler's own sequence is ordered in time, so a view going
@@ -17917,24 +17751,20 @@ fn transaction_view_consistency(
 
         controller.start();
 
-        wait(
-            || {
-                controller
-                    .status()
-                    .input_status()
-                    .values()
-                    .all(|status| status.metrics.end_of_input.load(Ordering::Acquire))
-            },
-            default_timeout_ms(),
-        )
-        .expect("timed out waiting for end of input");
+        wait("the end of input", || {
+            controller
+                .status()
+                .input_status()
+                .values()
+                .all(|status| status.metrics.end_of_input.load(Ordering::Acquire))
+        })
+        .unwrap();
 
         if commit_tail > 0 {
-            wait(
-                || controller.status().num_buffered_input_records() <= commit_tail,
-                default_timeout_ms(),
-            )
-            .expect("timed out waiting for the queue to drain to the commit tail");
+            wait("the queue to drain to the commit tail", || {
+                controller.status().num_buffered_input_records() <= commit_tail
+            })
+            .unwrap();
         }
 
         info!(
@@ -17949,8 +17779,10 @@ fn transaction_view_consistency(
         controller
             .start_commit_transaction(TransactionToCommit::Open)
             .unwrap();
-        wait(|| controller.pipeline_complete(), default_timeout_ms())
-            .expect("timed out waiting for the pipeline to complete");
+        wait("the pipeline to complete", || {
+            controller.pipeline_complete()
+        })
+        .unwrap();
 
         drop(stop_sampler);
         let samples = sampler.join().unwrap();
@@ -18610,34 +18442,37 @@ pub fn a_synchronized_reader_pauses_on_held_records_and_resumes(engine: &dyn Pip
         .reader = Some(reader.clone());
     controller.start();
     let commands = || reader.commands.lock().unwrap().clone();
-    wait(|| commands() == ["extend"], 10_000).expect("the reader should start");
+    wait("the reader to start", || commands() == ["extend"]).unwrap();
 
     // A range of 20 records that starts at key 0, which the floor does not
     // admit yet.
     queue.set_push_lower(Some(OrderKey::U64(0)));
     for _ in 0..20 {
         queue.push_entry(
-            InputQueueEntry::new_with_aux(Timestamp::now(), ())
+            InputQueueEntry::new_with_aux(Timestamp::UNIX_EPOCH, ())
                 .with_buffer(Some(Box::new(CountedRecords(1)))),
             Vec::new(),
         );
     }
     queue.set_push_lower(None);
-    wait(|| commands() == ["extend", "pause"], 10_000)
-        .expect("held records should pause the reader");
+    wait("held records to pause the reader", || {
+        commands() == ["extend", "pause"]
+    })
+    .unwrap();
     assert_eq!(controller.status().num_buffered_input_records(), 0);
     assert_eq!(controller.status().num_total_processed_records(), 0);
 
     // The coordinator's floor admits the range, the circuit takes it, and the
     // reader resumes.
     reader.set_input_floor(InputFloor::Key(OrderKey::U64(0)));
-    wait(
-        || controller.status().num_total_processed_records() == 20,
-        10_000,
-    )
-    .expect("the circuit should take the admitted records");
-    wait(|| commands() == ["extend", "pause", "extend"], 10_000)
-        .expect("the reader should resume once its records flush");
+    wait("the circuit to take the admitted records", || {
+        controller.status().num_total_processed_records() == 20
+    })
+    .unwrap();
+    wait("the reader to resume once its records flush", || {
+        commands() == ["extend", "pause", "extend"]
+    })
+    .unwrap();
     controller.stop().unwrap();
 }
 
@@ -18840,16 +18675,15 @@ pub fn multihost_keeps_two_checkpoints_until_complete(engine: &dyn PipelineTestE
 
     // A checkpoint that this host no longer has changes nothing.
     controller.checkpoint_complete(first);
-    sleep(Duration::from_millis(500));
+    wait_for_rounds(&controller, 2);
     assert_eq!(published_checkpoints(engine, &config), vec![second, third]);
 
     // The coordinator says that every host has `third`.
     controller.checkpoint_complete(third);
-    wait(
-        || published_checkpoints(engine, &config) == vec![third],
-        default_timeout_ms(),
-    )
-    .expect("the host kept its older checkpoint");
+    wait("the host to drop its older checkpoint", || {
+        published_checkpoints(engine, &config) == vec![third]
+    })
+    .unwrap();
     controller.stop().unwrap();
 }
 
@@ -18920,11 +18754,11 @@ pub fn exactly_once_controller_ignores_output_buffer(engine: &dyn PipelineTestEn
     append_input(&input_path, 0..100);
     let controller = start_output_pause_controller(engine, &config);
     wait(
+        "one endpoint to send and the other to buffer 100 records",
         || {
             output_endpoint_metrics(&controller, "test_output1").transmitted_records == 100
                 && output_endpoint_metrics(&controller, "test_output2").buffered_records == 100
         },
-        10_000,
     )
     .unwrap();
     assert_eq!(
@@ -18942,7 +18776,7 @@ pub fn exactly_once_controller_ignores_output_buffer(engine: &dyn PipelineTestEn
 #[cfg(test)]
 mod queued_output_tests {
     use super::super::stats::ProcessedRecords;
-    use super::super::{BatchQueue, BatchQueueEntry, EndpointId, QueuedOutput};
+    use super::super::{BatchQueue, BatchQueueEntry, EndpointId, InFlight, QueuedOutput};
     use super::*;
     use crate::ControllerStatus;
     use crate::catalog::{SerBatch, SerBatchReader, SerCursor, SerKeyRange, SerTrace};
@@ -19170,16 +19004,6 @@ mod queued_output_tests {
                     .load(Ordering::Acquire),
             )
         }
-
-        /// Waits up to `limit` for a wakeup of the circuit thread, and
-        /// returns whether one came.  A test that expects a wakeup gives a
-        /// long limit, and a test that expects none a short one, so that a
-        /// slow host fails neither.
-        fn circuit_thread_woken_within(&self, limit: Duration) -> bool {
-            let start = Instant::now();
-            self.circuit_thread.park_timeout(limit);
-            start.elapsed() < limit
-        }
     }
 
     /// The rows of the batch that `batch` sends, if it sends one.
@@ -19284,17 +19108,13 @@ mod queued_output_tests {
             (0, 5, 0),
             "the buffer is sent, not yet delivered"
         );
-        assert!(
-            fixture.circuit_thread_woken_within(Duration::from_secs(60)),
-            "an entry that leaves a queue with room wakes the circuit thread"
-        );
+        // An entry that leaves a queue with room wakes the circuit thread.
+        take_wakeup(&mut fixture.circuit_thread);
 
         fixture.source.delivered();
         assert_eq!(fixture.counts(), (0, 0, 30));
-        assert!(
-            fixture.circuit_thread_woken_within(Duration::from_secs(60)),
-            "the circuit thread may wait for the buffer to empty"
-        );
+        // The circuit thread may wait for the buffer to empty.
+        take_wakeup(&mut fixture.circuit_thread);
         assert!(matches!(fixture.source.next(), NextOutput::Wait(None)));
     }
 
@@ -19361,16 +19181,17 @@ mod queued_output_tests {
         assert_eq!(rows_of(&batch), None);
         assert_eq!(batch.transaction, 7);
         assert_eq!(progress_of(&batch), Some(10));
+        // An entry that leaves a queue with room wakes the circuit thread.
+        take_wakeup(&mut fixture.circuit_thread);
         assert!(
-            fixture.circuit_thread_woken_within(Duration::from_secs(60)),
-            "an entry that leaves a queue with room wakes the circuit thread"
+            matches!(
+                fixture.source.in_flight,
+                Some(InFlight::Buffer { flushed: false, .. })
+            ),
+            "the endpoint held no output, so nothing waits for its delivery"
         );
         fixture.source.delivered();
         assert_eq!(fixture.counts(), (0, 0, 10));
-        assert!(
-            !fixture.circuit_thread_woken_within(Duration::from_millis(100)),
-            "the endpoint held no output"
-        );
     }
 
     /// A snapshot goes past the buffer, which folds changes only.
@@ -19390,12 +19211,12 @@ mod queued_output_tests {
     /// The buffer is due once it has held changes for longer than its time.
     #[test]
     fn the_buffer_is_due_when_its_time_is_up() {
-        let max_time = Duration::from_millis(1);
+        let max_time = Duration::from_secs(3_600);
         let mut fixture = Fixture::new(buffer(1_000, Some(max_time)));
         fixture.queue(OutputBatchType::Delta, 7, Some(2), Some(10));
         assert!(fixture.again());
 
-        std::thread::sleep(max_time * 20);
+        fixture.source.buffer.buffer_since -= max_time + Duration::from_secs(1);
         let batch = fixture.batch();
         assert_eq!(rows_of(&batch), Some(2));
         assert_eq!(progress_of(&batch), Some(10));
@@ -19699,7 +19520,10 @@ pub fn no_record_value_in_the_log(engine: &dyn PipelineTestEngine) {
         )
         .unwrap();
     controller.start();
-    wait(|| controller.pipeline_complete(), default_timeout_ms()).unwrap();
+    wait("the pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
 
     // The API has each marker, also the one after byte 512.
     let mut status = String::new();
@@ -19719,7 +19543,7 @@ pub fn no_record_value_in_the_log(engine: &dyn PipelineTestEngine) {
         let errors = errors.lock().unwrap();
         errors.iter().any(|e| e.to_string().contains(OUTPUT_MARKER))
     };
-    wait(has_output_error, default_timeout_ms()).unwrap();
+    wait("an output error", has_output_error).unwrap();
     controller.stop().unwrap();
 }
 

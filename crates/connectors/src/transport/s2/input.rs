@@ -305,42 +305,26 @@ impl S2StreamClient for S2Stream {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct BackoffConfig {
-    initial: Duration,
-    max: Duration,
-}
-
-impl Default for BackoffConfig {
-    fn default() -> Self {
-        Self {
-            initial: RECONNECT_INITIAL_BACKOFF,
-            max: RECONNECT_MAX_BACKOFF,
-        }
-    }
-}
-
+/// The exponential backoff between attempts to reconnect.
 #[derive(Debug, Clone, Copy)]
 struct BackoffState {
-    config: BackoffConfig,
     current: Duration,
 }
 
 impl BackoffState {
-    fn new(config: BackoffConfig) -> Self {
+    fn new() -> Self {
         Self {
-            config,
-            current: config.initial,
+            current: RECONNECT_INITIAL_BACKOFF,
         }
     }
 
     fn reset(&mut self) {
-        self.current = self.config.initial;
+        *self = Self::new();
     }
 
     fn next_deadline(&mut self) -> Instant {
         let delay = self.current;
-        self.current = (self.current * 2).min(self.config.max);
+        self.current = (self.current * 2).min(RECONNECT_MAX_BACKOFF);
         Instant::now() + delay
     }
 }
@@ -484,27 +468,6 @@ impl S2Reader {
         parser: Box<dyn Parser>,
         command_receiver: UnboundedReceiver<InputReaderCommand>,
     ) -> Result<(), AnyError> {
-        Self::worker_task_with_backoff(
-            endpoint,
-            resume_info,
-            s2_stream,
-            consumer,
-            parser,
-            command_receiver,
-            BackoffConfig::default(),
-        )
-        .await
-    }
-
-    async fn worker_task_with_backoff(
-        endpoint: S2InputEndpoint,
-        resume_info: S2CheckpointMetadata,
-        s2_stream: Arc<dyn S2StreamClient>,
-        consumer: Box<dyn InputConsumer>,
-        parser: Box<dyn Parser>,
-        command_receiver: UnboundedReceiver<InputReaderCommand>,
-        backoff_config: BackoffConfig,
-    ) -> Result<(), AnyError> {
         let config = &endpoint.config;
         let redactor = &endpoint.redactor;
         let live_shared = Arc::new(LiveReaderShared::new(
@@ -527,7 +490,6 @@ impl S2Reader {
                 parser.fork(),
                 &mut command_receiver,
                 &metadata,
-                backoff_config,
                 redactor,
             )
             .await?
@@ -554,7 +516,7 @@ impl S2Reader {
             unbounded_channel::<ClassifiedError>();
         let mut canceller: Option<Canceller> = None;
         let mut state = ReaderLifecycleState::Paused;
-        let mut backoff = BackoffState::new(backoff_config);
+        let mut backoff = BackoffState::new();
         let mut next_retry_at: Option<Instant> = None;
 
         loop {
@@ -958,7 +920,6 @@ async fn replay_checkpoint(
     mut parser: Box<dyn Parser>,
     command_receiver: &mut InputCommandReceiver<S2CheckpointMetadata, ()>,
     metadata: &S2CheckpointMetadata,
-    backoff_config: BackoffConfig,
     redactor: &SecretRedactor,
 ) -> Result<ReplayOutcome, AnyError> {
     let first = metadata.seq_num_range.start;
@@ -971,7 +932,7 @@ async fn replay_checkpoint(
     let mut hasher = Xxh3Default::new();
     let mut buffer_size = BufferSize::default();
     let mut expected_seq = first;
-    let mut backoff = BackoffState::new(backoff_config);
+    let mut backoff = BackoffState::new();
 
     while expected_seq < end {
         let read_input = make_replay_read_input_from(expected_seq, end);

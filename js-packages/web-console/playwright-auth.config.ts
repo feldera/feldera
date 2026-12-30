@@ -1,4 +1,5 @@
 import type { PlaywrightTestConfig } from '@playwright/test'
+import { TEST_TIMEOUT_MS } from '../test-settings.mts'
 import baseConfig from './playwright.config'
 
 /**
@@ -14,7 +15,9 @@ const config: PlaywrightTestConfig = {
   // Always drive a running manager: the base config's preview server has no
   // login to test.
   webServer: undefined,
+  timeout: TEST_TIMEOUT_MS,
   use: {
+    ...baseConfig.use,
     baseURL: process.env.PLAYWRIGHT_APP_ORIGIN ?? 'http://localhost:8080',
     trace: 'retain-on-failure'
   },

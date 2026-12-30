@@ -2,13 +2,13 @@ use crate::api::demo::{Demo, demos_without_rust_udfs, read_demos_from_directorie
 use crate::api::endpoints;
 use crate::api::error::ApiError;
 use crate::api::support_data_collector::SupportDataCollector;
-use crate::auth::IssuerJwkCache;
+use crate::auth::{FEDERATED_REJECTION_FLOOR, IssuerJwkCache};
 use crate::config::{ApiServerConfig, BasePath, CommonConfig};
 use crate::db::probe::DbProbe;
 use crate::db::storage_postgres::StoragePostgres;
 use crate::error::ManagerError;
 use crate::license::LicenseCheck;
-use crate::oidc::fetch::{OidcClients, STARTUP_RETRY_WINDOW};
+use crate::oidc::fetch::{OIDC_FETCH_TIMEOUT, OidcClients, STARTUP_RETRY_WINDOW};
 use crate::oidc::userinfo::UserProfileCache;
 use crate::runner::interaction::RunnerInteraction;
 use crate::unstable_features;
@@ -1222,6 +1222,8 @@ pub(crate) struct ServerState {
     /// the platform's root certificate store, which is far too slow to do per
     /// request. They trust the configured roots on top of the platform's.
     pub oidc_clients: OidcClients,
+    /// The time of every rejection of a federated token.
+    pub federated_rejection_floor: Duration,
     probe: Arc<Mutex<DbProbe>>,
     pub demos: Vec<Demo>,
     pub license_check: Arc<RwLock<Option<LicenseCheck>>>,
@@ -1250,7 +1252,8 @@ impl ServerState {
             config,
             issuer_jwk_cache: Arc::new(Mutex::new(IssuerJwkCache::new())),
             user_profiles: Arc::new(Mutex::new(UserProfileCache::new())),
-            oidc_clients: OidcClients::new(&oidc_root_certs)?,
+            oidc_clients: OidcClients::new(&oidc_root_certs, OIDC_FETCH_TIMEOUT)?,
+            federated_rejection_floor: FEDERATED_REJECTION_FLOOR,
             probe: DbProbe::new(db_copy).await,
             demos,
             license_check,
@@ -2183,9 +2186,9 @@ mod tests {
         }
     }
 
-    /// A gzip body that expands to 256 MiB is rejected before it is fully decompressed
-    /// (GHSA-qph8-7859-gq2f, fixed in actix-web 4.18.2). Older versions decompress the
-    /// whole chunk first, and only then compare its size with the JSON limit.
+    /// A gzip body that expands to 16 times the JSON limit is rejected before it is fully
+    /// decompressed (GHSA-qph8-7859-gq2f, fixed in actix-web 4.18.2). Older versions decompress
+    /// the whole chunk first, and only then compare its size with the limit.
     #[actix_web::test]
     async fn gzip_bomb_is_not_decompressed_past_the_json_limit() {
         use crate::db::test::setup_pg;
@@ -2194,24 +2197,21 @@ mod tests {
         use std::io::Write;
         use std::sync::Arc;
 
-        const MIB: usize = 1024 * 1024;
+        const JSON_LIMIT_BYTES: usize = 64 * 1024;
 
         crate::ensure_default_crypto_provider();
         let (db, _temp) = setup_pg().await;
         let state = WebData::new(ServerState::test_state(Arc::new(db)).await);
         let mut cfg = ApiServerConfig::test_config();
-        cfg.max_json_body_bytes = 2 * MIB;
+        cfg.max_json_body_bytes = JSON_LIMIT_BYTES;
         let app = test::init_service(build_app(&cfg, &None).app_data(state)).await;
 
         let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
-        let zeros = vec![0u8; MIB];
-        for _ in 0..256 {
-            encoder.write_all(&zeros).unwrap();
-        }
+        encoder.write_all(&vec![0; 16 * JSON_LIMIT_BYTES]).unwrap();
         let bomb = encoder.finish().unwrap();
-        drop(zeros);
-        // Under the limit on the wire, else `Content-Length` rejects it before decompression.
-        assert!(bomb.len() < MIB, "gzip bomb is {} bytes", bomb.len());
+        // actix-http decompresses a chunk of up to 2 KiB on the thread that `peak_growth` counts,
+        // and a larger one on another thread.
+        assert!(bomb.len() <= 2048, "gzip bomb is {} bytes", bomb.len());
 
         let req = test::TestRequest::put()
             .uri("/v0/pipelines/p")
@@ -2222,11 +2222,9 @@ mod tests {
         let (status, growth) =
             peak_growth(async { test::call_service(&app, req).await.status() }).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-        // The limit is 2 MiB; the margin absorbs allocations of tests that run in parallel.
         assert!(
-            growth < 64 * MIB,
-            "the request used {} MiB of heap to reject a gzip bomb",
-            growth / MIB
+            growth < 8 * JSON_LIMIT_BYTES,
+            "the request used {growth} bytes of heap to reject a gzip bomb"
         );
     }
 

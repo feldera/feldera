@@ -142,7 +142,7 @@ const REPORT_ERROR: &str =
 /// Semaphore used to control the number of concurrent reads to the object store
 /// as a workaround for <https://github.com/apache/arrow-rs-object-store/issues/14>.
 /// (see `max_concurrent_readers` in `DeltaTableReaderConfig`).
-static DELTA_READER_SEMAPHORE: std::sync::LazyLock<Semaphore> =
+pub(super) static DELTA_READER_SEMAPHORE: std::sync::LazyLock<Semaphore> =
     std::sync::LazyLock::new(|| Semaphore::new(DEFAULT_MAX_CONCURRENT_READERS));
 
 /// Default cap for concurrent Delta object-store reads: the initial token count
@@ -8274,7 +8274,7 @@ pub mod distributed_snapshot_tests {
         table::config::TableProperty,
     };
     use feldera_adapterlib::{
-        test::{ConnectorTestEngine, InputOptions, MockInputConsumer},
+        test::{ConnectorTestEngine, InputOptions, MockInputConsumer, completes},
         transport::InputQueueEntry,
     };
     use feldera_types::{
@@ -8283,14 +8283,14 @@ pub mod distributed_snapshot_tests {
         serde_with_context::SqlSerdeConfig,
         transport::delta_table::DeltaTableReaderConfig,
     };
+    #[cfg(test)]
+    use futures::FutureExt;
     use jiff::Timestamp;
     use serde_json::json;
+    #[cfg(test)]
+    use std::collections::BTreeSet;
     use std::{collections::BTreeMap, sync::Arc};
-    #[cfg(test)]
-    use std::{collections::BTreeSet, time::Duration};
     use tokio::sync::watch::channel;
-    #[cfg(test)]
-    use tokio::time::timeout;
 
     /// The table whose input stream the case pushes into, which receives no row.
     pub fn stream_relation() -> Relation {
@@ -8715,11 +8715,7 @@ pub mod distributed_snapshot_tests {
         let (sender, mut receiver) = channel(PipelineState::Paused);
         let request = distributed.start_distributed_snapshot_transaction(&mut receiver);
         let mut request = std::pin::pin!(request);
-        assert!(
-            timeout(Duration::from_millis(100), request.as_mut())
-                .await
-                .is_err()
-        );
+        assert!(request.as_mut().now_or_never().is_none());
         assert_eq!(distributed.queue.len(), 0);
 
         // Once it runs, it does.
@@ -8989,8 +8985,11 @@ pub mod distributed_snapshot_tests {
                 // The snapshot's first records start its transaction.
                 let transaction = Some(Some("snapshot-0".to_string()));
                 endpoint.queue.push_entry(
-                    InputQueueEntry::new_with_aux(Timestamp::now(), QueueEntry::ResumeInfo(None))
-                        .with_start_transaction(transaction.clone()),
+                    InputQueueEntry::new_with_aux(
+                        Timestamp::UNIX_EPOCH,
+                        QueueEntry::ResumeInfo(None),
+                    )
+                    .with_start_transaction(transaction.clone()),
                     Vec::new(),
                 );
                 endpoint.queue.flush_with_aux();
@@ -9185,9 +9184,8 @@ pub mod distributed_snapshot_tests {
             // The ranges are 0 to 9, 10 to 19, and 20 to 29.
             let read =
                 endpoint.read_ordered_snapshot_inner(&table, input_stream.as_mut(), &mut receiver);
-            tokio::time::timeout(std::time::Duration::from_secs(30), read)
+            completes("the snapshot read, which must not wait for the floor", read)
                 .await
-                .expect("the snapshot read should not wait for the floor")
                 .unwrap();
             assert_eq!(reported(), [key(0)]);
             assert_eq!(held(), 30);

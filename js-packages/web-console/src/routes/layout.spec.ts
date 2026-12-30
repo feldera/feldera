@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { load } from './+layout'
 
@@ -14,7 +14,12 @@ const m = vi.hoisted(() => {
     state,
     initConceptualHq: vi.fn(),
     initProductFruits: vi.fn(),
-    loginCallbackAsync: vi.fn(async () => {}),
+    oidcClient: {
+      tryKeepExistingSessionAsync: async () => {},
+      loginCallbackAsync: vi.fn(async () => {}),
+      tokens: { idTokenPayload: { auth_time: 1000 }, accessToken: 'token' },
+      userInfoAsync: async () => ({ sub: 'user-1', email: 'a@b.com' })
+    },
     posthog: {
       init: () => {
         state.posthogReady = true
@@ -48,24 +53,17 @@ vi.mock('@axa-fr/oidc-client', () => ({
   TokenAutomaticRenewMode: {},
   OidcLocation: class {},
   OidcClient: {
-    getOrCreate: () => () => ({
-      tryKeepExistingSessionAsync: async () => {},
-      loginCallbackAsync: m.loginCallbackAsync,
-      tokens: { idTokenPayload: { auth_time: 1000 }, accessToken: 'token' },
-      userInfoAsync: async () => ({ sub: 'user-1', email: 'a@b.com' })
-})
+    getOrCreate: () => () => m.oidcClient
   }
 }))
-vi.mock('#lib/compositions/configCache.ts', () => (
-{
-  clearConfigCaches: () => {}, configChanged
-  : () => true,
+vi.mock('#lib/compositions/configCache.ts', () => ({
+  clearConfigCaches: () => {},
+  configChanged: () => true,
   fetchConfigs: m.fetchConfigs,
   getCachedConfigsForRender: m.getCachedConfigsForRender,
   getConfigFromCache: () => undefined,
   getSessionConfigFromCache: () => undefined
-}
-))
+}))
 
 const memoryStorage = () => {
   const store = new Map<string, string>()
@@ -109,16 +107,6 @@ const pageLoad = async (localStorage = memoryStorage(), href = 'http://console/'
 }
 
 const config = (posthog: string) => ({ version: '1', edition: 'Open source', posthog })
-
-// The first import of `+layout` transforms its whole module graph. This takes
-// about 0.5 s locally and can exceed the 5 s test timeout on a loaded CI runner
-// (#7503). `vi.resetModules()` keeps the transforms, so pay this cost once here.
-beforeAll(async () => {
-  m.getCachedConfigsForRender.mockReturnValue({})
-  m.fetchConfigs.mockResolvedValue({ config: config(''), sessionConfig: undefined })
-  await pageLoad()
-  vi.unstubAllGlobals()
-}, 60_000)
 
 afterEach(() => {
   vi.useRealTimers()
@@ -196,16 +184,16 @@ describe('root layout load on the OIDC callback page', () => {
   it('goes to the app root with the code and state removed from the URL', async () => {
     await loadCallbackPage()
 
-    await vi.waitFor(() =>
-      expect(m.state.navigations).toEqual([{ from: 'http://console/auth/callback/', to: '/' }])
-    )
+    await expect
+      .poll(() => m.state.navigations)
+      .toEqual([{ from: 'http://console/auth/callback/', to: '/' }])
   })
 
   // The fake OIDC client has tokens, as with a session that is still valid
   // when the user opens the callback URL again.
   it('starts no analytics while the URL holds the code and state', async () => {
     // The code exchange does not finish, so the URL keeps the code and state.
-    m.loginCallbackAsync.mockReturnValueOnce(new Promise(() => {}))
+    m.oidcClient.loginCallbackAsync.mockReturnValueOnce(new Promise(() => {}))
 
     await loadCallbackPage()
 

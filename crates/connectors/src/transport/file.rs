@@ -449,13 +449,16 @@ struct Metadata {
 
 #[cfg(any(test, feature = "testing"))]
 pub mod test {
-    use crate::test::{engine_test, input_pipeline, published_schema};
+    use crate::{
+        test::{engine_test, input_pipeline, published_schema},
+        transport::url::test::queue_and_wait,
+    };
     use feldera_adapterlib::test::{
-        ConnectorTestEngine, InputOptions, Updates, default_timeout_ms, wait, wait_for_rows,
+        ConnectorTestEngine, InputOptions, Updates, wait, wait_for_rows,
     };
     use feldera_types::program_schema::{ColumnType, Field, Relation};
     use serde_json::json;
-    use std::{collections::BTreeMap, io::Write, thread::sleep, time::Duration};
+    use std::{collections::BTreeMap, io::Write};
     use tempfile::NamedTempFile;
     use url::Url;
 
@@ -505,12 +508,13 @@ pub mod test {
         let pipeline =
             input_pipeline(engine, &relation(), &InputOptions::default(), config).unwrap();
 
-        sleep(Duration::from_millis(10));
+        queue_and_wait(&pipeline);
+        assert!(pipeline.parser.state().data.is_empty());
         assert!(!pipeline.consumer.state().eoi);
 
         pipeline.reader.extend();
         let updates = wait_for_rows(pipeline.collection.as_ref(), 2, || {
-            pipeline.reader.queue(false)
+            queue_and_wait(&pipeline)
         });
         assert_eq!(updates, rows());
     }
@@ -542,14 +546,10 @@ pub mod test {
                 .write_all(b"foo,true,10\nbar,false,-10\n")
                 .unwrap();
             file.as_file().flush().unwrap();
-            sleep(Duration::from_millis(10));
-            assert!(!pipeline.consumer.state().eoi);
-
             let updates = wait_for_rows(pipeline.collection.as_ref(), 2, || {
-                pipeline.reader.queue(false)
+                queue_and_wait(&pipeline)
             });
             assert_eq!(updates, rows());
-            pipeline.consumer.reset();
             pipeline.collection.reset();
         }
 
@@ -557,19 +557,17 @@ pub mod test {
         pipeline.parser.on_error(Some(Box::new(|_, _| {})));
         file.as_file().write_all(b"xxx\n").unwrap();
         file.as_file().flush().unwrap();
-        wait(
-            || {
-                pipeline.reader.queue(false);
-                let state = pipeline.parser.state();
-                state
-                    .parser_result
-                    .as_ref()
-                    .is_some_and(|errors| !errors.is_empty())
-            },
-            default_timeout_ms(),
-        )
+        wait("a parse error", || {
+            let state = pipeline.parser.state();
+            state
+                .parser_result
+                .as_ref()
+                .is_some_and(|errors| !errors.is_empty())
+        })
         .unwrap();
+        queue_and_wait(&pipeline);
         assert!(pipeline.collection.is_empty());
+        assert!(!pipeline.consumer.state().eoi, "a followed file has no end");
         pipeline.reader.disconnect();
     }
 }

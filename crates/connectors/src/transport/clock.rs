@@ -158,10 +158,15 @@ impl ClockReader {
         let (sender, receiver) = unbounded_channel::<InputReaderCommand>();
         let (clock_sender, clock_receiver) = bounded_channel::<ClockCommand>(1);
 
-        TOKIO.spawn(async {
-            let _ = Self::worker_task(config, redactor, parser, consumer, receiver, clock_receiver)
-                .await;
-        });
+        TOKIO.spawn(Self::worker_task(
+            config,
+            redactor,
+            parser,
+            consumer,
+            receiver,
+            clock_receiver,
+            SystemTime::now,
+        ));
 
         Self {
             sender,
@@ -205,17 +210,16 @@ impl ClockReader {
             .saturating_add(config.timezone_offset_ms)
     }
 
-    /// Wall clock + `delta_ms`, rounded down to `clock_resolution_ms`.
-    fn current_time(config: &ClockConfig, delta_ms: i64) -> i64 {
-        Self::current_time_at(config, SystemTime::now(), delta_ms)
+    /// Milliseconds since the epoch of `wall`.
+    fn millis_since_epoch(wall: SystemTime) -> i64 {
+        wall.duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64
     }
 
+    /// `wall` + `delta_ms`, rounded down to `clock_resolution_ms`.
     fn current_time_at(config: &ClockConfig, wall: SystemTime, delta_ms: i64) -> i64 {
-        let wall_ms = wall
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        let shifted_ms = wall_ms.saturating_add(delta_ms);
+        let shifted_ms = Self::millis_since_epoch(wall).saturating_add(delta_ms);
         let resolution = config.clock_resolution_ms() as i64;
         // `div_euclid` floors toward negative infinity, so pre-epoch
         // values round in the same direction as positive ones.
@@ -223,7 +227,7 @@ impl ClockReader {
     }
 
     /// Time when we want to trigger the next clock tick, assuming we
-    /// triggered one at `previous_tick`.
+    /// triggered one at `previous_tick` and the wall clock reads `wall`.
     ///
     /// Returned as `Instant` so it can feed `sleep_until` directly, and
     /// because `Instant` is monotonic and unaffected by timezone or
@@ -232,14 +236,18 @@ impl ClockReader {
     /// `previous_tick` is in the shifted timeline (if `delta_ms != 0`);
     /// wake-ups are paced by wall-clock duration, so we undo the offset
     /// before scheduling.
-    fn next_tick_time(config: &ClockConfig, previous_tick: &i64, delta_ms: i64) -> Instant {
+    fn next_tick_time(
+        config: &ClockConfig,
+        previous_tick: i64,
+        wall: SystemTime,
+        delta_ms: i64,
+    ) -> Instant {
         let next_tick_ms = previous_tick.saturating_add(config.clock_resolution_ms() as i64);
         // Wall clocks aren't pre-epoch, so clamp negative wakeups to 0.
         let next_wall_clock_ms = next_tick_ms.saturating_sub(delta_ms).max(0) as u64;
 
         let target_time = UNIX_EPOCH + Duration::from_millis(next_wall_clock_ms);
-        let now = SystemTime::now();
-        let duration_until = target_time.duration_since(now).unwrap_or(Duration::ZERO);
+        let duration_until = target_time.duration_since(wall).unwrap_or(Duration::ZERO);
 
         Instant::now() + duration_until
     }
@@ -249,6 +257,7 @@ impl ClockReader {
         format!("{{\"now\":{ts_millis}}}")
     }
 
+    /// Runs the connector until it disconnects. `wall_clock` reads the time.
     async fn worker_task(
         config: Arc<ClockConfig>,
         redactor: Arc<SecretRedactor>,
@@ -256,6 +265,7 @@ impl ClockReader {
         consumer: Box<dyn InputConsumer>,
         mut receiver: UnboundedReceiver<InputReaderCommand>,
         mut clock_receiver: MpscReceiver<ClockCommand>,
+        wall_clock: impl Fn() -> SystemTime,
     ) {
         const RECORD_SIZE: BufferSize = BufferSize {
             records: 1,
@@ -266,12 +276,9 @@ impl ClockReader {
 
         // Take a single wall-clock reading and use it to both seed
         // `current_now_ms` and compute the offset delta.
-        let wall_at_start = SystemTime::now();
-        let wall_at_start_ms = wall_at_start
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        let mut effective_delta_ms: i64 = Self::initial_delta_ms(&config, wall_at_start_ms);
+        let wall_at_start = wall_clock();
+        let mut effective_delta_ms: i64 =
+            Self::initial_delta_ms(&config, Self::millis_since_epoch(wall_at_start));
         let mut current_now_ms: i64 =
             Self::current_time_at(&config, wall_at_start, effective_delta_ms);
 
@@ -345,11 +352,8 @@ impl ClockReader {
                         // `now_offset` doc table for the no-catchup
                         // contract).
                         if config.now_offset_ms.is_some() {
-                            let wall_ms = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis() as i64;
-                            effective_delta_ms = ts_millis.saturating_sub(wall_ms);
+                            effective_delta_ms =
+                                ts_millis.saturating_sub(Self::millis_since_epoch(wall_clock()));
                         }
                     }
                     Some(InputReaderCommand::Extend) => {
@@ -368,7 +372,7 @@ impl ClockReader {
                         let now = if config.http_driven {
                             current_now_ms
                         } else {
-                            Self::current_time(&config, effective_delta_ms)
+                            Self::current_time_at(&config, wall_clock(), effective_delta_ms)
                         };
                         let mut buffer = parser.parse(Self::timestamp_to_record(now).as_bytes(), None).0.unwrap();
                         if let Err(error) = buffer.flush() {
@@ -385,7 +389,7 @@ impl ClockReader {
                         // Schedule the next wall-clock tick only in wall
                         // mode; externally-driven mode waits for advance().
                         if !config.http_driven {
-                            next_tick = Some(Self::next_tick_time(&config, &now, effective_delta_ms));
+                            next_tick = Some(Self::next_tick_time(&config, now, wall_clock(), effective_delta_ms));
                         }
 
                     }
@@ -429,13 +433,13 @@ pub mod test {
         array::{Array, AsArray},
         datatypes::{Int64Type, TimestampMicrosecondType},
     };
-    use feldera_adapterlib::test::{Capability, default_timeout_ms, wait};
+    use feldera_adapterlib::test::{Capability, wait};
     use feldera_storage::tokio::TOKIO;
     #[cfg(test)]
     use feldera_types::duration::ConfigDuration;
     use feldera_types::{config::PipelineConfig, transport::clock::ClockTimezoneOffset};
     use serde_json::{Value, json};
-    use std::{fs::create_dir, thread::sleep, time::Duration};
+    use std::fs::create_dir;
     use tempfile::TempDir;
 
     /// The anchor of `NOW()` in the cases driven over HTTP.
@@ -490,10 +494,9 @@ pub mod test {
     /// Waits until the circuit holds every tick that the clock ingested. The clock is the only
     /// input, so each input record is one tick.
     fn wait_for_ingested_ticks(controller: &Controller) {
-        let caught_up = wait(
-            || tick_count(controller) as u64 == controller.status().num_total_input_records(),
-            default_timeout_ms(),
-        );
+        let caught_up = wait("the circuit to take every tick", || {
+            tick_count(controller) as u64 == controller.status().num_total_input_records()
+        });
         assert!(
             caught_up.is_ok(),
             "the circuit holds {} ticks, but the clock ingested {}",
@@ -502,31 +505,21 @@ pub mod test {
         );
     }
 
-    /// Waits for the circuit to receive `expected` ticks, then for the count to settle, and
-    /// returns it.
-    ///
-    /// A loaded machine can take longer than any fixed sleep, so the case waits for its lower
-    /// bound. The settle time gives a tick past `expected` the time to arrive, so that the case
-    /// checks its upper bound against the final count.
-    fn settled_ticks(controller: &Controller, expected: usize) -> usize {
-        // A timeout is not an error here: the caller's assertion reports the shortfall.
-        let _ = wait(|| tick_count(controller) >= expected, default_timeout_ms());
-        sleep(Duration::from_secs(2));
-        tick_count(controller)
+    /// Waits until the circuit received at least `count` ticks.
+    fn wait_for_ticks(controller: &Controller, count: usize) {
+        wait(&format!("{count} ticks"), || {
+            tick_count(controller) >= count
+        })
+        .unwrap_or_else(|timeout| panic!("{timeout}; got {}", tick_count(controller)));
     }
 
     /// Waits until the last tick that the circuit received is `expected`, in milliseconds since
     /// the epoch.
     fn wait_for_clock_timestamp(controller: &Controller, expected: i64) {
-        assert!(
-            wait(
-                || ticks(controller).and_then(|(_, last)| last) == Some(expected),
-                default_timeout_ms()
-            )
-            .is_ok(),
-            "the circuit never received NOW() = {expected}; the last tick is {:?}",
-            ticks(controller)
-        );
+        wait(&format!("NOW() = {expected}"), || {
+            ticks(controller).and_then(|(_, last)| last) == Some(expected)
+        })
+        .unwrap_or_else(|timeout| panic!("{timeout}; the last tick is {:?}", ticks(controller)));
     }
 
     /// Returns the clock connector of the pipeline.
@@ -584,8 +577,8 @@ pub mod test {
             .unwrap()
     }
 
-    /// While the pipeline runs, the wall clock fills `now` about once a second. An engine without a
-    /// wall clock connects no clock, so `now` stays empty.
+    /// While the pipeline runs, the wall clock fills `now`. An engine without a wall clock connects
+    /// no clock, so nothing fills `now`.
     #[engine_test]
     pub fn now_follows_the_wall_clock_of_the_engine(engine: &dyn PipelineTestEngine) {
         let config: PipelineConfig =
@@ -593,28 +586,18 @@ pub mod test {
         let pipeline = controller(engine, &config, "wall clock");
         pipeline.start();
         if engine.has(Capability::WallClock) {
-            assert!(
-                wait(|| tick_count(&pipeline) >= 2, default_timeout_ms()).is_ok(),
-                "the wall clock did not tick"
-            );
+            wait_for_ticks(&pipeline, 2);
         } else {
             assert!(
                 pipeline.get_input_endpoint("now").is_none(),
                 "an engine without a wall clock has a clock connector"
             );
-            sleep(Duration::from_secs(3));
-            assert_eq!(
-                tick_count(&pipeline),
-                0,
-                "`now` received ticks without a wall clock"
-            );
         }
         pipeline.stop().unwrap();
     }
 
-    /// The wall clock ticks about once a second, not while paused; a restart replays exactly the
-    /// ticks since the checkpoint, and `NOW()` then continues from where it stopped, not from the
-    /// anchor.
+    /// The wall clock ticks again after a pause; a restart replays exactly the ticks since the
+    /// checkpoint, and `NOW()` then continues from where it stopped, not from the anchor.
     #[engine_test(requires(Storage, Checkpoints, FaultTolerance))]
     pub fn clock(engine: &dyn PipelineTestEngine) {
         let tempdir = TempDir::new().unwrap();
@@ -628,21 +611,21 @@ pub mod test {
 
         let pipeline = controller(engine, &config, "clock run 1");
         pipeline.start();
-        sleep(Duration::from_secs(5));
-        // The clock is the only input, so the pipeline takes one step a second.
-        let running = tick_count(&pipeline);
-        assert!((3..=10).contains(&running), "{running} ticks in 5 s");
-
-        // No ticks while paused, besides those that slipped in before the pause.
+        wait_for_ticks(&pipeline, 1);
         pipeline.pause();
-        sleep(Duration::from_secs(5));
-        let paused = tick_count(&pipeline);
-        assert!(paused <= running + 2, "{paused} ticks after {running}");
-
-        // Checkpoint, then run a few more seconds to journal ticks past the checkpoint.
         pipeline.checkpoint().unwrap();
+        wait_for_ingested_ticks(&pipeline);
+        let checkpointed = tick_count(&pipeline);
+
+        // The replay check below allows one live tick, so it needs at least two ticks past the
+        // checkpoint to tell a replay from no replay. A tick past the anchor tells a clock that
+        // continues from one that starts over.
         pipeline.start();
-        sleep(Duration::from_secs(5));
+        wait_for_ticks(&pipeline, checkpointed + 2);
+        wait("the clock to move", || {
+            ticks(&pipeline).unwrap().1 > Some(millis(anchor))
+        })
+        .unwrap();
         pipeline.pause();
         wait_for_ingested_ticks(&pipeline);
         let (_, last_run1) = ticks(&pipeline).unwrap();
@@ -656,34 +639,24 @@ pub mod test {
             observer.status().num_total_processed_records() as usize
         };
 
-        // The replay check below allows one live tick, so it needs at least two journaled ticks
-        // to tell a replay from no replay.
-        let journaled = stopped - paused;
-        assert!(
-            journaled >= 2,
-            "only {journaled} ticks were journaled between the checkpoint and the stop"
-        );
-        assert!(last_run1 > millis(anchor), "no tick past the anchor");
-
         // The restart restores the ticks of the checkpoint and replays the journaled ones. The
         // first step after the replay commits the last replayed transaction and asks every
         // connector for input, so the clock may add one live tick although the pipeline stays
         // paused.
         let pipeline = controller(engine, &config, "clock run 2");
-        let restored = settled_ticks(&pipeline, stopped);
+        wait("the end of the replay", || !pipeline.is_replaying()).unwrap();
+        wait_for_ingested_ticks(&pipeline);
+        let restored = tick_count(&pipeline);
         assert!(
             restored == stopped || restored == stopped + 1,
             "{restored} ticks after the restart, but {stopped} before the stop, plus at most one \
-         live tick"
+             live tick"
         );
 
         // Ticks after the restart continue from the last tick of the first run, so none falls
         // below it, as each tick would if the clock went back to the anchor.
         pipeline.start();
-        assert!(
-            wait(|| tick_count(&pipeline) > restored, default_timeout_ms()).is_ok(),
-            "no tick arrived after the restart"
-        );
+        wait_for_ticks(&pipeline, restored + 1);
         assert_eq!(
             ticks_before(&pipeline, last_run1),
             below,
@@ -988,10 +961,7 @@ pub mod test {
         );
         // A replayed journal entry and a fresh tick of the merged configuration both give the
         // anchor plus the pinned offset.
-        assert!(
-            wait(|| !pipeline.is_replaying(), default_timeout_ms()).is_ok(),
-            "the replay did not complete within 30 s"
-        );
+        wait("the end of the replay", || !pipeline.is_replaying()).unwrap();
         assert_eq!(
             advance(&pipeline, Some(0)).unwrap(),
             millis(HTTP_ANCHOR) + timezone_ms
@@ -1015,8 +985,6 @@ pub mod test {
         );
         let pipeline = controller(engine, &config, "advance");
         pipeline.start();
-        // Let the first tick drain.
-        sleep(Duration::from_millis(500));
 
         let anchor = millis(HTTP_ANCHOR);
         let now0 = advance(&pipeline, Some(0)).unwrap();
@@ -1060,17 +1028,15 @@ pub mod test {
 
         let status = pipeline.status();
         pipeline.pause();
-        wait(
-            || status.global_metrics.reported_state() == PipelineState::Paused,
-            default_timeout_ms(),
-        )
+        wait("the pause", || {
+            status.global_metrics.reported_state() == PipelineState::Paused
+        })
         .unwrap();
         let steps = status.global_metrics.total_completed_steps();
         assert_eq!(advance(&pipeline, Some(60_000)).unwrap(), anchor + 60_000);
-        wait(
-            || status.global_metrics.total_completed_steps() > steps,
-            default_timeout_ms(),
-        )
+        wait("a step", || {
+            status.global_metrics.total_completed_steps() > steps
+        })
         .unwrap();
         assert_eq!(
             ticks(&pipeline).and_then(|(_, last)| last),
@@ -1090,7 +1056,6 @@ pub mod test {
         let config = config(&storage(&tempdir), 1, json!({}));
         let pipeline = controller(engine, &config, "advance rejected");
         pipeline.start();
-        sleep(Duration::from_millis(500));
         let error = advance(&pipeline, Some(60_000)).expect_err("advance must fail");
         assert!(error.to_string().contains("now_http_driven"), "{error}");
         pipeline.stop().unwrap();
@@ -1131,10 +1096,7 @@ pub mod test {
         let pipeline = controller(engine, &config, "checkpoint survival run 2");
         // The replay feeds the journaled steps one at a time, so wait for it before reading
         // `NOW()`.
-        assert!(
-            wait(|| !pipeline.is_replaying(), default_timeout_ms()).is_ok(),
-            "the replay did not complete within 30 s"
-        );
+        wait("the end of the replay", || !pipeline.is_replaying()).unwrap();
         assert_eq!(
             advance(&pipeline, Some(0)).unwrap(),
             last,
@@ -1146,38 +1108,172 @@ pub mod test {
         );
         pipeline.stop().unwrap();
     }
+}
 
-    /// The parser of a replay that fails before it parses a record.
-    #[cfg(test)]
-    struct UnusedParser;
+#[cfg(test)]
+mod worker_tests {
+    //! Tests of the connector alone, without a pipeline.
 
-    #[cfg(test)]
-    impl feldera_adapterlib::format::Parser for UnusedParser {
+    use super::{ClockConfig, ClockEndpoint, ClockReader};
+    use crate::transport::{InputReaderCommand, TransportInputEndpoint};
+    use anyhow::Error as AnyError;
+    use feldera_adapterlib::{
+        ConnectorMetadata,
+        catalog::StagedBuffers,
+        format::{BufferSize, InputBuffer, ParseError, Parser, Splitter},
+        test::{MockInputConsumer, async_wait, paused_now, wait},
+        transport::{InputConsumer, Resume, Watermark},
+    };
+    use feldera_types::{
+        adapter_stats::ConnectorHealth, config::FtModel, coordination::Completion,
+        duration::ConfigDuration, program_schema::Relation,
+    };
+    use std::{
+        sync::{Arc, Mutex},
+        time::{Duration, UNIX_EPOCH},
+    };
+    use tokio::sync::{
+        mpsc::{UnboundedSender, channel, unbounded_channel},
+        watch,
+    };
+
+    /// A clock that the wall clock drives, with a resolution of 100 ms.
+    fn wall_clock_config() -> ClockConfig {
+        ClockConfig {
+            clock_resolution: Some(ConfigDuration::from_millis(100)),
+            timezone_offset_ms: 0,
+            now_offset_ms: None,
+            http_driven: false,
+        }
+    }
+
+    /// A parser whose records go nowhere.
+    struct DiscardingParser;
+
+    impl Parser for DiscardingParser {
         fn parse(
             &mut self,
             _data: &[u8],
-            _metadata: Option<feldera_adapterlib::ConnectorMetadata>,
-        ) -> (
-            Option<Box<dyn feldera_adapterlib::format::InputBuffer>>,
-            Vec<feldera_adapterlib::format::ParseError>,
-        ) {
-            unreachable!("the replay fails before it parses a record")
+            _metadata: Option<ConnectorMetadata>,
+        ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
+            let nothing: Option<Box<dyn InputBuffer>> = None;
+            (Some(Box::new(nothing)), Vec::new())
         }
 
-        fn stage(
-            &self,
-            _buffers: Vec<Box<dyn feldera_adapterlib::format::InputBuffer>>,
-        ) -> Box<dyn feldera_adapterlib::catalog::StagedBuffers> {
-            unreachable!("the replay fails before it stages a record")
+        fn stage(&self, _buffers: Vec<Box<dyn InputBuffer>>) -> Box<dyn StagedBuffers> {
+            unreachable!("the clock stages no records")
         }
 
-        fn splitter(&self) -> Box<dyn feldera_adapterlib::format::Splitter> {
-            unreachable!("a replay needs no splitter")
+        fn splitter(&self) -> Box<dyn Splitter> {
+            unreachable!("the clock splits no records")
         }
 
-        fn fork(&self) -> Box<dyn feldera_adapterlib::format::Parser> {
-            unreachable!("the endpoint parses on one thread")
+        fn fork(&self) -> Box<dyn Parser> {
+            unreachable!("the clock parses in one task")
         }
+    }
+
+    /// A pipeline that takes each step that the clock requests at once, and records `NOW()` of
+    /// each step, in milliseconds since the epoch.
+    #[derive(Clone)]
+    struct SteppingConsumer {
+        commands: UnboundedSender<InputReaderCommand>,
+        ticks: Arc<Mutex<Vec<i64>>>,
+    }
+
+    impl SteppingConsumer {
+        fn step(&self) {
+            let queue = InputReaderCommand::Queue {
+                checkpoint_requested: false,
+            };
+            self.commands.send(queue).unwrap();
+        }
+
+        async fn wait_for_ticks(&self, count: usize) {
+            async_wait(&format!("{count} ticks"), || async {
+                self.ticks.lock().unwrap().len() >= count
+            })
+            .await
+            .unwrap_or_else(|timeout| panic!("{timeout}; got {:?}", self.ticks));
+        }
+    }
+
+    impl InputConsumer for SteppingConsumer {
+        fn request_step(&self) {
+            self.step();
+        }
+        fn extended(&self, _amt: BufferSize, resume: Option<Resume>, _watermarks: Vec<Watermark>) {
+            let Some(Resume::Replay { replay, .. }) = resume else {
+                panic!("the clock journals each tick");
+            };
+            let mut ticks = self.ticks.lock().unwrap();
+            // The paused time stands still while a task is busy, so a clock that spins must panic.
+            assert!(ticks.len() < 100, "the clock spins");
+            ticks.push(replay.as_i64().unwrap());
+        }
+        fn error(&self, _fatal: bool, error: AnyError, _tag: Option<&'static str>) {
+            panic!("{error}");
+        }
+        fn max_batch_size(&self) -> usize {
+            1
+        }
+        fn pipeline_fault_tolerance(&self) -> Option<FtModel> {
+            Some(FtModel::ExactlyOnce)
+        }
+        fn parse_errors(&self, _errors: Vec<ParseError>) {}
+        fn buffered(&self, _amt: BufferSize) {}
+        fn replayed(&self, _amt: BufferSize, _hash: u64) {}
+        fn eoi(&self) {}
+        fn start_transaction(&self, _label: Option<&str>) {}
+        fn commit_transaction(&self) {}
+        fn update_connector_health(&self, _health: ConnectorHealth) {}
+        fn completion_watcher(&self) -> Option<watch::Receiver<Completion>> {
+            None
+        }
+    }
+
+    /// While the pipeline runs, the clock requests one step at each multiple of its resolution.
+    /// While it is paused, the clock requests none, but gives the time to a step that comes anyway.
+    #[tokio::test(start_paused = true)]
+    async fn the_clock_ticks_at_its_resolution_while_the_pipeline_runs() {
+        let (commands, receiver) = unbounded_channel();
+        let (_clock_sender, clock_receiver) = channel(1);
+        let pipeline = SteppingConsumer {
+            commands: commands.clone(),
+            ticks: Arc::default(),
+        };
+        let start = paused_now();
+        tokio::spawn(ClockReader::worker_task(
+            Arc::new(wall_clock_config()),
+            Arc::default(),
+            Box::new(DiscardingParser),
+            Box::new(pipeline.clone()),
+            receiver,
+            clock_receiver,
+            // The time starts between two ticks, and follows the paused time of tokio.
+            move || UNIX_EPOCH + Duration::from_millis(40) + (paused_now() - start),
+        ));
+
+        commands.send(InputReaderCommand::Extend).unwrap();
+        pipeline.wait_for_ticks(3).await;
+
+        commands.send(InputReaderCommand::Pause).unwrap();
+        pipeline.step();
+        pipeline.wait_for_ticks(4).await;
+        async_wait("the clock to pass the next second", || async {
+            paused_now() - start > Duration::from_secs(1)
+        })
+        .await
+        .unwrap();
+        pipeline.step();
+        pipeline.wait_for_ticks(5).await;
+
+        commands.send(InputReaderCommand::Extend).unwrap();
+        pipeline.wait_for_ticks(7).await;
+        assert_eq!(
+            *pipeline.ticks.lock().unwrap(),
+            [0, 100, 200, 200, 1_000, 1_000, 1_100]
+        );
     }
 
     /// A replay of a timestamp that is not an integer fails the endpoint and
@@ -1185,32 +1281,17 @@ pub mod test {
     /// to finish.
     #[test]
     fn replay_of_invalid_timestamp_closes_the_endpoint() {
-        use crate::transport::{InputReaderCommand, TransportInputEndpoint};
-        use feldera_adapterlib::test::MockInputConsumer;
-        use feldera_types::program_schema::Relation;
-        use feldera_types::transport::clock::ClockConfig;
-        use std::sync::{Arc, Mutex};
-
         let consumer = MockInputConsumer::new();
         let errors = Arc::new(Mutex::new(Vec::new()));
         consumer.on_error(Some(Box::new({
             let errors = errors.clone();
             move |fatal, error| errors.lock().unwrap().push((fatal, error.to_string()))
         })));
-        let endpoint = super::ClockEndpoint::new(
-            ClockConfig {
-                clock_resolution: Some(ConfigDuration::from_secs(1)),
-                timezone_offset_ms: 0,
-                now_offset_ms: None,
-                http_driven: false,
-            },
-            Default::default(),
-        )
-        .unwrap();
+        let endpoint = ClockEndpoint::new(wall_clock_config(), Default::default()).unwrap();
         let reader = endpoint
             .open(
                 Box::new(consumer),
-                Box::new(UnusedParser),
+                Box::new(DiscardingParser),
                 Relation::empty(),
                 None,
             )
@@ -1221,7 +1302,7 @@ pub mod test {
             metadata: serde_json::Value::Null,
             data: rmpv::Value::from("not a timestamp"),
         });
-        wait(|| reader.is_closed(), default_timeout_ms()).expect("the endpoint never closed");
+        wait("the endpoint to close", || reader.is_closed()).unwrap();
         let errors = errors.lock().unwrap();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].0, "{errors:?}");

@@ -6,6 +6,7 @@ from feldera.rest.errors import FelderaAPIError
 from feldera.runtime_config import RuntimeConfig
 from feldera.testutils import FELDERA_TEST_NUM_HOSTS, FELDERA_TEST_NUM_WORKERS
 from tests import TEST_CLIENT, enterprise_only
+from tests.utils import settled_status
 
 from .helper import (
     API_PREFIX,
@@ -43,11 +44,11 @@ def start_running_pipeline(pipeline_name: str, sql: str = SQL_V1, **runtime_conf
 
 def stage_and_compile(pipeline) -> int:
     """Stage SQL_V2 on the running pipeline and wait until it compiles."""
-    staged_version = pipeline.stage(sql=SQL_V2, timeout_s=600.0)
+    staged_version = pipeline.stage(sql=SQL_V2)
     assert staged_version == pipeline.program_version() + 1
 
     # The active program ran during the compilation.
-    assert pipeline.status() == PipelineStatus.RUNNING
+    assert settled_status(pipeline) == PipelineStatus.RUNNING
     assert list(pipeline.query("SELECT x FROM v1")) == [{"x": 1}]
     return staged_version
 
@@ -55,8 +56,8 @@ def stage_and_compile(pipeline) -> int:
 def start_staged(pipeline, staged_version: int, expected: PipelineStatus):
     staged = pipeline.staged_program()
     assert staged["program_code"] == SQL_V2
-    pipeline.start(staged_program_version=staged_version, timeout_s=300.0)
-    assert pipeline.status() == expected
+    pipeline.start(staged_program_version=staged_version)
+    assert settled_status(pipeline) == expected
     assert pipeline.program_version() == staged_version
     assert pipeline.program_code() == SQL_V2
     assert pipeline.staged_program() is None
@@ -105,7 +106,7 @@ def test_staged_program_bootstraps_from_checkpoint(pipeline_name):
     diff = pipeline.deployment_runtime_status_details()["approval_diff"]
     assert diff["program_diff"]["added_views"] == ["v2"]
     pipeline.approve()
-    pipeline.wait_for_status(PipelineStatus.RUNNING, timeout=300)
+    pipeline.wait_for_status(PipelineStatus.RUNNING)
 
     assert list(pipeline.query("SELECT y FROM v2")) == [{"y": 2}]
 
@@ -141,7 +142,7 @@ def test_staged_program_discard_and_errors(pipeline_name):
             staged_program_version=pipeline.staged_program()["program_version"]
         )
     assert err.value.error_code == "StagedProgramNotReady"
-    assert pipeline.status() == PipelineStatus.STOPPED
+    assert settled_status(pipeline) == PipelineStatus.STOPPED
     assert pipeline.program_code() == active_code
 
 
@@ -155,7 +156,6 @@ LATENESS v1.c 0;
     pipeline = start_running_pipeline(pipeline_name, sql=sql)
     pipeline.stage(
         sql=sql + "CREATE MATERIALIZED VIEW v2 AS SELECT MAX(x) AS m FROM t;\n",
-        timeout_s=600.0,
     )
 
     response = get(f"{API_PREFIX}/pipelines/{pipeline_name}/staged/diff")

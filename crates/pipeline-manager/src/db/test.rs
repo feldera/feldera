@@ -1,15 +1,17 @@
 use crate::api::support_data_collector::SupportBundleData;
 use crate::auth::{TenantRecord, generate_api_key};
+use crate::config::DatabaseConfig;
 use crate::db::error::DBError;
 use crate::db::error::DBError::InvalidResourcesStatusNotRemain;
 use crate::db::operations::pipeline::{
     get_pipeline_by_id_for_monitoring, store_support_data_collection,
 };
 use crate::db::operations::pipeline_parsing::LARGE_PROGRAM_INFO_FIELDS;
+#[cfg(feature = "postgresql_embedded")]
+use crate::db::pg_setup;
 use crate::db::storage::{ExtendedPipelineDescrRunner, Storage};
 use crate::db::storage_postgres::{StoragePostgres, is_pipeline_assigned_to_worker};
 use crate::db::transaction;
-use crate::db::transaction::LOCK_TIMEOUT;
 use crate::db::types::api_key::{ApiKeyDescr, ApiKeyId};
 use crate::db::types::deployment::{
     DynamicConfig, DynamicResources, check_unchanged_deployment_config,
@@ -49,11 +51,15 @@ use crate::db::types::utils::{
 use crate::db::types::version::Version;
 use crate::oidc::destination::{TenantIssuerPolicy, validate_tenant_oidc_url};
 use crate::oidc::trust_name::validate_oidc_trust_name;
+use crate::test_server::test_timeout;
 use async_trait::async_trait;
 use aws_lc_rs::digest;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use deadpool_postgres::GenericClient;
+#[cfg(feature = "postgresql_embedded")]
+use feldera_test::async_wait;
+use feldera_test::completes;
 use feldera_types::checkpoint::CheckpointMetadata;
 use feldera_types::config::{
     AutoscalingConfig, DevTweaks, FtConfig, PipelineConfig, ProgramIr, ResourceConfig,
@@ -67,6 +73,8 @@ use feldera_types::runtime_status::{
 };
 use feldera_types::size::ConfigSize;
 use jiff::{SignedDuration, Timestamp};
+#[cfg(feature = "postgresql_embedded")]
+use postgresql_embedded::{PostgreSQL, Settings as PostgreSQLSettings, Status};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use proptest_derive::Arbitrary;
@@ -75,40 +83,28 @@ use std::borrow::BorrowMut;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
+#[cfg(feature = "postgresql_embedded")]
+use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+#[cfg(feature = "postgresql_embedded")]
+use std::sync::Weak;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Duration;
 use std::vec;
 use tokio::spawn;
 use tokio::sync::{Mutex, oneshot};
-#[cfg(feature = "postgresql_embedded")]
-use tokio::time::sleep;
-#[cfg(feature = "postgresql_embedded")]
-use tracing::info;
 use uuid::Uuid;
 
 struct DbHandle {
     db: StoragePostgres,
     #[cfg(feature = "postgresql_embedded")]
-    _temp_dir: tempfile::TempDir,
+    _server: PgServer,
     #[cfg(not(feature = "postgresql_embedded"))]
     config: tokio_postgres::Config,
 }
 
+#[cfg(not(feature = "postgresql_embedded"))]
 impl Drop for DbHandle {
-    #[cfg(feature = "postgresql_embedded")]
-    fn drop(&mut self) {
-        // We drop `pg` before the temp dir gets deleted (which will
-        // shut down postgres). Otherwise, postgres logs an error that the
-        // directory is already gone during shutdown which could be
-        // confusing for a developer.
-        if let Some(pg) = self.db.pg_inst.as_mut() {
-            let _r = async {
-                pg.stop().await.unwrap();
-            };
-        }
-    }
-
-    #[cfg(not(feature = "postgresql_embedded"))]
     fn drop(&mut self) {
         let _r = async {
             let db_name = self.config.get_dbname().unwrap_or("");
@@ -137,19 +133,48 @@ impl Drop for DbHandle {
 
 #[cfg(feature = "postgresql_embedded")]
 async fn test_setup() -> DbHandle {
-    let (conn, _temp_dir) = setup_pg().await;
-
-    DbHandle {
-        db: conn,
-        _temp_dir,
-    }
+    let (db, _server) = setup_pg().await;
+    DbHandle { db, _server }
 }
 
+/// The Postgres server of a test. It stops when the test drops this value.
 #[cfg(feature = "postgresql_embedded")]
-pub(crate) async fn setup_pg() -> (StoragePostgres, tempfile::TempDir) {
-    use crate::config::DatabaseConfig;
-    use std::net::TcpListener;
+pub(crate) struct PgServer {
+    // The first field to drop, so that the server stops before its files go.
+    _postgres: PostgreSQL,
+    _cluster: tempfile::TempDir,
+    /// Kept for the tests that start later.
+    _template: Arc<tempfile::TempDir>,
+}
 
+/// Returns a directory whose `data` is a new Postgres cluster, for each test to copy.
+///
+/// Installs Postgres and runs `initdb` if no running test holds the directory. One test at a time
+/// does so: two installations remove the lock file of each other, and `initdb` needs 1 MiB of
+/// `/dev/shm`, of which a container often has 64 MiB.
+#[cfg(feature = "postgresql_embedded")]
+async fn pg_template() -> Arc<tempfile::TempDir> {
+    static TEMPLATE: Mutex<Weak<tempfile::TempDir>> = Mutex::const_new(Weak::new());
+
+    let mut shared_template = TEMPLATE.lock().await;
+    if let Some(template) = shared_template.upgrade() {
+        return template;
+    }
+    let template = Arc::new(tempfile::tempdir().unwrap());
+    let settings = pg_setup::settings(template.path().join("data"), PG_PORT).unwrap();
+    PostgreSQL::new(settings).setup().await.unwrap();
+    *shared_template = Arc::downgrade(&template);
+    template
+}
+
+/// Only a part of the name of the Unix socket that a test server listens on.
+#[cfg(feature = "postgresql_embedded")]
+const PG_PORT: u16 = 5432;
+
+/// Starts a Postgres of its own for a test. It listens on a Unix socket in a directory of its own,
+/// so tests that run at once cannot take the port of each other.
+#[cfg(feature = "postgresql_embedded")]
+pub(crate) async fn setup_pg() -> (StoragePostgres, PgServer) {
     // Connecting to the database goes through `rustls`, which panics when no process-wide
     // crypto provider is installed. Install it here rather than in each test: without it a
     // test panics *after* its embedded server has started, and the panic leaks that server.
@@ -157,46 +182,54 @@ pub(crate) async fn setup_pg() -> (StoragePostgres, tempfile::TempDir) {
     // with "could not start server", which reads as an unrelated problem.
     crate::ensure_default_crypto_provider();
 
-    // Install the test database in a temporary directory and bound to a free port
-    let mut attempt = 1;
-    let (_temp_dir, pg) = loop {
-        // Find a free port
-        let port = {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("Failed to bind to port 0");
-            listener
-                .local_addr()
-                .map(|l| l.port())
-                .expect("Unable to retrieve local socket address")
-        };
-
-        // Wait a small amount of time for the port to be unbound again
-        sleep(Duration::from_millis(10)).await;
-
-        // Attempt Postgres installation on that port
-        let _temp_dir = tempfile::tempdir().unwrap();
-        let temp_path = _temp_dir.path();
-        match crate::db::pg_setup::install(temp_path.into(), false, Some(port)).await {
-            Ok(pg) => break (_temp_dir, pg),
-            Err(e) => {
-                info!(
-                    "Unable to install test database on port {port} ({} attempts left) -- port might have become occupied in the meanwhile. Original error: {e}",
-                    10 - attempt
-                );
-                sleep(Duration::from_millis(100)).await;
-            }
-        }
-        if attempt >= 10 {
-            panic!("Unable to install test database: gave up after several attempts");
-        }
-        attempt += 1;
-    };
-    let db_uri = pg.settings().url("postgres").clone();
-    let db_config = DatabaseConfig::new(db_uri, None);
-    let conn = StoragePostgres::initialize(&db_config, Some(pg))
-        .await
+    let template = pg_template().await;
+    let cluster = tempfile::tempdir().unwrap();
+    let copied = Command::new("cp")
+        .arg("-R")
+        .arg(template.path().join("data"))
+        .arg(cluster.path())
+        .status()
         .unwrap();
+    assert!(copied.success());
+
+    let socket_dir = cluster.path().join("socket");
+    let mut pg = PostgreSQL::new(PostgreSQLSettings {
+        temporary: true,
+        socket_dir: Some(socket_dir.clone()),
+        configuration: [
+            ("listen_addresses", ""),
+            // Not `/dev/shm`, which all servers would share.
+            ("dynamic_shared_memory_type", "mmap"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .into(),
+        ..pg_setup::settings(cluster.path().join("data"), PG_PORT).unwrap()
+    });
+    pg.setup().await.unwrap();
+    // `pg_ctl` stops waiting after 60 s, although the server goes on with its start.
+    let started = pg.start().await;
+    assert!(
+        started.is_ok() || pg.status() == Status::Started,
+        "{started:?}"
+    );
+
+    let encoded_socket_dir = socket_dir.to_str().unwrap().replace('/', "%2F");
+    let db_uri = format!("postgresql://postgres:postgres@{encoded_socket_dir}:{PG_PORT}/postgres");
+    let db_config = DatabaseConfig::new(db_uri, None);
+    let mut conn = StoragePostgres::initialize(&db_config, None).await.unwrap();
+    async_wait("Postgres to accept connections", async || {
+        conn.pool.get().await.is_ok()
+    })
+    .await
+    .unwrap();
+    conn.pool.lock_timeout = test_timeout();
     conn.run_migrations().await.unwrap();
-    (conn, _temp_dir)
+    let server = PgServer {
+        _postgres: pg,
+        _cluster: cluster,
+        _template: template,
+    };
+    (conn, server)
 }
 
 #[cfg(not(feature = "postgresql_embedded"))]
@@ -207,7 +240,6 @@ async fn test_setup() -> DbHandle {
 
 #[cfg(not(feature = "postgresql_embedded"))]
 pub(crate) async fn setup_pg() -> (StoragePostgres, tokio_postgres::Config) {
-    use crate::config::DatabaseConfig;
     let db_config = DatabaseConfig::new("postgres-pg-client-embed".to_string(), None);
     let mut config = db_config.tokio_postgres_config().expect("Can't get config");
     // Workaround for https://github.com/3liz/pg-event-server/issues/1.
@@ -234,7 +266,8 @@ pub(crate) async fn setup_pg() -> (StoragePostgres, tokio_postgres::Config) {
     tracing::debug!("tests connecting to: {config:#?}");
 
     config.dbname(&test_db);
-    let conn = StoragePostgres::connect(&db_config).await.unwrap();
+    let mut conn = StoragePostgres::connect(&db_config).await.unwrap();
+    conn.pool.lock_timeout = test_timeout();
     conn.run_migrations().await.unwrap();
 
     (conn, config)
@@ -1088,12 +1121,18 @@ async fn user_created_at_is_recorded() {
         .unwrap();
     assert_eq!(created_at("alice").await, None);
 
-    let before = Timestamp::now();
+    // The clock that the database records with.
+    let database_now = async || -> Timestamp {
+        let client = handle.db.pool.get().await.unwrap();
+        client.query_one("SELECT now()", &[]).await.unwrap().get(0)
+    };
+    let before = database_now().await;
     login("acme").await;
+    let after = database_now().await;
     let first = created_at("alice")
         .await
         .expect("the first membership records the creation time");
-    assert!(first >= before - SignedDuration::from_secs(5));
+    assert!((before..=after).contains(&first));
 
     // A later login and a later membership do not move the creation time.
     login("acme").await;
@@ -5730,12 +5769,12 @@ async fn postgres_error_reports_what_the_server_said() {
 async fn transaction_lock_timeout_is_transaction_local() {
     let handle = test_setup().await;
     let mut client = handle.db.pool.get().await.unwrap();
-    let expected_ms = LOCK_TIMEOUT.as_millis() as i64;
+    let expected_ms = handle.db.pool.lock_timeout.as_millis() as i64;
 
     // The session holds no timeout of its own: the test server leaves the
     // parameter at the Postgres default of waiting indefinitely.
     assert_eq!(
-        lock_timeout_ms(&client).await,
+        lock_timeout_ms(&*client).await,
         0,
         "the connection carries the lock timeout instead of leaving it to each transaction"
     );
@@ -5745,7 +5784,7 @@ async fn transaction_lock_timeout_is_transaction_local() {
     txn.commit().await.unwrap();
 
     assert_eq!(
-        lock_timeout_ms(&client).await,
+        lock_timeout_ms(&*client).await,
         0,
         "the lock timeout outlived its transaction, so it can leak to whichever \
          client uses this connection next"
@@ -5758,9 +5797,11 @@ async fn transaction_lock_timeout_is_transaction_local() {
     txn.commit().await.unwrap();
 }
 
+/// Two transactions lock the row of a pipeline in turn: the second one gives up after the lock
+/// timeout, which `transaction::begin` sets.
 #[tokio::test]
 async fn pipeline_concurrent_access_stall() {
-    let handle = test_setup().await;
+    let mut handle = test_setup().await;
     let tenant_id = TenantRecord::default().id;
 
     // Create pipeline
@@ -5802,28 +5843,22 @@ async fn pipeline_concurrent_access_stall() {
         txn2.commit().await.unwrap();
     }
 
-    // Conflicting. Both transactions are started the way the manager starts
-    // them, which is what bounds the wait for the row lock: the test would hang
-    // here if that bound were lost. It consequently runs for the duration of
-    // the timeout.
+    // Conflicting
+    handle.db.pool.lock_timeout = Duration::from_millis(1);
+    let mut impatient_client = handle.db.pool.get().await.unwrap();
     let txn1 = transaction::begin(&mut client1).await.unwrap();
-    let txn2 = transaction::begin(&mut client2).await.unwrap();
+    let txn2 = transaction::begin(&mut impatient_client).await.unwrap();
     get_pipeline_by_id_for_monitoring(&txn1, tenant_id, pipeline.id, true)
         .await
         .unwrap();
-    let ts_start = Instant::now();
-    let error = get_pipeline_by_id_for_monitoring(&txn2, tenant_id, pipeline.id, true)
+    let locked = get_pipeline_by_id_for_monitoring(&txn2, tenant_id, pipeline.id, true);
+    let error = completes("the end of the wait for the lock", locked)
         .await
         .unwrap_err();
     assert!(
         matches!(error, DBError::LockTookTooLong),
         "got {error:?} instead of {:?}",
         DBError::LockTookTooLong
-    );
-    let elapsed = ts_start.elapsed();
-    assert!(
-        elapsed >= LOCK_TIMEOUT.mul_f64(0.8) && elapsed <= LOCK_TIMEOUT * 3,
-        "waited {elapsed:?} for the row lock, which is not around the {LOCK_TIMEOUT:?} timeout"
     );
     txn1.commit().await.unwrap();
     txn2.commit().await.unwrap();
@@ -7550,6 +7585,12 @@ struct UserRecord {
 /// `program_status_since` of the active and the staged program of each pipeline.
 type ProgramTimestamps = BTreeMap<(TenantId, PipelineId), (Timestamp, Option<Timestamp>)>;
 
+/// The clock of [`DbModel`]. Each call returns a later time.
+fn model_now() -> Timestamp {
+    static MICROS: AtomicI64 = AtomicI64::new(0);
+    Timestamp::from_microsecond(MICROS.fetch_add(1, Ordering::Relaxed)).unwrap()
+}
+
 /// Model of the database to which its operations are compared.
 #[derive(Debug)]
 struct DbModel {
@@ -7627,14 +7668,14 @@ impl DbModel {
             if staged.platform_version == platform_version {
                 if staged.program_status == compiling {
                     staged.program_status = requeued;
-                    staged.program_status_since = Timestamp::now();
+                    staged.program_status_since = model_now();
                     pipeline.refresh_version = Version(pipeline.refresh_version.0 + 1);
                 }
             } else if other_platform.contains(&staged.program_status) {
                 staged.platform_version = platform_version.to_string();
                 staged.program_version = next_version;
                 staged.program_status = ProgramStatus::Pending;
-                staged.program_status_since = Timestamp::now();
+                staged.program_status_since = model_now();
                 staged.program_error = ProgramError {
                     sql_compilation: None,
                     rust_compilation: None,
@@ -7721,7 +7762,7 @@ impl ModelHelpers for Mutex<DbModel> {
             .unwrap()
             .push(ExtendedPipelineMonitorEvent {
                 event_id: PipelineMonitorEventId(Uuid::now_v7()),
-                recorded_at: Timestamp::now(),
+                recorded_at: model_now(),
                 deployment_resources_status: pipeline.deployment_resources_status,
                 deployment_resources_status_details: pipeline.deployment_resources_status_details,
                 deployment_resources_desired_status: pipeline.deployment_resources_desired_status,
@@ -8020,7 +8061,7 @@ impl ModelHelpers for Mutex<DbModel> {
             pipeline.program_version = next_program_version;
             pipeline.max_program_version = next_program_version;
             pipeline.program_status = ProgramStatus::Pending;
-            pipeline.program_status_since = Timestamp::now();
+            pipeline.program_status_since = model_now();
             pipeline.program_error = ProgramError {
                 sql_compilation: None,
                 rust_compilation: None,
@@ -8677,7 +8718,7 @@ impl Storage for Mutex<DbModel> {
         ttl_seconds: i64,
     ) -> DBResult<bool> {
         let mut s = self.lock().await;
-        let now = Timestamp::now();
+        let now = model_now();
         let key = (provider.to_string(), subject.to_string());
         let Some(user) = s.users.get_mut(&key) else {
             s.users.insert(
@@ -8793,7 +8834,7 @@ impl Storage for Mutex<DbModel> {
             // Enroll only where no membership exists; never touch a role.
             s.memberships
                 .entry((tenant_id, user_id))
-                .or_insert((role, origin, Timestamp::now()));
+                .or_insert((role, origin, model_now()));
         }
         Ok(())
     }
@@ -8852,7 +8893,7 @@ impl Storage for Mutex<DbModel> {
         s.memberships
             .entry((tenant_id, user_id))
             .and_modify(|(r, _, _)| *r = role)
-            .or_insert((role, origin, Timestamp::now()));
+            .or_insert((role, origin, model_now()));
         Ok(())
     }
 
@@ -9041,7 +9082,7 @@ impl Storage for Mutex<DbModel> {
 
         // Create extended descriptor
         let pipeline_id = PipelineId(new_id);
-        let now = Timestamp::now();
+        let now = model_now();
         let extended_pipeline = ExtendedPipelineDescr {
             max_program_version: Version(0),
             staged_program: None,
@@ -9283,7 +9324,7 @@ impl Storage for Mutex<DbModel> {
             platform_version: platform_version.to_string(),
             program_version: pipeline.max_program_version,
             program_status: ProgramStatus::Pending,
-            program_status_since: Timestamp::now(),
+            program_status_since: model_now(),
             program_error: ProgramError {
                 sql_compilation: None,
                 rust_compilation: None,
@@ -9361,7 +9402,7 @@ impl Storage for Mutex<DbModel> {
 
         // Apply changes: update
         pipeline.program_status = new_status;
-        pipeline.program_status_since = Timestamp::now();
+        pipeline.program_status_since = model_now();
         pipeline.program_error = ProgramError {
             sql_compilation: None,
             rust_compilation: None,
@@ -9396,7 +9437,7 @@ impl Storage for Mutex<DbModel> {
 
         // Apply changes: update
         pipeline.program_status = new_status;
-        pipeline.program_status_since = Timestamp::now();
+        pipeline.program_status_since = model_now();
         // Only a Success program has a delivered-artifact checksum.
         pipeline.program_info_integrity_checksum = None;
         let pipeline = merge_program_slot(original, pipeline, staged);
@@ -9429,7 +9470,7 @@ impl Storage for Mutex<DbModel> {
 
         // Apply changes: update
         pipeline.program_status = new_status;
-        pipeline.program_status_since = Timestamp::now();
+        pipeline.program_status_since = model_now();
         pipeline.program_error = ProgramError {
             sql_compilation: Some(sql_compilation.clone()),
             rust_compilation: None,
@@ -9462,7 +9503,7 @@ impl Storage for Mutex<DbModel> {
 
         // Apply changes: update
         pipeline.program_status = new_status;
-        pipeline.program_status_since = Timestamp::now();
+        pipeline.program_status_since = model_now();
         // Only a Success program has a delivered-artifact checksum.
         pipeline.program_info_integrity_checksum = None;
         let pipeline = merge_program_slot(original, pipeline, staged);
@@ -9493,7 +9534,7 @@ impl Storage for Mutex<DbModel> {
 
         // Apply changes: update
         pipeline.program_status = new_status;
-        pipeline.program_status_since = Timestamp::now();
+        pipeline.program_status_since = model_now();
         pipeline.program_error = ProgramError {
             sql_compilation: pipeline.program_error.sql_compilation,
             rust_compilation: Some(rust_compilation.clone()),
@@ -9538,7 +9579,7 @@ impl Storage for Mutex<DbModel> {
         // and program info (CompilingSql stored neither), delivers no binary, and stores no
         // Rust log.
         pipeline.program_status = new_status;
-        pipeline.program_status_since = Timestamp::now();
+        pipeline.program_status_since = model_now();
         pipeline.program_error = ProgramError {
             sql_compilation: Some(sql_compilation.clone()),
             rust_compilation: None,
@@ -9575,7 +9616,7 @@ impl Storage for Mutex<DbModel> {
 
         // Apply changes: update
         pipeline.program_status = new_status;
-        pipeline.program_status_since = Timestamp::now();
+        pipeline.program_status_since = model_now();
         pipeline.program_error = ProgramError {
             sql_compilation: Some(sql_compilation.clone()),
             rust_compilation: None,
@@ -9608,7 +9649,7 @@ impl Storage for Mutex<DbModel> {
 
         // Apply changes: update
         pipeline.program_status = new_status;
-        pipeline.program_status_since = Timestamp::now();
+        pipeline.program_status_since = model_now();
         pipeline.program_error = ProgramError {
             sql_compilation: pipeline.program_error.sql_compilation,
             rust_compilation: Some(rust_compilation.clone()),
@@ -9641,7 +9682,7 @@ impl Storage for Mutex<DbModel> {
 
         // Apply changes: update
         pipeline.program_status = new_status;
-        pipeline.program_status_since = Timestamp::now();
+        pipeline.program_status_since = model_now();
         pipeline.program_error = ProgramError {
             sql_compilation: pipeline.program_error.sql_compilation,
             rust_compilation: pipeline.program_error.rust_compilation,
@@ -9787,7 +9828,7 @@ impl Storage for Mutex<DbModel> {
         pipeline.deployment_initial = Some(initial);
         pipeline.bootstrap_policy = Some(bootstrap_config);
         pipeline.deployment_resources_desired_status = new_resources_desired_status;
-        pipeline.deployment_resources_desired_status_since = Timestamp::now();
+        pipeline.deployment_resources_desired_status_since = model_now();
         pipeline.deployment_error = new_deployment_error;
         self.lock()
             .await
@@ -9825,7 +9866,7 @@ impl Storage for Mutex<DbModel> {
                 // Retain: pipeline.bootstrap_policy
             }
             pipeline.deployment_resources_desired_status = new_resources_desired_status;
-            pipeline.deployment_resources_desired_status_since = Timestamp::now();
+            pipeline.deployment_resources_desired_status_since = model_now();
             self.lock()
                 .await
                 .pipelines
@@ -9864,7 +9905,7 @@ impl Storage for Mutex<DbModel> {
             // Retain: pipeline.bootstrap_policy
         }
         pipeline.deployment_resources_desired_status = new_resources_desired_status;
-        pipeline.deployment_resources_desired_status_since = Timestamp::now();
+        pipeline.deployment_resources_desired_status_since = model_now();
         pipeline.refresh_version = Version(pipeline.refresh_version.0 + 1);
         self.lock()
             .await
@@ -9930,7 +9971,7 @@ impl Storage for Mutex<DbModel> {
         pipeline.deployment_error = None;
         pipeline.deployment_resources_status = new_resources_status;
         pipeline.deployment_resources_status_details = None;
-        pipeline.deployment_resources_status_since = Timestamp::now();
+        pipeline.deployment_resources_status_since = model_now();
         // Retain: pipeline.deployment_resources_desired_status
         // Retain: pipeline.deployment_resources_desired_status_since
         pipeline.deployment_runtime_status = None;
@@ -10010,14 +10051,14 @@ impl Storage for Mutex<DbModel> {
         pipeline.deployment_error = None;
         pipeline.deployment_resources_status = new_resources_status;
         pipeline.deployment_resources_status_details = Some(deployment_resources_status_details);
-        pipeline.deployment_resources_status_since = Timestamp::now();
+        pipeline.deployment_resources_status_since = model_now();
         // Retain: pipeline.deployment_resources_desired_status
         // Retain: pipeline.deployment_resources_desired_status_since
         pipeline.deployment_runtime_status = Some(new_runtime_status);
         pipeline.deployment_runtime_status_details = Some(new_runtime_status_details);
-        pipeline.deployment_runtime_status_since = Some(Timestamp::now());
+        pipeline.deployment_runtime_status_since = Some(model_now());
         pipeline.deployment_runtime_desired_status = Some(new_runtime_desired_status);
-        pipeline.deployment_runtime_desired_status_since = Some(Timestamp::now());
+        pipeline.deployment_runtime_desired_status_since = Some(model_now());
         pipeline.refresh_version = Version(pipeline.refresh_version.0 + 1);
         self.lock()
             .await
@@ -10064,9 +10105,9 @@ impl Storage for Mutex<DbModel> {
         pipeline.deployment_resources_status_details = Some(deployment_resources_status_details);
         pipeline.deployment_runtime_status = Some(new_runtime_status);
         pipeline.deployment_runtime_status_details = Some(new_runtime_status_details);
-        pipeline.deployment_runtime_status_since = Some(Timestamp::now());
+        pipeline.deployment_runtime_status_since = Some(model_now());
         pipeline.deployment_runtime_desired_status = Some(new_runtime_desired_status);
-        pipeline.deployment_runtime_desired_status_since = Some(Timestamp::now());
+        pipeline.deployment_runtime_desired_status_since = Some(model_now());
         if storage_status_details.is_some() {
             pipeline.storage_status_details = storage_status_details;
         }
@@ -10121,7 +10162,7 @@ impl Storage for Mutex<DbModel> {
         pipeline.deployment_initial = None;
         pipeline.bootstrap_policy = None;
         pipeline.deployment_resources_desired_status = ResourcesDesiredStatus::Stopped;
-        pipeline.deployment_resources_desired_status_since = Timestamp::now();
+        pipeline.deployment_resources_desired_status_since = model_now();
         self.lock()
             .await
             .pipelines
@@ -10143,7 +10184,7 @@ impl Storage for Mutex<DbModel> {
         pipeline.deployment_error = deployment_error;
         pipeline.deployment_resources_status = new_resources_status;
         pipeline.deployment_resources_status_details = None;
-        pipeline.deployment_resources_status_since = Timestamp::now();
+        pipeline.deployment_resources_status_since = model_now();
         pipeline.deployment_runtime_status = None;
         pipeline.deployment_runtime_status_since = None;
         pipeline.deployment_runtime_desired_status = None;
@@ -10181,7 +10222,7 @@ impl Storage for Mutex<DbModel> {
         pipeline.deployment_initial = None;
         pipeline.bootstrap_policy = None;
         pipeline.deployment_resources_desired_status = ResourcesDesiredStatus::Stopped;
-        pipeline.deployment_resources_desired_status_since = Timestamp::now();
+        pipeline.deployment_resources_desired_status_since = model_now();
         self.lock()
             .await
             .pipelines
@@ -10198,7 +10239,7 @@ impl Storage for Mutex<DbModel> {
         pipeline.deployment_error = Some(deployment_error);
         pipeline.deployment_resources_status = new_resources_status;
         pipeline.deployment_resources_status_details = None;
-        // Retain: pipeline.deployment_resources_status_since = Timestamp::now();
+        // Retain: pipeline.deployment_resources_status_since
         pipeline.deployment_runtime_status = None;
         pipeline.deployment_runtime_status_since = None;
         pipeline.deployment_runtime_desired_status = None;
@@ -10267,9 +10308,9 @@ impl Storage for Mutex<DbModel> {
         // Retain: pipeline.deployment_error
         pipeline.deployment_resources_status = new_resources_status;
         pipeline.deployment_resources_status_details = None;
-        pipeline.deployment_resources_status_since = Timestamp::now();
+        pipeline.deployment_resources_status_since = model_now();
         pipeline.deployment_resources_desired_status = ResourcesDesiredStatus::Stopped;
-        pipeline.deployment_resources_desired_status_since = Timestamp::now();
+        pipeline.deployment_resources_desired_status_since = model_now();
         pipeline.deployment_runtime_status = None;
         pipeline.deployment_runtime_status_since = None;
         pipeline.deployment_runtime_desired_status = None;
@@ -10386,7 +10427,7 @@ impl Storage for Mutex<DbModel> {
         worker_id: usize,
         total_workers: usize,
     ) -> Result<(), DBError> {
-        let now = Timestamp::now();
+        let now = model_now();
         let before = self.lock().await.program_status_since();
         let pipelines = self
             .list_pipelines_across_all_tenants_for_monitoring()
@@ -10445,7 +10486,7 @@ impl Storage for Mutex<DbModel> {
         worker_id: usize,
         total_workers: usize,
     ) -> Result<(), DBError> {
-        let now = Timestamp::now();
+        let now = model_now();
         let before = self.lock().await.program_status_since();
         let pipelines = self
             .list_pipelines_across_all_tenants_for_monitoring()
@@ -10756,7 +10797,7 @@ impl Storage for Mutex<DbModel> {
             ClusterMonitorEventId(new_id),
             ExtendedClusterMonitorEvent {
                 id: ClusterMonitorEventId(new_id),
-                recorded_at: Timestamp::now(),
+                recorded_at: model_now(),
                 api_status: event_descr.api_status,
                 api_self_info: event_descr.api_self_info,
                 api_resources_info: event_descr.api_resources_info,
@@ -10787,8 +10828,7 @@ impl Storage for Mutex<DbModel> {
         let s1 = events.len() as u64;
         events.retain(|e| {
             first_event_id.is_some_and(|e1| e.id == e1)
-                || e.recorded_at
-                    >= Timestamp::now() - Duration::from_secs(retention_hours as u64 * 3600)
+                || e.recorded_at >= model_now() - Duration::from_secs(retention_hours as u64 * 3600)
         });
 
         // Exceeding retention number
@@ -11771,9 +11811,8 @@ async fn new_pipeline_with_large_circuit_ir(db: &StoragePostgres, tenant_id: Ten
 /// A read without the large program fields returns the other fields and never holds the circuit IR.
 #[tokio::test]
 async fn read_without_large_program_fields_does_not_hold_the_circuit_ir() {
-    use crate::test_alloc::{LARGE_ALLOCATIONS, peak_growth};
+    use crate::test_alloc::peak_growth;
 
-    let _large_allocations = LARGE_ALLOCATIONS.lock().await;
     let handle = test_setup().await;
     let db = &handle.db;
     let tenant_id = TenantRecord::default().id;
@@ -11806,9 +11845,8 @@ async fn read_without_large_program_fields_does_not_hold_the_circuit_ir() {
 /// A complete read holds the program information once: it makes no second copy to check it.
 #[tokio::test]
 async fn complete_read_holds_the_program_information_once() {
-    use crate::test_alloc::{LARGE_ALLOCATIONS, peak_growth};
+    use crate::test_alloc::peak_growth;
 
-    let _large_allocations = LARGE_ALLOCATIONS.lock().await;
     let handle = test_setup().await;
     let db = &handle.db;
     let tenant_id = TenantRecord::default().id;
@@ -11827,9 +11865,8 @@ async fn complete_read_holds_the_program_information_once() {
 /// A start request and a stop request do not read the program information.
 #[tokio::test]
 async fn start_and_stop_do_not_read_the_program_information() {
-    use crate::test_alloc::{LARGE_ALLOCATIONS, peak_growth};
+    use crate::test_alloc::peak_growth;
 
-    let _large_allocations = LARGE_ALLOCATIONS.lock().await;
     let handle = test_setup().await;
     let db = &handle.db;
     let tenant_id = TenantRecord::default().id;
@@ -11862,9 +11899,8 @@ async fn start_and_stop_do_not_read_the_program_information() {
 /// stored program information and do not read it.
 #[tokio::test]
 async fn rust_compiler_status_changes_do_not_read_the_program_information() {
-    use crate::test_alloc::{LARGE_ALLOCATIONS, peak_growth};
+    use crate::test_alloc::peak_growth;
 
-    let _large_allocations = LARGE_ALLOCATIONS.lock().await;
     let handle = test_setup().await;
     let db = &handle.db;
     let tenant_id = TenantRecord::default().id;
@@ -11940,9 +11976,8 @@ async fn rust_compiler_status_changes_do_not_read_the_program_information() {
 /// The program information for the pipeline configuration takes the circuit IR without a copy.
 #[tokio::test]
 async fn pipeline_config_program_info_takes_the_circuit_ir() {
-    use crate::test_alloc::{LARGE_ALLOCATIONS, peak_growth};
+    use crate::test_alloc::peak_growth;
 
-    let _large_allocations = LARGE_ALLOCATIONS.lock().await;
     let mut value = empty_program_info();
     value["circuit_ir"] = json!({"operators": "x".repeat(LARGE_CIRCUIT_IR_BYTES)});
     let program_info = validate_program_info(&value).unwrap();

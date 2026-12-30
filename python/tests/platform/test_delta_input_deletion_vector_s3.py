@@ -140,7 +140,7 @@ def test_delta_input_deletion_vectors_over_s3(pipeline_name):
     ).create_or_replace()
     pipeline.start()
     try:
-        pipeline.wait_for_completion(force_stop=False, timeout_s=1800)
+        pipeline.wait_for_completion()
         row = list(pipeline.query(f"SELECT * FROM {TABLE}_summary"))[0]
     finally:
         pipeline.stop(force=True)

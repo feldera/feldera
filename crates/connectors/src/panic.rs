@@ -152,6 +152,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use crate::panic::{N_PANICS, backtrace_note, enable_counting_panics, note_log_level};
+    use feldera_adapterlib::test::wait;
     use feldera_types::secret_redaction::secret_redactor;
 
     /// A test that installs the hook runs in a process of its own, apart
@@ -215,15 +216,13 @@ mod tests {
             return;
         }
         enable_counting_panics();
-        let (done, finished) = std::sync::mpsc::channel();
-        let lock = std::io::stderr().lock();
-        std::thread::spawn(move || {
-            let _ = std::thread::spawn(|| panic!("worker")).join();
-            done.send(()).unwrap();
-        });
-        let joined = finished.recv_timeout(std::time::Duration::from_secs(20));
-        drop(lock);
-        assert!(joined.is_ok(), "the panic hook waited for the stderr lock");
+        let _lock = std::io::stderr().lock();
+        let worker = std::thread::spawn(|| panic!("worker"));
+        wait(
+            "the thread that panics to end without the stderr lock",
+            || worker.is_finished(),
+        )
+        .unwrap();
     }
 
     /// A panic message can quote a value of a record, and a resolved secret.

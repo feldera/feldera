@@ -10,35 +10,35 @@ use crate::{
     ControllerError, InputBuffer, InputConsumer, ParseError, Parser, TransactionToCommit,
     format::{Splitter, SpongeSplitter},
     test::{
-        engine_test, input_pipeline,
-        kafka::{BufferConsumer, KafkaResources, TestProducer, unique_topic},
+        ErrorCallback, InputPipeline, MockInputConsumer, engine_test,
+        kafka::{BufferConsumer, KafkaResources, TestProducer, read_partition, unique_topic},
+        parser,
         pipeline::{PipelineTestEngine, TestCircuit},
         published_schema, read, relations, render, rows,
         suites::json_parser,
         wait,
     },
-    transport::output_transport_config_to_endpoint,
+    transport::{input_transport_config_to_endpoint, output_transport_config_to_endpoint},
 };
 #[cfg(test)]
 use crate::{
     InputReader, OutputEndpoint, TransportInputEndpoint,
-    test::kafka::csv_messages,
-    transport::{
-        input_transport_config_to_endpoint,
-        kafka::ft::input::{BACKPRESSURE, DELAY_SPLIT, DRAINED, Metadata},
+    test::{
+        kafka::{INITIALIZATION_TIMEOUT, csv_messages},
+        log_capture::Log,
     },
+    transport::kafka::ft::input::{BACKPRESSURE, Metadata, SPLIT_AFTER_FETCH, STATISTICS_REPORTS},
 };
-use anyhow::Error as AnyError;
-use crossbeam::sync::{Parker, Unparker};
+use anyhow::{Error as AnyError, Result as AnyResult};
 #[cfg(test)]
 use csv::WriterBuilder as CsvWriterBuilder;
+use feldera_adapterlib::test::recv;
 use feldera_adapterlib::{
     ConnectorMetadata,
     catalog::StagedBuffers,
     format::{BufferSize, flatten_nested},
     test::{
-        Capability, ConnectorTestEngine, InputOptions, MockOutputCallbacks, Updates,
-        default_timeout_ms, wait_for_rows,
+        Capability, ConnectorTestEngine, InputOptions, MockOutputCallbacks, Updates, wait_for_rows,
     },
     transport::{OutputBatchType, Resume, Watermark},
 };
@@ -58,11 +58,7 @@ use proptest::prelude::*;
 #[cfg(test)]
 use rand::thread_rng;
 #[cfg(test)]
-use rdkafka::{
-    ClientConfig, Offset, TopicPartitionList,
-    consumer::{BaseConsumer, Consumer},
-    producer::{BaseRecord, Producer},
-};
+use rdkafka::{ClientConfig, consumer::BaseConsumer, producer::BaseRecord};
 use rdkafka::{
     Message, Timestamp,
     message::{BorrowedMessage, Header, Headers},
@@ -82,9 +78,8 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
-    thread::sleep,
-    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -164,12 +159,13 @@ fn try_create_reader_config(
     resume_info: Option<JsonValue>,
     synchronize_partitions: bool,
     extra_config: JsonValue,
-) -> Result<TestReader, AnyError> {
+) -> AnyResult<TestReader> {
     let mut inner_config = json!({
         "topic": topic,
         "log_level": "debug",
         "start_from": "earliest",
         "synchronize_partitions": synchronize_partitions,
+        "initialization_timeout": INITIALIZATION_TIMEOUT,
     });
     for (key, value) in extra_config.as_object().unwrap() {
         inner_config
@@ -412,11 +408,13 @@ fn test_synchronization_backpressure() {
     // up in partition 1.  However, they should not get stuck in backpressure
     // because there's a 1000-record minimum for that.
     //
-    // It's hard to wait for something not to happen, so just give it a few
-    // seconds.
-    sleep(Duration::from_secs(5));
+    // With backpressure, the reader would not receive the last of them.
     let partition0 = (String::from(TOPIC), 0);
-    assert!(!BACKPRESSURE.lock().unwrap().contains(&partition0));
+    let has_backpressure = || BACKPRESSURE.lock().unwrap().contains(&partition0);
+    wait("the reader to receive every message", || {
+        receiver.n_parsed() == 2501 && !has_backpressure()
+    })
+    .unwrap();
 
     // Produce another 1000 messages into partition 0, with timestamps that
     // match their record IDs.
@@ -426,7 +424,7 @@ fn test_synchronization_backpressure() {
 
     // Now there are 1500 records to read in partition 0 but they're stuck
     // because we still have nothing in partition 1.  This should exert backpressure.
-    wait(|| BACKPRESSURE.lock().unwrap().contains(&partition0), 10000).unwrap();
+    wait("backpressure on partition 0", has_backpressure).unwrap();
 
     // Produce one record into partition 1 that is beyond all the records in
     // partition 0.
@@ -453,7 +451,7 @@ fn test_synchronization_backpressure() {
     }]);
 
     // Backpressure was fixed.
-    assert!(!BACKPRESSURE.lock().unwrap().contains(&partition0));
+    assert!(!has_backpressure());
 }
 
 /// Prefetch for a partition that the reader does not drain stays near 4 MB.
@@ -466,31 +464,46 @@ fn test_prefetch_limit() {
     let mut _kafka_resources = KafkaResources::create_topics(&[(TOPIC, 2)]);
 
     // Empty partition 1 stops synchronized partition 0 at 1000 messages, like a stuck parser.
-    let (_endpoint, _receiver, reader) =
+    let (_endpoint, receiver, reader) =
         create_reader_config(TOPIC, None, true, json!({"statistics.interval.ms": "1000"}));
     reader.extend();
 
-    // 32 MiB: without the limit, librdkafka prefetches all of it.
+    // 32 MiB: without the limit, librdkafka prefetches all of it, in fetches of up to 1 MiB.
+    const MESSAGES: usize = 2048;
+    const FETCHES: usize = 32;
     let producer = TestProducer::new();
     let payload = vec![b'x'; 16 * 1024];
-    for _ in 0..2048 {
+    let now = Timestamp::now().to_millis().unwrap();
+    let send = |partition, payload: &[u8], timestamp| {
         let record = <BaseRecord<(), [u8], ()>>::to(TOPIC)
-            .payload(&payload)
-            .partition(0);
+            .payload(payload)
+            .partition(partition)
+            .timestamp(timestamp);
         producer.producer.send(record).unwrap();
+    };
+    for _ in 0..MESSAGES {
+        send(0, &payload, now + 1);
     }
-    producer.producer.flush(Duration::from_secs(30)).unwrap();
+    producer.flush();
+    wait("a measured prefetch", || reader.memory() > 2 * MIB).unwrap();
 
-    wait(|| reader.memory() > 2 * MIB, 20000).expect("no prefetch measured");
-
-    // Watch a few more 1 s reports in case prefetch keeps growing.
-    let mut peak = 0;
-    for _ in 0..30 {
-        peak = peak.max(reader.memory());
-        sleep(Duration::from_millis(100));
+    // Each message to partition 1 arrives with a fetch of its own, which also asks for
+    // partition 0 as long as the prefetch has room. Its timestamp keeps partition 0 waiting.
+    for _ in 0..FETCHES {
+        send(1, b"", now);
+        receiver.expect_buffering(1);
     }
+    // librdkafka can have made the first of these reports before the last fetch.
+    let n_reports = || STATISTICS_REPORTS.lock().unwrap()[TOPIC];
+    let n_reports_before = n_reports();
+    wait("the statistics", || n_reports() >= n_reports_before + 2).unwrap();
+
     // 4 MB limit plus up to 1 MiB from one fetch.
-    assert!(peak < 8 * MIB, "prefetch {peak} bytes exceeds the limit");
+    let prefetch = reader.memory();
+    assert!(
+        prefetch < 8 * MIB,
+        "prefetch {prefetch} bytes exceeds the limit"
+    );
 }
 
 /// librdkafka accepts the defaults with options that interact with the fetch size.
@@ -669,6 +682,15 @@ fn test_input_tombstone() {
     assert_eq!(take_flushed(&receiver), vec!["m0", "", "m3"]);
 }
 
+/// Creates a reader of `topic` that finds messages in the main queue at
+/// start-up, behind an event that is not a message.  The statistics give the
+/// event.
+#[cfg(test)]
+fn create_reader_that_drains(topic: &str) -> TestReader {
+    SPLIT_AFTER_FETCH.lock().unwrap().insert(topic.into());
+    create_reader_config(topic, None, false, json!({"statistics.interval.ms": "100"}))
+}
+
 /// A step queued before the reader reads the messages that it drained from
 /// the main queue at start-up must not resume past them.
 ///
@@ -695,30 +717,13 @@ fn test_input_queue_before_drained_messages() {
         .unwrap()
     };
 
-    // librdkafka fetches into the main queue only if it is fast enough, so
-    // try again until a reader drains at least one message.
-    DELAY_SPLIT.lock().unwrap().insert(topic.into());
-    let mut attempts = 0;
-    let (_endpoint, receiver, reader) = loop {
-        attempts += 1;
-        DRAINED.lock().unwrap().remove(topic);
-        let (endpoint, receiver, reader) = create_reader(topic, None, false);
-
-        // Queue a step before `extend`, as a stop during start-up does.
-        reader.queue(false);
-        receiver.expect(vec![ConsumerCall::Extended {
-            num_records: 0,
-            metadata: metadata(0..0),
-        }]);
-        if DRAINED.lock().unwrap().get(topic).copied().unwrap_or(0) > 0 {
-            break (endpoint, receiver, reader);
-        }
-        assert!(
-            attempts < 10,
-            "no message reached the main queue in {attempts} attempts, so this test checks nothing"
-        );
-    };
-    DELAY_SPLIT.lock().unwrap().remove(topic);
+    // Queue a step before `extend`, as a stop during start-up does.
+    let (_endpoint, receiver, reader) = create_reader_that_drains(topic);
+    reader.queue(false);
+    receiver.expect(vec![ConsumerCall::Extended {
+        num_records: 0,
+        metadata: metadata(0..0),
+    }]);
 
     reader.extend();
     receiver.expect_buffering(5);
@@ -751,28 +756,9 @@ fn test_input_drain_past_statistics() {
         producer.send_message(format!("m{i}").as_bytes(), topic, None);
     }
 
-    // librdkafka fetches into the main queue only if it is fast enough, so
-    // try again until a reader drains at least one message.  Statistics every
-    // 100 ms put statistics events in the main queue among the messages.
-    DELAY_SPLIT.lock().unwrap().insert(topic.into());
-    let mut attempts = 0;
-    let (_endpoint, receiver, reader) = loop {
-        attempts += 1;
-        DRAINED.lock().unwrap().remove(topic);
-        let (endpoint, receiver, reader) =
-            create_reader_config(topic, None, false, json!({"statistics.interval.ms": "100"}));
-        reader.extend();
-        receiver.expect_buffering(5);
-        if DRAINED.lock().unwrap().get(topic).copied().unwrap_or(0) > 0 {
-            break (endpoint, receiver, reader);
-        }
-        assert!(
-            attempts < 10,
-            "no message reached the main queue in {attempts} attempts, so this test checks nothing"
-        );
-    };
-    DELAY_SPLIT.lock().unwrap().remove(topic);
-
+    let (_endpoint, receiver, reader) = create_reader_that_drains(topic);
+    reader.extend();
+    receiver.expect_buffering(5);
     reader.queue(false);
     receiver.expect(vec![ConsumerCall::Extended {
         num_records: 5,
@@ -939,7 +925,7 @@ fn check_replay_of_missing_offsets_fails(topic: &str, offsets: Range<i64>) {
     };
     reader.replay(serde_json::to_value(&metadata).unwrap(), RmpValue::Nil);
     receiver.expect(vec![ConsumerCall::Error(true)]);
-    wait(|| reader.is_closed(), 10_000).expect("the reader never closed");
+    wait("the reader to close", || reader.is_closed()).unwrap();
 }
 
 /// A replay of offsets past the end of the partition, as after the topic was
@@ -1197,9 +1183,9 @@ fn test_replay_flush_failure_is_fatal() {
     };
     reader.replay(serde_json::to_value(&metadata).unwrap(), RmpValue::Nil);
     receiver.expect(vec![ConsumerCall::Error(true)]);
-    wait(|| reader.is_closed(), 10_000).expect("the reader never closed");
+    wait("the reader to close", || reader.is_closed()).unwrap();
     assert_eq!(take_flushed(&receiver), vec!["m1"]);
-    receiver.expect(vec![]);
+    assert!(receiver.inner.calls.lock().unwrap().is_empty());
 }
 
 /// A step that fails to flush its records reports a fatal error and stops,
@@ -1220,7 +1206,7 @@ fn test_queue_flush_failure_is_fatal() {
     receiver.expect_buffering(2);
     reader.queue(false);
     receiver.expect(vec![ConsumerCall::Error(true)]);
-    wait(|| reader.is_closed(), 10_000).expect("the reader never closed");
+    wait("the reader to close", || reader.is_closed()).unwrap();
     assert!(receiver.inner.calls.lock().unwrap().is_empty());
 }
 
@@ -1277,6 +1263,7 @@ impl Parser for DummyParser {
         data: &[u8],
         _metadata: Option<ConnectorMetadata>,
     ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
+        self.0.n_parsed.fetch_add(1, Ordering::AcqRel);
         (
             Some(Box::new(DummyInputBuffer {
                 receiver: self.0.clone(),
@@ -1347,12 +1334,11 @@ impl InputBuffer for DummyInputBuffer {
 #[cfg_attr(not(test), allow(dead_code))]
 struct DummyInputReceiver {
     inner: Arc<DummyInputReceiverInner>,
-    parker: Parker,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 struct DummyInputReceiverInner {
-    unparker: Unparker,
+    n_parsed: AtomicUsize,
     n_buffered: AtomicUsize,
     drop_buffered: AtomicBool,
     calls: Mutex<Vec<ConsumerCall>>,
@@ -1370,11 +1356,9 @@ struct DummyInputReceiverInner {
 impl DummyInputReceiver {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new() -> Self {
-        let parker = Parker::new();
-        let unparker = parker.unparker().clone();
         Self {
             inner: Arc::new(DummyInputReceiverInner {
-                unparker,
+                n_parsed: AtomicUsize::new(0),
                 n_buffered: AtomicUsize::new(0),
                 drop_buffered: AtomicBool::new(false),
                 calls: Mutex::new(Vec::new()),
@@ -1383,8 +1367,13 @@ impl DummyInputReceiver {
                 coordinated: AtomicBool::new(false),
                 floors: Mutex::new(Vec::new()),
             }),
-            parker,
         }
+    }
+
+    /// Returns the number of messages that the reader has received.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn n_parsed(&self) -> usize {
+        self.inner.n_parsed.load(Ordering::Acquire)
     }
 
     /// Makes the consumer act like one whose input floor a coordinator sets,
@@ -1405,50 +1394,26 @@ impl DummyInputReceiver {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn expect_n_buffers(&self, n: usize) {
-        let start = Instant::now();
-        loop {
-            let received = self.inner.n_buffered.load(Ordering::Acquire);
-            if received == n {
-                return;
-            }
-            assert!(received < n);
-
-            if start.elapsed() >= Duration::from_secs(60) {
-                panic!("only buffered {received} out of {n} expected");
-            }
-            self.parker.park_timeout(Duration::from_millis(100));
-        }
+        let received = || self.inner.n_buffered.load(Ordering::Acquire);
+        wait(&format!("{n} buffered records"), || received() >= n)
+            .unwrap_or_else(|timeout| panic!("{timeout}; got {}", received()));
+        assert_eq!(received(), n);
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn expect_buffering(&self, n: usize) {
-        if n == 0 {
-            return;
-        }
-
         let mut received = 0;
-        let start = Instant::now();
-        loop {
-            let mut current = self.inner.calls.lock().unwrap();
-            for call in current.drain(..) {
-                match call {
-                    ConsumerCall::Buffered(BufferSize { records, bytes: _ }) => {
-                        assert!(received + records <= n);
-                        received += records;
-                        if received == n {
-                            return;
-                        }
-                    }
-                    _ => panic!("expected ConsumerCall::Buffered, received {call:?}"),
-                }
+        wait(&format!("{n} buffered records"), || {
+            for call in self.inner.calls.lock().unwrap().drain(..) {
+                let ConsumerCall::Buffered(BufferSize { records, bytes: _ }) = call else {
+                    panic!("expected ConsumerCall::Buffered, received {call:?}");
+                };
+                received += records;
             }
-            drop(current);
-
-            if start.elapsed() >= Duration::from_secs(60) {
-                panic!("only buffered {received} out of {n} expected");
-            }
-            self.parker.park_timeout(Duration::from_millis(100));
-        }
+            received >= n
+        })
+        .unwrap_or_else(|timeout| panic!("{timeout}; got {received}"));
+        assert_eq!(received, n);
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1462,37 +1427,26 @@ impl DummyInputReceiver {
     }
 
     /// Wait until the input consumer receives `expected`. Panics if it receives
-    /// something else or if it doesn't receive it within a reasonable amount of
-    /// time.  It is not an error for the consumer to receive more following
-    /// `expected`; any data received afterward is left for later calls to
-    /// check.
+    /// something else.  It is not an error for the consumer to receive more
+    /// following `expected`; any data received afterward is left for later
+    /// calls to check.
     #[cfg_attr(not(test), allow(dead_code))]
     #[track_caller]
     pub fn expect(&self, expected: Vec<ConsumerCall>) {
-        let mut last_change = Instant::now();
-        let mut last_len = 0;
-        loop {
-            let mut current = self.inner.calls.lock().unwrap();
-            if current.len() >= expected.len()
-                || Instant::now().duration_since(last_change) > Duration::from_secs(10)
-            {
-                let len = current.len().min(expected.len());
-                let actual: Vec<_> = current.drain(0..len).collect();
-
-                // Without this, sometimes we get SIGSEGV in librdkafka.
-                drop(current);
-
-                assert_eq!(expected, actual);
-                return;
-            }
-            if current.len() != last_len {
-                last_len = current.len();
-                last_change = Instant::now();
-            }
-            drop(current);
-
-            self.parker.park_timeout(Duration::from_millis(100));
-        }
+        let calls = || self.inner.calls.lock().unwrap();
+        // At the time limit, the comparison shows what is missing.
+        let _ = wait("the expected calls", || {
+            let calls = calls();
+            calls.len() >= expected.len() || !expected.starts_with(&calls[..])
+        });
+        let actual: Vec<_> = {
+            let mut calls = calls();
+            let len = calls.len().min(expected.len());
+            calls.drain(..len).collect()
+        };
+        // The lock on `calls` is free here: a panic that holds it can crash
+        // librdkafka with SIGSEGV.
+        assert_eq!(expected, actual);
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1510,7 +1464,6 @@ impl DummyInputConsumer {
     fn called(&self, call: ConsumerCall) {
         info!("{call:?}");
         self.0.calls.lock().unwrap().push(call);
-        self.0.unparker.unpark();
     }
 }
 
@@ -1546,7 +1499,6 @@ impl InputConsumer for DummyInputConsumer {
         info!("{call:?}");
         if !self.0.drop_buffered.load(Ordering::Acquire) {
             self.0.calls.lock().unwrap().push(call);
-            self.0.unparker.unpark();
         } else {
             self.0.n_buffered.fetch_add(1, Ordering::AcqRel);
         }
@@ -1607,21 +1559,16 @@ fn output_test() {
     );
 }
 
-/// How long [`late_broker_proxy`] refuses connections: longer than one
-/// broker call waits, [`START_CALL_TIMEOUT`](crate::transport::kafka::START_CALL_TIMEOUT), and as long as the longest
-/// network fault that issue #8150 reports.
-#[cfg(test)]
-const LATE_BROKER_DELAY: Duration = Duration::from_secs(12);
-
 /// Returns the address of a TCP proxy to the Kafka broker that refuses
-/// connections for `delay` and then forwards them.  A connector that starts
-/// with the proxy as `bootstrap.servers` sees a broker that is not reachable
-/// for a short time (issue #8150).  librdkafka reconnects on its own until a
-/// call's timeout, so only a `delay` longer than the timeout fails the call.
+/// connections until a broker call of a connector that starts in this thread
+/// has failed and waits for its next attempt.  Such a connector sees a broker
+/// that is not reachable for a short time.  The log of this thread, which the
+/// returned guard captures, tells of the failure.
+///
 /// The proxy covers only the first contact: after it, the client connects to
 /// the address that the broker advertises.
 #[cfg(test)]
-fn late_broker_proxy(delay: Duration) -> String {
+fn late_broker_proxy() -> (String, tracing::subscriber::DefaultGuard) {
     use std::net::{Shutdown, TcpStream};
     use tokio::net::TcpSocket;
 
@@ -1634,13 +1581,17 @@ fn late_broker_proxy(delay: Duration) -> String {
     };
 
     // Bind a free port and do not listen on it yet, so that connections are
-    // refused.  The socket keeps the port during the delay, so that no other
-    // test can take it.
+    // refused.  The socket keeps the port, so that no other test can take it.
     let socket = TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let port = socket.local_addr().unwrap().port();
+    let log = Log::default();
+    let capture = log.set_default();
     std::thread::spawn(move || {
-        sleep(delay);
+        wait("a failed broker call of the connector", || {
+            log.info_and_above().contains("; retrying in ")
+        })
+        .unwrap();
         let listener = {
             // `listen` needs a Tokio runtime.  `into_std` takes the listener
             // out of the runtime again.
@@ -1669,38 +1620,35 @@ fn late_broker_proxy(delay: Duration) -> String {
             }
         }
     });
-    format!("127.0.0.1:{port}")
+    (format!("127.0.0.1:{port}"), capture)
 }
 
 /// A fault-tolerant input connector starts when the broker comes back
-/// before `initialization_timeout` (issue #8150).
+/// before `initialization_timeout`.
 #[test]
 fn input_late_broker() {
     init_test_logger();
     let topic = "ft_input_late_broker_topic";
     let _kafka_resources = KafkaResources::create_topics(&[(topic, 1)]);
 
-    let start = Instant::now();
-    let proxy = late_broker_proxy(LATE_BROKER_DELAY);
-    let (_endpoint, _receiver, _reader) =
-        create_reader_config(topic, None, false, json!({"bootstrap.servers": proxy}));
-    assert!(start.elapsed() >= LATE_BROKER_DELAY);
+    let (proxy, _log) = late_broker_proxy();
+    create_reader_config(topic, None, false, json!({"bootstrap.servers": proxy}));
 }
 
 /// An output connector starts when the broker comes back before
-/// `initialization_timeout` (issue #8150).
+/// `initialization_timeout`.
 #[cfg(test)]
 fn check_output_late_broker(topic: &str, fault_tolerant: bool) {
     init_test_logger();
     let _kafka_resources = KafkaResources::create_topics(&[(topic, 1)]);
 
-    let start = Instant::now();
-    let proxy = late_broker_proxy(LATE_BROKER_DELAY);
+    let (proxy, _log) = late_broker_proxy();
     let config = serde_json::from_value(json!({
       "name": "kafka_output",
       "config": {
         "topic": topic,
-        "bootstrap.servers": proxy
+        "bootstrap.servers": proxy,
+        "initialization_timeout": INITIALIZATION_TIMEOUT
       }
     }))
     .unwrap();
@@ -1717,7 +1665,6 @@ fn check_output_late_broker(topic: &str, fault_tolerant: bool) {
     .unwrap();
     assert_eq!(endpoint.is_fault_tolerant(), fault_tolerant);
     endpoint.connect(Arc::new(MockOutputCallbacks)).unwrap();
-    assert!(start.elapsed() >= LATE_BROKER_DELAY);
 }
 
 /// See [`check_output_late_broker`].  This covers `init_transactions`.
@@ -1741,25 +1688,15 @@ enum ConnectorKind {
     Output,
 }
 
-/// The default `initialization_timeout` of [`start_error`].
+/// Starts a connector of `kind` with the extra librdkafka `options` and
+/// returns the error that the start fails with.
 #[cfg(test)]
-const START_ERROR_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Starts a connector of `kind` for `topic` with the extra librdkafka
-/// `options` and returns the error that the start fails with and the time
-/// it took.
-#[cfg(test)]
-fn start_error(kind: ConnectorKind, topic: &str, options: JsonValue) -> (AnyError, Duration) {
+fn start_error(kind: ConnectorKind, options: JsonValue) -> String {
     init_test_logger();
-    let _kafka_resources = KafkaResources::create_topics(&[(topic, 1)]);
-    let mut inner = json!({
-        "topic": topic,
-        "initialization_timeout": format!("{}s", START_ERROR_TIMEOUT.as_secs())
-    });
+    let mut inner = json!({"topic": "start_error_topic"});
     for (key, value) in options.as_object().unwrap() {
         inner[key] = value.clone();
     }
-    let start = Instant::now();
     let error = match kind {
         ConnectorKind::FtInput => {
             let config =
@@ -1800,33 +1737,59 @@ fn start_error(kind: ConnectorKind, topic: &str, options: JsonValue) -> (AnyErro
             .expect_err("the connector started")
         }
     };
-    (error, start.elapsed())
+    format!("{error:#}")
+}
+
+/// Returns the address of a listener that reads the start of a TLS handshake
+/// and closes the connection, as a broker listener without TLS does.
+#[cfg(test)]
+fn listener_without_tls() -> String {
+    use std::io::Read;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for connection in listener.incoming() {
+            let _ = connection.unwrap().read(&mut [0]);
+        }
+    });
+    address
 }
 
 /// A connector that uses TLS to reach a broker listener without TLS fails
 /// with the cause that librdkafka reports only through the error callback.
 #[test]
 fn misconfigured_tls_error() {
-    for (kind, topic) in [
-        (ConnectorKind::FtInput, "ft_input_tls_error_topic"),
-        (ConnectorKind::FtOutput, "ft_output_tls_error_topic"),
-        (ConnectorKind::Output, "output_tls_error_topic"),
+    let address = listener_without_tls();
+    for kind in [
+        ConnectorKind::FtInput,
+        ConnectorKind::FtOutput,
+        ConnectorKind::Output,
     ] {
-        let (error, _) = start_error(
-            kind,
-            topic,
-            json!({"security.protocol": "SSL", "initialization_timeout": "3s"}),
-        );
-        let error = format!("{error:#}");
+        let mut error = String::new();
+        // A client so slow that it has reported nothing by the deadline says
+        // nothing about the cause, so start again.
+        wait(&format!("the cause of the {kind:?} failure"), || {
+            error = start_error(
+                kind,
+                json!({
+                    "bootstrap.servers": address,
+                    "security.protocol": "SSL",
+                    "initialization_timeout": "1s"
+                }),
+            );
+            assert!(
+                error.contains("when the connector's `initialization_timeout` of 1s passed"),
+                "{kind:?}: {error}"
+            );
+            error.contains("the Kafka client reported")
+        })
+        .unwrap_or_else(|timeout| panic!("{timeout}; got {error}"));
         // Depending on timing, librdkafka omits "SSL handshake failed" from the
         // error, but the error always ends with the connection state, for
         // example "(after 0ms in state SSL_HANDSHAKE)".
         assert!(
             error.contains("in state SSL_HANDSHAKE"),
-            "{kind:?}: {error}"
-        );
-        assert!(
-            error.contains("when the connector's `initialization_timeout` of 3s passed"),
             "{kind:?}: {error}"
         );
     }
@@ -1836,26 +1799,24 @@ fn misconfigured_tls_error() {
 /// `initialization_timeout`.
 #[test]
 fn misconfigured_sasl_fails_fast() {
-    for (kind, topic) in [
-        (ConnectorKind::FtInput, "ft_input_sasl_error_topic"),
-        (ConnectorKind::FtOutput, "ft_output_sasl_error_topic"),
-        (ConnectorKind::Output, "output_sasl_error_topic"),
+    for kind in [
+        ConnectorKind::FtInput,
+        ConnectorKind::FtOutput,
+        ConnectorKind::Output,
     ] {
         // The test broker has no SASL, so the SASL handshake fails.
-        let (error, elapsed) = start_error(
+        let error = start_error(
             kind,
-            topic,
             json!({
                 "security.protocol": "SASL_PLAINTEXT",
                 "sasl.mechanism": "SCRAM-SHA-256",
                 "sasl.username": "user",
-                "sasl.password": "password"
+                "sasl.password": "password",
+                "initialization_timeout": INITIALIZATION_TIMEOUT
             }),
         );
-        let error = format!("{error:#}");
         assert!(error.contains("SASL"), "{kind:?}: {error}");
-        // Without the fail-fast, the start fails only at the timeout.
-        assert!(elapsed < START_ERROR_TIMEOUT, "{kind:?}: took {elapsed:?}");
+        assert!(!error.contains("gave up after"), "{kind:?}: {error}");
     }
 }
 
@@ -1987,7 +1948,7 @@ fn output_headers_test() {
         Some(br#"{"transaction":2,"substep":0}"#.to_vec()),
     )];
     assert_eq!(
-        read_messages(output_topic, 3),
+        read_messages(output_topic),
         vec![
             (b"from push_buffer".to_vec(), configured.to_vec()),
             (
@@ -2011,26 +1972,55 @@ fn output_headers_test() {
 #[cfg(test)]
 type KeyedMessage = (i32, Vec<u8>, Vec<u8>, Vec<u8>);
 
-/// Polls `consumer` for a keyed output message.
+/// Passes each committed message in partitions `0..n_partitions` of `topic` to
+/// `read`, and returns the results.  Call it after the output that the test
+/// expects was committed: it reads nothing that comes later.
+fn read_committed<T>(
+    topic: &str,
+    n_partitions: i32,
+    read: impl Fn(&BorrowedMessage) -> T,
+) -> Vec<T> {
+    let mut messages = Vec::new();
+    for partition in 0..n_partitions {
+        read_partition(
+            &default_redpanda_server(),
+            topic,
+            partition,
+            "read_committed",
+            |message| messages.push(read(message)),
+        );
+    }
+    messages
+}
+
+/// Returns the payloads of the committed messages in partition 0 of `topic`.
+fn committed_payloads(topic: &str) -> Vec<String> {
+    read_committed(topic, 1, |message| {
+        String::from_utf8(message.payload().unwrap_or_default().to_vec()).unwrap()
+    })
+}
+
+/// Reads the keyed output messages in partitions `0..n_partitions` of `topic`.
 #[cfg(test)]
-fn read_keyed_message(consumer: &BaseConsumer) -> Option<KeyedMessage> {
-    let message = consumer.poll(Duration::from_millis(100))?.unwrap();
-    let headers = message
-        .headers()
-        .expect("keyed messages should have headers");
-    let position = headers
-        .iter()
-        .find(|header| header.key == super::output::POSITION_HEADER)
-        .expect("keyed messages should have a position header")
-        .value
-        .expect("position header should have a value")
-        .to_vec();
-    Some((
-        message.partition(),
-        message.key().unwrap().to_vec(),
-        message.payload().unwrap().to_vec(),
-        position,
-    ))
+fn read_keyed_messages(topic: &str, n_partitions: i32) -> Vec<KeyedMessage> {
+    read_committed(topic, n_partitions, |message| {
+        let headers = message
+            .headers()
+            .expect("keyed messages should have headers");
+        let position = headers
+            .iter()
+            .find(|header| header.key == super::output::POSITION_HEADER)
+            .expect("keyed messages should have a position header")
+            .value
+            .expect("position header should have a value")
+            .to_vec();
+        (
+            message.partition(),
+            message.key().unwrap().to_vec(),
+            message.payload().unwrap().to_vec(),
+            position,
+        )
+    })
 }
 
 /// Verifies that a fault-tolerant Kafka output connector supports
@@ -2076,30 +2066,8 @@ fn output_keyed_test() {
         .unwrap();
     endpoint.batch_end().unwrap();
 
-    let consumer = ClientConfig::new()
-        .set("bootstrap.servers", default_redpanda_server())
-        .set("auto.offset.reset", "earliest")
-        .set("enable.auto.commit", "false")
-        .set("group.id", format!("{output_topic}_reader"))
-        // Fault-tolerant output connectors write inside transactions.
-        .set("isolation.level", "read_committed")
-        .create::<BaseConsumer>()
-        .unwrap();
-    consumer.subscribe(&[output_topic]).unwrap();
-
-    let mut messages: Vec<KeyedMessage> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while messages.len() < 3 {
-        assert!(
-            Instant::now() < deadline,
-            "read only {} of 3 messages in {output_topic} before timing out",
-            messages.len()
-        );
-        let Some(message) = read_keyed_message(&consumer) else {
-            continue;
-        };
-        messages.push(message);
-    }
+    let messages = read_keyed_messages(output_topic, 2);
+    assert_eq!(messages.len(), 3, "in {messages:?}");
 
     // The caller-supplied key is written as-is, and messages with the same
     // key land in the same partition, in the order they were pushed.  The
@@ -2166,24 +2134,15 @@ fn output_keyed_test() {
         .unwrap();
     endpoint.batch_end().unwrap();
 
-    // The consumer is already positioned after the first three messages, so
-    // this reads the one new message from transaction 1.
-    let mut new_messages: Vec<KeyedMessage> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while new_messages.is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "no new messages in {output_topic} before timing out"
-        );
-        let Some(message) = read_keyed_message(&consumer) else {
-            continue;
-        };
-        new_messages.push(message);
-    }
-    // The first message read must be transaction 1's record; if the replayed
-    // transaction 0 record ("dropped") had been written, it would come first.
-    assert_eq!(new_messages[0].2, b"4".to_vec(), "in {new_messages:?}");
-    let position: serde_json::Value = serde_json::from_slice(&new_messages[0].3).unwrap();
+    let new_messages: Vec<_> = read_keyed_messages(output_topic, 2)
+        .into_iter()
+        .filter(|message| !messages.contains(message))
+        .collect();
+    let [(_, _, payload, position)] = &new_messages[..] else {
+        panic!("one new message expected, got {new_messages:?}");
+    };
+    assert_eq!(payload, b"4");
+    let position: serde_json::Value = serde_json::from_slice(position).unwrap();
     assert_eq!(position["transaction"], json!(1), "in {new_messages:?}");
 }
 
@@ -2256,86 +2215,29 @@ fn output_keyed_refused_test() {
         .unwrap();
     endpoint.batch_end().unwrap();
 
-    let consumer = ClientConfig::new()
-        .set("bootstrap.servers", default_redpanda_server())
-        .set("auto.offset.reset", "earliest")
-        .set("enable.auto.commit", "false")
-        .set("group.id", format!("{output_topic}_reader"))
-        .set("isolation.level", "read_committed")
-        .create::<BaseConsumer>()
-        .unwrap();
-    consumer.subscribe(&[output_topic]).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let message = loop {
-        assert!(
-            Instant::now() < deadline,
-            "no message in {output_topic} before timing out"
-        );
-        if let Some(message) = read_keyed_message(&consumer) {
-            break message;
-        }
+    let messages = read_keyed_messages(output_topic, 1);
+    let [(_, _, payload, position)] = &messages[..] else {
+        panic!("one message expected, got {messages:?}");
     };
-    assert_eq!(message.2, b"kept".to_vec());
-    let position: serde_json::Value = serde_json::from_slice(&message.3).unwrap();
+    assert_eq!(payload, b"kept");
+    let position: serde_json::Value = serde_json::from_slice(position).unwrap();
     assert_eq!(position, json!({"transaction": 0, "substep": 0}));
-
-    // Nothing else was written.
-    let extra = (0..20).find_map(|_| read_keyed_message(&consumer));
-    assert_eq!(extra, None, "unexpected extra message");
 }
 
-/// Returns the payloads of the committed messages that survive in partition
-/// 0 of `topic`, reading from the start every time, so that it reflects what
-/// compaction has removed so far.
+/// Waits until the message with payload `removed` is no longer in partition 0
+/// of `topic`, which shows that compaction ran, and returns the payloads that
+/// survive.
 #[cfg(test)]
-fn surviving_payloads(topic: &str) -> Vec<String> {
-    let consumer = ClientConfig::new()
-        .set("bootstrap.servers", default_redpanda_server())
-        .set("group.id", format!("{topic}_scan"))
-        .set("enable.auto.commit", "false")
-        .set("enable.partition.eof", "true")
-        .set("isolation.level", "read_committed")
-        .create::<BaseConsumer>()
-        .unwrap();
-    let mut assignment = TopicPartitionList::new();
-    assignment
-        .add_partition_offset(topic, 0, Offset::Beginning)
-        .unwrap();
-    consumer.assign(&assignment).unwrap();
-
-    let deadline = Instant::now() + Duration::from_secs(60);
+fn wait_for_compaction(topic: &str, removed: &str) -> Vec<String> {
     let mut payloads = Vec::new();
-    loop {
-        assert!(Instant::now() < deadline, "timed out scanning {topic}");
-        match consumer.poll(Duration::from_millis(100)) {
-            None => continue,
-            Some(Ok(message)) => payloads
-                .push(String::from_utf8(message.payload().unwrap_or_default().to_vec()).unwrap()),
-            Some(Err(rdkafka::error::KafkaError::PartitionEOF(_))) => return payloads,
-            Some(Err(error)) => panic!("error scanning {topic}: {error}"),
-        }
-    }
-}
-
-/// Waits until the message with payload `removed` no longer survives in
-/// partition 0 of `topic`, which shows that compaction ran, and returns the
-/// payloads that do survive.  Panics if it is still there after `timeout`:
-/// a compaction test whose topic was never compacted proves nothing.
-#[cfg(test)]
-fn wait_for_compaction(topic: &str, removed: &str, timeout: Duration) -> Vec<String> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let payloads = surviving_payloads(topic);
-        if !payloads.iter().any(|payload| payload == removed) {
-            info!("payloads surviving compaction in {topic}: {payloads:?}");
-            return payloads;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "compaction did not remove {removed:?} from {topic} within {timeout:?}; the broker's compaction settings may be too slow for this test: {payloads:?}"
-        );
-        sleep(Duration::from_secs(2));
-    }
+    wait(&format!("compaction to remove {removed:?} from {topic}"), || {
+        payloads = committed_payloads(topic);
+        !payloads.iter().any(|payload| payload == removed)
+    })
+    .unwrap_or_else(|timeout| {
+        panic!("{timeout}; the broker's compaction settings may be too slow for this test: {payloads:?}")
+    });
+    payloads
 }
 
 /// Creates a compacted topic whose segments roll after 1 MiB, so that the
@@ -2404,40 +2306,11 @@ fn new_ft_output_endpoint(topic: &str) -> Box<dyn OutputEndpoint> {
     endpoint
 }
 
-/// Reads the committed payloads in `topic` that start with `prefix`, waiting
-/// until at least one arrives and then for any stragglers, so that an extra
-/// replayed transaction is caught too.
+/// Returns the committed payloads in `topic` that start with `prefix`.
 #[cfg(test)]
 fn read_payloads_with_prefix(topic: &str, prefix: &str) -> Vec<String> {
-    let consumer = ClientConfig::new()
-        .set("bootstrap.servers", default_redpanda_server())
-        .set("auto.offset.reset", "earliest")
-        .set("enable.auto.commit", "false")
-        .set("group.id", format!("{topic}_reader"))
-        .set("isolation.level", "read_committed")
-        .create::<BaseConsumer>()
-        .unwrap();
-    consumer.subscribe(&[topic]).unwrap();
-    let mut payloads = Vec::new();
-    let mut idle_polls = 0;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while payloads.is_empty() || idle_polls < 20 {
-        assert!(
-            Instant::now() < deadline,
-            "no payload starting with {prefix:?} appeared in {topic}"
-        );
-        match consumer.poll(Duration::from_millis(100)) {
-            None => idle_polls += 1,
-            Some(message) => {
-                let payload =
-                    String::from_utf8(message.unwrap().payload().unwrap().to_vec()).unwrap();
-                if payload.starts_with(prefix) {
-                    payloads.push(payload);
-                }
-                idle_polls = 0;
-            }
-        }
-    }
+    let mut payloads = committed_payloads(topic);
+    payloads.retain(|payload| payload.starts_with(prefix));
     payloads
 }
 
@@ -2473,11 +2346,7 @@ fn output_keyed_compacted_test() {
     drop(endpoint);
 
     // Compaction removes `key-a`'s older messages and keeps its newest.
-    let survivors = wait_for_compaction(
-        output_topic,
-        "key-a in transaction 1",
-        Duration::from_secs(300),
-    );
+    let survivors = wait_for_compaction(output_topic, "key-a in transaction 1");
     assert!(
         !survivors.contains(&"key-a in transaction 0".to_string()),
         "{survivors:?}"
@@ -2553,7 +2422,7 @@ fn output_keyless_compacted_test() {
 
     // Compaction removes the first control message and none of the keyless
     // messages, because each has its own key.
-    let survivors = wait_for_compaction(output_topic, "control 1", Duration::from_secs(300));
+    let survivors = wait_for_compaction(output_topic, "control 1");
     for transaction in [2, 3, 4, 5, 7] {
         let payload = format!("first run, transaction {transaction}");
         assert!(
@@ -2589,45 +2458,19 @@ type OutputHeader = (String, Option<Vec<u8>>);
 #[cfg_attr(not(test), allow(dead_code))]
 type OutputMessage = (Vec<u8>, Vec<OutputHeader>);
 
-/// Reads the first `n` messages in `topic`, returning each message's payload
-/// and headers in the order that they were produced.
+/// Returns the payload and headers of each committed message in partition 0 of
+/// `topic`.
 #[cfg(test)]
-fn read_messages(topic: &str, n: usize) -> Vec<OutputMessage> {
-    let consumer = ClientConfig::new()
-        .set("bootstrap.servers", default_redpanda_server())
-        .set("auto.offset.reset", "earliest")
-        .set("enable.auto.commit", "false")
-        .set("group.id", format!("{topic}_reader"))
-        // Fault-tolerant output connectors write inside transactions.
-        .set("isolation.level", "read_committed")
-        .create::<BaseConsumer>()
-        .unwrap();
-    consumer.subscribe(&[topic]).unwrap();
-
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut messages = Vec::new();
-    while messages.len() < n {
-        assert!(
-            Instant::now() < deadline,
-            "read only {} of {n} messages in {topic} before timing out",
-            messages.len()
-        );
-        let Some(message) = consumer.poll(Duration::from_millis(100)) else {
-            continue;
-        };
-        let message = message.unwrap();
-        let headers = match message.headers() {
-            Some(headers) => (0..headers.count())
-                .map(|i| {
-                    let header = headers.get(i);
-                    (header.key.to_string(), header.value.map(|v| v.to_vec()))
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-        messages.push((message.payload().unwrap_or_default().to_vec(), headers));
-    }
-    messages
+fn read_messages(topic: &str) -> Vec<OutputMessage> {
+    read_committed(topic, 1, |message| {
+        let headers = message.headers().map_or_else(Vec::new, |headers| {
+            headers
+                .iter()
+                .map(|header| (header.key.to_string(), header.value.map(<[u8]>::to_vec)))
+                .collect()
+        });
+        (message.payload().unwrap_or_default().to_vec(), headers)
+    })
 }
 
 fn _test() {
@@ -2895,7 +2738,6 @@ fn check_fault_tolerance(
     let topic = topic.as_str();
     let mut n_partitions = 1;
     let mut kafka_resources = KafkaResources::create_topics(&[(topic, n_partitions as i32)]);
-    sleep(Duration::from_secs(1));
     let tempdir = TempDir::new().unwrap();
     let storage_dir = tempdir.path().join("storage");
     create_dir(&storage_dir).unwrap();
@@ -3014,7 +2856,9 @@ fn check_fault_tolerance(
                 .unwrap()
                 .transmitted_records() as usize
         };
-        let result = wait(|| transmitted() >= total_records, 10_000);
+        let result = wait(&format!("{total_records} transmitted records"), || {
+            transmitted() >= total_records
+        });
         if result.is_err() {
             // Say whether the reader or the circuit held back the records, and which partitions
             // hold them.
@@ -3025,7 +2869,7 @@ fn check_fault_tolerance(
                 .find(|input| input.endpoint_name == "test_input1")
                 .unwrap();
             panic!(
-                "round {round}: {} of {total_records} records transmitted within 10 s; the input endpoint received {} records and buffers {}; the (low, high) watermarks of the topic's partitions are {:?}",
+                "round {round}: {} of {total_records} records transmitted; the input endpoint received {} records and buffers {}; the (low, high) watermarks of the topic's partitions are {:?}",
                 transmitted(),
                 input.metrics.total_records.load(Ordering::Acquire),
                 input.metrics.buffered_records.load(Ordering::Acquire),
@@ -3033,17 +2877,14 @@ fn check_fault_tolerance(
             );
         }
 
-        // No more records arrive, but give a bug the time to send some.
-        sleep(Duration::from_millis(100));
-        assert_eq!(transmitted(), total_records);
-
         if step.do_checkpoint {
             controller.checkpoint().unwrap();
         }
+        assert_eq!(transmitted(), total_records);
         controller.stop().unwrap();
 
         // The output connector is not fault-tolerant and truncates its file on each start, so
-        // the file holds the records past the checkpoint.
+        // the file holds the records past the checkpoint, and no record more.
         let output = read::csv_updates(&relation(), &std::fs::read(&output_path).unwrap()).unwrap();
         assert!(output.weights().iter().all(|weight| *weight == 1));
         assert_eq!(
@@ -3189,27 +3030,24 @@ fn check_restart_after_output_deleted(
     produce(0..100);
     let errors = Arc::new(Mutex::new(Vec::new()));
     let controller = start(errors.clone());
-    wait(
-        || {
-            output_watermarks().1 > 0
-                && controller
-                    .status()
-                    .output_status()
-                    .get(&0)
-                    .unwrap()
-                    .transmitted_records()
-                    >= 100
-        },
-        30_000,
-    )
-    .expect("the first run wrote no output");
+    wait("the output of the first run", || {
+        let outputs = controller.status().output_status();
+        outputs.get(&0).unwrap().transmitted_records() >= 100
+    })
+    .unwrap();
     if checkpoint {
         controller.checkpoint().unwrap();
     }
     controller.stop().unwrap();
     assert_eq!(*errors.lock().unwrap(), Vec::<String>::new());
 
-    // Delete every record of the output topic.
+    // Delete every record of the output topic. Reading it to its end first also waits for the
+    // commit marker of the last transaction, after which the watermarks stay as they are.
+    let n_output_records: usize = committed_payloads(&output_topic)
+        .iter()
+        .map(|payload| payload.lines().count())
+        .sum();
+    assert_eq!(n_output_records, 100);
     let (_, high) = output_watermarks();
     kafka_resources.delete_records(&output_topic, 0, high);
     assert_eq!(output_watermarks(), (high, high));
@@ -3219,23 +3057,30 @@ fn check_restart_after_output_deleted(
     let errors = Arc::new(Mutex::new(Vec::new()));
     let controller = start(errors.clone());
     if checkpoint {
-        wait(|| output_watermarks().1 > high, 30_000).expect("the restart wrote no output");
-        sleep(Duration::from_millis(100));
-        assert_eq!(*errors.lock().unwrap(), Vec::<String>::new());
+        wait("the output of the restarted pipeline", || {
+            output_watermarks().1 > high
+        })
+        .unwrap();
     } else {
-        wait(|| !errors.lock().unwrap().is_empty(), 30_000).expect("the restart reported no error");
-        let errors = errors.lock().unwrap().clone();
+        wait("the restarted pipeline to report an error", || {
+            !errors.lock().unwrap().is_empty()
+        })
+        .unwrap();
+    }
+    controller.stop().unwrap();
+    let errors = errors.lock().unwrap();
+    if checkpoint {
+        assert_eq!(*errors, Vec::<String>::new());
+    } else {
         assert!(
             errors
                 .iter()
                 .any(|error| error.contains("ignore_unknown_last_transaction")),
             "{errors:?}"
         );
-        // The connector holds its output: nothing reached the topic.
-        sleep(Duration::from_millis(500));
+        // The connector held its output: nothing reached the topic.
         assert_eq!(output_watermarks(), (high, high));
     }
-    controller.stop().unwrap();
 }
 
 /// A restart that replays transactions into an output topic whose records
@@ -3369,6 +3214,58 @@ pub fn ft_with_adding_partitions(engine: &dyn PipelineTestEngine) {
     );
 }
 
+/// Opens an endpoint into a collection of `engine`, like [`crate::test::input_pipeline`], with
+/// `on_error` in place before the endpoint can report an error.
+fn open_pipeline(
+    engine: &dyn ConnectorTestEngine,
+    relation: &Relation,
+    options: &InputOptions,
+    config: InputEndpointConfig,
+    on_error: ErrorCallback,
+) -> AnyResult<InputPipeline> {
+    let collection = engine.input_collection(relation, options)?;
+    let consumer = MockInputConsumer::new();
+    consumer.on_error(Some(on_error));
+    let parser = parser(
+        collection.as_ref(),
+        config.connector_config.format.as_ref().unwrap(),
+    );
+    let endpoint = input_transport_config_to_endpoint(
+        &config.connector_config.transport,
+        "",
+        default_secrets_directory(),
+        None,
+        &Arc::default(),
+    )?
+    .unwrap();
+    let reader = endpoint.open(
+        Box::new(consumer.clone()),
+        Box::new(parser.clone()),
+        relation.clone(),
+        None,
+    )?;
+    Ok(InputPipeline {
+        reader,
+        consumer,
+        parser,
+        collection,
+    })
+}
+
+/// Like [`open_pipeline`], for an endpoint that must report no fatal error.
+fn input_pipeline(
+    engine: &dyn ConnectorTestEngine,
+    relation: &Relation,
+    options: &InputOptions,
+    config: InputEndpointConfig,
+) -> AnyResult<InputPipeline> {
+    let on_error = Box::new(|fatal: bool, error: &AnyError| {
+        assert!(!fatal, "fatal error of the endpoint: {error}");
+        info!("ignored error of the endpoint: {error}");
+    });
+    open_pipeline(engine, relation, options, config, on_error)
+}
+
 /// Returns the configuration of a Kafka input endpoint of `topic` that starts from
 /// `start_from` and reads `partitions`, if any, with CSV records.
 fn start_from_config(
@@ -3404,10 +3301,20 @@ fn start_from_config(
     )
 }
 
+/// Disconnects the endpoint of `pipeline`, and checks that its reader ends and that the endpoint
+/// then reads nothing.
+fn check_disconnect(pipeline: &InputPipeline) {
+    pipeline.collection.reset();
+    pipeline.reader.disconnect();
+    wait("the reader to end", || pipeline.reader.is_closed()).unwrap();
+    pipeline.reader.queue(false);
+    assert_eq!(pipeline.collection.len(), 0);
+}
+
 /// Writes `data`, one CSV message per batch, each followed by an empty message, to a topic of
 /// `partitions` partitions, before or after the endpoint starts, as `start_from` needs; checks
-/// that the endpoint reads the records past where it starts, or reports the error of a start
-/// that does not exist; then checks that a disconnected endpoint reads nothing.
+/// that the endpoint reads the records past where it starts; then checks that a disconnected
+/// endpoint reads nothing.
 fn check_start_from(
     engine: &dyn ConnectorTestEngine,
     data: Vec<Updates>,
@@ -3419,39 +3326,35 @@ fn check_start_from(
     let topic = topic.as_str();
     let _kafka = KafkaResources::create_topics(&[(topic, partitions)]);
     let producer = TestProducer::new();
-    let send = |batches: &[Updates]| {
-        producer.send_to_topic(&csv(batches), topic);
-        producer.send_string("", topic);
+    let now = Timestamp::now().to_millis().unwrap();
+    let send = |batches: &[Updates], timestamp: i64| {
+        let mut messages = csv(batches);
+        messages.push(Vec::new());
+        producer.send_to_topic_at(&messages, topic, timestamp);
+        producer.flush();
     };
     let (expected, send_before, mut send_after) = match &start_from {
-        KafkaStartFromConfig::Earliest => (Some(data.as_slice()), Some(data.as_slice()), None),
-        KafkaStartFromConfig::Latest => (Some(data.as_slice()), None, Some(data.as_slice())),
+        KafkaStartFromConfig::Earliest => (data.as_slice(), Some(data.as_slice()), None),
+        KafkaStartFromConfig::Latest => (data.as_slice(), None, Some(data.as_slice())),
         KafkaStartFromConfig::Offsets(offsets) => {
-            let offset = offsets[0] as usize;
-            (data.get(offset..), data.get(..offset), data.get(offset..))
+            let (before, after) = data.split_at(offsets[0] as usize);
+            (after, Some(before), Some(after))
         }
         KafkaStartFromConfig::Timestamp(_) => {
-            let half = data.len() / 2;
-            (
-                Some(&data[half..]),
-                Some(&data[..half]),
-                Some(&data[half..]),
-            )
+            let (before, after) = data.split_at(data.len() / 2);
+            (after, Some(before), Some(after))
         }
     };
     if let Some(send_before) = send_before {
-        send(send_before);
+        send(send_before, now);
     }
     let start_from = match start_from {
-        // Start from a time between the two halves.
+        // Start from the time of the second half.
         KafkaStartFromConfig::Timestamp(_) => {
-            sleep(Duration::from_secs(2));
-            let timestamp = KafkaStartFromConfig::Timestamp(Timestamp::now().to_millis().unwrap());
-            sleep(Duration::from_secs(2));
             if let Some(send_after) = send_after.take() {
-                send(send_after);
+                send(send_after, now + 1);
             }
-            timestamp
+            KafkaStartFromConfig::Timestamp(now + 1)
         }
         other => other,
     };
@@ -3463,33 +3366,36 @@ fn check_start_from(
         start_from_config(topic, start_from, None),
     )
     .unwrap();
-    if expected.is_none() {
-        pipeline.consumer.on_error(Some(Box::new(|_, _| ())));
-    }
     pipeline.reader.extend();
     if let Some(send_after) = send_after {
-        send(send_after);
+        send(send_after, now);
     }
 
     let flush = || pipeline.reader.queue(false);
-    match expected {
-        Some(expected) => check_unordered(pipeline.collection.as_ref(), &concat(expected), flush),
-        None => {
-            sleep(Duration::from_millis(1000));
-            let error = pipeline
-                .consumer
-                .get_error()
-                .expect("the connector reports an error");
-            panic!("{error}");
-        }
-    }
-    pipeline.collection.reset();
+    check_unordered(pipeline.collection.as_ref(), &concat(expected), flush);
+    check_disconnect(&pipeline);
+}
 
-    // A disconnected endpoint reads nothing.
-    pipeline.reader.disconnect();
-    sleep(Duration::from_millis(1000));
-    flush();
-    assert_eq!(pipeline.collection.len(), 0);
+/// Opens an endpoint that starts from `offsets` of a new topic with a partition for each, and
+/// panics with the error that the endpoint reports.
+fn panic_with_start_error(engine: &dyn ConnectorTestEngine, topic: &str, offsets: Vec<i64>) {
+    let topic = unique_topic(topic);
+    let _kafka = KafkaResources::create_topics(&[(&topic, offsets.len() as i32)]);
+    let (error_sender, errors) = mpsc::channel();
+    let on_error = Box::new(move |fatal: bool, error: &AnyError| {
+        if fatal {
+            let _ = error_sender.send(error.to_string());
+        }
+    });
+    let _pipeline = open_pipeline(
+        engine,
+        &relation(),
+        &InputOptions::default(),
+        start_from_config(&topic, KafkaStartFromConfig::Offsets(offsets), None),
+        on_error,
+    )
+    .unwrap();
+    panic!("{}", recv("the error of the endpoint", &errors));
 }
 
 /// Two batches of rows.
@@ -3541,13 +3447,7 @@ pub fn input_timestamp(engine: &dyn ConnectorTestEngine) {
     services(Kafka)
 )]
 pub fn input_offset_doesnt_exist(engine: &dyn ConnectorTestEngine) {
-    check_start_from(
-        engine,
-        Vec::new(),
-        "test_kafka_input_offset_doesnt_exist",
-        1,
-        KafkaStartFromConfig::Offsets(vec![3]),
-    );
+    panic_with_start_error(engine, "test_kafka_input_offset_doesnt_exist", vec![3]);
 }
 
 /// The same as [`input_offset_doesnt_exist`], with three partitions.
@@ -3556,12 +3456,10 @@ pub fn input_offset_doesnt_exist(engine: &dyn ConnectorTestEngine) {
     services(Kafka)
 )]
 pub fn input_offset_doesnt_exist_2(engine: &dyn ConnectorTestEngine) {
-    check_start_from(
+    panic_with_start_error(
         engine,
-        Vec::new(),
         "test_kafka_input_offset_doesnt_exist_2",
-        3,
-        KafkaStartFromConfig::Offsets(vec![3, 4, 5]),
+        vec![3, 4, 5],
     );
 }
 
@@ -3677,12 +3575,7 @@ fn check_partitions(
 
     let flush = || pipeline.reader.queue(false);
     check_unordered(pipeline.collection.as_ref(), &concat(&expected), flush);
-    pipeline.collection.reset();
-
-    pipeline.reader.disconnect();
-    sleep(Duration::from_millis(1000));
-    flush();
-    assert_eq!(pipeline.collection.len(), 0);
+    check_disconnect(&pipeline);
 }
 
 /// One row of each of three partitions.
@@ -3804,7 +3697,7 @@ fn check_input(
                 "log_level": "debug",
                 "bootstrap.servers": "localhost:11111",
                 "auto.offset.reset": "earliest",
-                "initialization_timeout": "5s"
+                "initialization_timeout": "1s"
             }),
             None
         )
@@ -3849,15 +3742,7 @@ fn check_input(
     } else {
         check_unordered(pipeline.collection.as_ref(), &expected, flush);
     }
-    pipeline.collection.reset();
-
-    pipeline.reader.disconnect();
-    sleep(Duration::from_millis(1000));
-    flush();
-    producer.send_to_topic(&csv(&data), topic);
-    sleep(Duration::from_millis(1000));
-    flush();
-    assert_eq!(pipeline.collection.len(), 0);
+    check_disconnect(&pipeline);
 }
 
 /// If the broker is down, the Kafka cases fail here first, and fail fast.
@@ -3888,18 +3773,20 @@ pub fn random_input_threaded(engine: &dyn ConnectorTestEngine) {
     });
 }
 
-/// An output connector with a buffer sends records in groups of the buffer's size, and sends
-/// the rest when the buffer's time runs out; every message carries the configured headers.
-#[engine_test(services(Kafka))]
-pub fn buffer(engine: &dyn PipelineTestEngine) {
+/// Sends `n_groups` groups of `group_size` records, one record in each message, through a
+/// pipeline whose output connector buffers up to `max_records` records for up to `max_time_ms`;
+/// checks that each group arrives as one message, before the test sends the next one, and that
+/// every message carries the configured headers.
+fn check_output_buffer(
+    engine: &dyn PipelineTestEngine,
+    max_records: usize,
+    max_time_ms: u64,
+    group_size: usize,
+    n_groups: usize,
+) {
     init_test_logger();
     let input_topic = &unique_topic("buffer_test_input_topic");
     let output_topic = &unique_topic("buffer_test_output_topic");
-    // `records` is a multiple of `buffer_size`.
-    let records = 1_000;
-    let buffer_size = 100;
-    // Much longer than the pipeline takes to process `buffer_size` records.
-    let buffer_timeout_ms = 10_000;
     let _kafka_resources = KafkaResources::create_topics(&[(input_topic, 1), (output_topic, 1)]);
 
     let config: PipelineConfig = serde_json::from_value(json!({
@@ -3936,8 +3823,8 @@ pub fn buffer(engine: &dyn PipelineTestEngine) {
                 },
                 "format": { "name": "csv", "config": {} },
                 "enable_output_buffer": true,
-                "max_output_buffer_size_records": buffer_size,
-                "max_output_buffer_time_millis": buffer_timeout_ms
+                "max_output_buffer_size_records": max_records,
+                "max_output_buffer_time_millis": max_time_ms
             }
         }
     }))
@@ -3961,7 +3848,16 @@ pub fn buffer(engine: &dyn PipelineTestEngine) {
         )
         .unwrap();
 
-    let check_headers = Box::new(|message: &BorrowedMessage| {
+    let message_sizes = Arc::new(Mutex::new(Vec::new()));
+    let message_sizes_clone = message_sizes.clone();
+    let check_message = Box::new(move |message: &BorrowedMessage| {
+        let n_records = message
+            .payload_view::<str>()
+            .unwrap()
+            .unwrap()
+            .lines()
+            .count();
+        message_sizes_clone.lock().unwrap().push(n_records);
         let headers = message.headers().unwrap();
         assert_eq!(headers.count(), 2);
         assert_eq!(
@@ -3985,29 +3881,36 @@ pub fn buffer(engine: &dyn PipelineTestEngine) {
         output_topic,
         "csv",
         json!({}),
-        Some(check_headers),
+        Some(check_message),
     );
     let producer = TestProducer::new();
     controller.start();
 
-    // Send one record more than `records`, which stays in the buffer until the timeout.
-    let mut buffered = Vec::new();
-    for id in 0..=records {
-        let row = rows(&[(id, false, None, "foo")]);
-        producer.send_to_topic(&csv(std::slice::from_ref(&row)), input_topic);
-        buffered.push(row);
-        if buffered.len() >= buffer_size {
-            consumer.wait_for_output_unordered(&std::mem::take(&mut buffered));
-            consumer.clear();
-        } else {
-            assert_eq!(consumer.len(), 0);
-        }
+    for group in 0..n_groups {
+        let first = group * group_size;
+        let records = singletons(&[for_ids(first..first + group_size)]);
+        producer.send_to_topic(&csv(&records), input_topic);
+        consumer.wait_for_output_unordered(&records);
+        consumer.clear();
     }
-    consumer.wait_for_output_unordered(&std::mem::take(&mut buffered));
-    consumer.clear();
+    assert_eq!(*message_sizes.lock().unwrap(), vec![group_size; n_groups]);
     drop(consumer);
     controller.stop().unwrap();
     running.store(false, Ordering::Release);
+}
+
+/// An output connector with a buffer sends the records once the buffer is full.
+#[engine_test(services(Kafka))]
+pub fn buffer(engine: &dyn PipelineTestEngine) {
+    // The hour does not pass within a test.
+    check_output_buffer(engine, 100, 3_600_000, 100, 10);
+}
+
+/// An output connector with a buffer sends the records once the buffer's time runs out, even if
+/// the buffer is not full.
+#[engine_test(services(Kafka))]
+pub fn buffer_time(engine: &dyn PipelineTestEngine) {
+    check_output_buffer(engine, 100, 100, 1, 3);
 }
 
 /// Returns true if `error` is a non-fatal transport error, such as `UnknownPartition` while
@@ -4094,10 +3997,10 @@ pub fn circuit_input_frontier_moves_in_a_transaction(engine: &dyn PipelineTestEn
         }
         let ends = ends_after(round + 1);
         wait(
+            &format!("the circuit input frontier to reach {ends:?}"),
             || frontier_ends(status().circuit_input_frontier.map(|f| f.metadata)) == ends,
-            default_timeout_ms(),
         )
-        .unwrap_or_else(|()| panic!("the circuit input frontier did not reach {ends:?}"));
+        .unwrap();
         let completed = frontier_ends(status().completed_frontier.map(|f| f.metadata));
         assert!(
             completed.iter().all(|&end| end == 0),
@@ -4110,10 +4013,10 @@ pub fn circuit_input_frontier_moves_in_a_transaction(engine: &dyn PipelineTestEn
         .unwrap();
     let ends = ends_after(rounds);
     wait(
+        "the completed frontier to reach the end of the partitions after the commit",
         || frontier_ends(status().completed_frontier.map(|f| f.metadata)) == ends,
-        default_timeout_ms(),
     )
-    .expect("the completed frontier did not reach the end of the partitions after the commit");
+    .unwrap();
     controller.stop().unwrap();
 }
 
@@ -4386,7 +4289,6 @@ mod distributed {
         select_partitions, synchronized_floor, unflushed_floor,
     };
     use feldera_types::coordination::{InputDistribution, InputFloor, InputShard, OrderKey};
-    use rdkafka::producer::Producer;
 
     fn shard(host: usize, n_hosts: usize, home: usize) -> InputShard {
         InputShard::new(host, n_hosts, InputDistribution { home }).unwrap()
@@ -4714,7 +4616,7 @@ mod distributed {
                 .partition(partition);
             producer.producer.send(record).unwrap();
         }
-        producer.producer.flush(Duration::from_secs(10)).unwrap();
+        producer.flush();
     }
 
     /// Three hosts together read every record of a topic exactly once, and
@@ -4856,19 +4758,34 @@ mod distributed {
             println!("start_from: {start_from}");
             let (_endpoint, receiver, reader) = create_reader(TOPIC, shard(2, 3, 0), start_from);
 
+            // A step that the reader answers shows that it has passed the point where it ends its
+            // input, since the step before.
+            let step = || {
+                reader.queue(false);
+                let metadata = Metadata {
+                    offsets: vec![],
+                    shard: Some(shard(2, 3, 0)),
+                    partitions: Some(vec![]),
+                };
+                receiver.expect(vec![ConsumerCall::Extended {
+                    num_records: 0,
+                    metadata: serde_json::to_value(&metadata).unwrap(),
+                }]);
+            };
+
             // While paused, the host does not end its input.
             reader.pause();
-            sleep(Duration::from_secs(1));
-            assert_eq!(*receiver.inner.calls.lock().unwrap(), vec![]);
+            step();
+            step();
 
             reader.extend();
             receiver.expect(vec![ConsumerCall::Eoi]);
             assert_eq!(take_flushed(&receiver), Vec::<String>::new());
 
             // The reader neither exits nor ends its input again.
-            sleep(Duration::from_secs(2));
+            step();
+            step();
             assert!(!reader.is_closed());
-            assert_eq!(*receiver.inner.calls.lock().unwrap(), vec![]);
         }
     }
 }
@@ -4877,7 +4794,6 @@ mod distributed {
 #[cfg(test)]
 mod end_of_input {
     use super::*;
-    use rdkafka::producer::Producer;
 
     fn produce(producer: &TestProducer, topic: &str, ids: Range<u32>) {
         for id in ids {
@@ -4891,7 +4807,7 @@ mod end_of_input {
                 .partition(0);
             producer.producer.send(record).unwrap();
         }
-        producer.producer.flush(Duration::from_secs(10)).unwrap();
+        producer.flush();
     }
 
     /// Once the reader reaches the end of every partition, it ends its input
@@ -4934,33 +4850,35 @@ mod end_of_input {
             )
             .unwrap();
         reader.extend();
-        let ended = || {
-            receiver
-                .inner
-                .calls
-                .lock()
-                .unwrap()
-                .contains(&ConsumerCall::Eoi)
+        // The end of input comes after the records.
+        let one_record = BufferSize {
+            records: 1,
+            bytes: 0,
         };
-        let buffered = || {
-            receiver
-                .inner
-                .calls
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|call| match call {
-                    ConsumerCall::Buffered(amt) => amt.records,
-                    _ => 0,
-                })
-                .sum::<usize>()
-        };
-        wait(ended, 60_000).expect("timed out reaching the end of input");
-        assert_eq!(buffered(), 3);
+        receiver.expect(vec![
+            ConsumerCall::Buffered(one_record),
+            ConsumerCall::Buffered(one_record),
+            ConsumerCall::Buffered(one_record),
+            ConsumerCall::Eoi,
+        ]);
 
+        // Once a new reader has read the records that arrive later, this one could have too.
         produce(&producer, TOPIC, 3..6);
-        sleep(Duration::from_secs(3));
-        assert_eq!(buffered(), 3);
+        let (_later_endpoint, later_receiver, later_reader) = create_reader(TOPIC, None, false);
+        later_reader.extend();
+        later_receiver.expect_buffering(6);
+        for (offsets, num_records) in [(0..3, 3), (3..3, 0)] {
+            reader.queue(false);
+            let metadata = Metadata {
+                offsets: vec![offsets],
+                shard: None,
+                partitions: None,
+            };
+            receiver.expect(vec![ConsumerCall::Extended {
+                num_records,
+                metadata: serde_json::to_value(&metadata).unwrap(),
+            }]);
+        }
         assert!(!reader.is_closed());
     }
 }
@@ -4973,7 +4891,6 @@ mod end_of_input {
 mod unsorted_partitions {
     use super::*;
     use crate::transport::kafka::ft::input::sort_partitions;
-    use rdkafka::producer::Producer;
 
     fn config(extra: JsonValue) -> KafkaInputConfig {
         let mut config = json!({"topic": "t", "bootstrap.servers": "localhost:9092"});
@@ -5088,7 +5005,7 @@ mod unsorted_partitions {
                 .partition(partition);
             producer.producer.send(record).unwrap();
         }
-        producer.producer.flush(Duration::from_secs(10)).unwrap();
+        producer.flush();
     }
 
     /// Returns the IDs of the records flushed to `receiver` so far.
@@ -5167,16 +5084,10 @@ mod unsorted_partitions {
         // flushed, even though the floor admitted it, so that the other hosts
         // do not get ahead of it.  Message 5 is the first one not admitted.
         let wait_for_floor = |id| {
-            let start = Instant::now();
-            while receiver.last_floor() != Some(floor(id)) {
-                assert!(
-                    start.elapsed() < Duration::from_secs(10),
-                    "floor is {:?}, expected {:?}",
-                    receiver.last_floor(),
-                    floor(id)
-                );
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            wait(&format!("the floor {:?}", floor(id)), || {
+                receiver.last_floor() == Some(floor(id))
+            })
+            .unwrap_or_else(|timeout| panic!("{timeout}; it is {:?}", receiver.last_floor()));
         };
         wait_for_floor(0);
         for (offsets, num_records, next_floor) in [(0..2, 2, 2), (2..4, 2, 4), (4..5, 1, 5)] {

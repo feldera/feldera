@@ -13,13 +13,14 @@ mismatch in the recorded vs replay input digest.
 """
 
 import json
-import time
+import random
 from http import HTTPStatus
 
 from tests import enterprise_only
 from .helper import (
     api_url,
     get,
+    pipeline_stats,
     post_json,
     wait_for_program_success,
     start_pipeline,
@@ -68,21 +69,18 @@ CREATE TABLE example1 (
 CREATE MATERIALIZED VIEW view1 AS (SELECT * FROM example1);
 """
 
-# Number of crash -> resume cycles. The bug reproduces within the first few
-# cycles; the extra cycles give margin against its intermittency.
-_CYCLES = 15
+# Number of crash -> resume cycles. The bug reproduces within the first few cycles.
+_CYCLES = 5
+
+# The records that a cycle processes before the crash: up to 2 s of input, at random, so
+# that the crash hits steps and checkpoints at different points.
+_MAX_RECORDS_BEFORE_CRASH = 1000
 
 # The bug needs the input sharded across >= 2 workers (a single worker replays
 # deterministically). 2 workers is the most reliable trigger -- it reproduces
 # within a few cycles, whereas higher worker counts need more cycles -- so the
 # test pins 2 rather than using FELDERA_TEST_NUM_WORKERS.
 _WORKERS = 2
-
-# Waits for Running must ride out a restart that reschedules the pipeline pod
-# onto another node, where the storage-volume reattach alone can take minutes
-# under Kubernetes attach/detach contention. The determinism assertion runs on
-# every poll, so the long timeout adds headroom without weakening the check.
-_RUNNING_TIMEOUT_S = 300.0
 
 
 def _create_ft_pipeline(name: str, workers: int):
@@ -114,15 +112,19 @@ def test_ft_input_replay_determinism(pipeline_name):
     _create_ft_pipeline(pipeline_name, _WORKERS)
     start_pipeline(pipeline_name)
 
+    def processed_records() -> int:
+        return pipeline_stats(pipeline_name)["global_metrics"][
+            "total_processed_records"
+        ]
+
     for cycle in range(1, _CYCLES + 1):
-        wait_for_condition(
-            f"running before crash (cycle {cycle})",
-            lambda: _deployment(pipeline_name)[0] == "Running",
-            timeout_s=_RUNNING_TIMEOUT_S,
-            poll_interval_s=0.5,
-        )
         # Let datagen feed a partial, not-yet-checkpointed step into the log.
-        time.sleep(1.0)
+        crash_at = processed_records() + random.randint(1, _MAX_RECORDS_BEFORE_CRASH)
+        wait_for_condition(
+            f"cycle {cycle} processes {crash_at} records",
+            lambda: processed_records() >= crash_at,
+            poll_interval_s=0.1,
+        )
 
         stop_pipeline(pipeline_name, force=True)  # crash: no final checkpoint
         start_pipeline(pipeline_name, wait=False)  # resume: restore + replay log
@@ -140,6 +142,4 @@ def test_ft_input_replay_determinism(pipeline_name):
         wait_for_condition(
             f"recovered to Running after crash (cycle {cycle})",
             recovered,
-            timeout_s=_RUNNING_TIMEOUT_S,
-            poll_interval_s=0.5,
         )

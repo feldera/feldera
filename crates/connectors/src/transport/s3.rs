@@ -453,6 +453,20 @@ struct QueuedBuffer {
     timestamp: Timestamp,
 }
 
+/// Pushes `entry` to `queue` and calls `count` with its size, both under the lock of the queue.
+///
+/// The buffer that is counted first is thus queued first: a completion token is an offset in the
+/// count.
+async fn push_counted(
+    queue: &Mutex<VecDeque<QueuedBuffer>>,
+    entry: QueuedBuffer,
+    count: impl FnOnce(BufferSize),
+) {
+    let mut queue = queue.lock().await;
+    count(entry.buffer.len());
+    queue.push_back(entry);
+}
+
 impl S3InputReader {
     fn new(
         config: &Arc<S3InputConfig>,
@@ -932,17 +946,16 @@ impl S3InputReader {
                                     consumer.parse_errors(errors);
 
                                     if !buffer.is_empty() {
-                                        // Count in queue order because a completion token is an offset in the count.
-                                        let mut queue = queue.lock().await;
-                                        consumer.buffered(buffer.len());
-                                        queue.push_back(QueuedBuffer {
+                                        let entry = QueuedBuffer {
                                             key_index,
                                             key: partially_processed_key.key.clone(),
                                             start_offset,
                                             end_offset: Some(end_offset),
-                                            buffer: Some(buffer.unwrap()),
+                                            buffer,
                                             timestamp,
-                                        });
+                                        };
+                                        push_counted(&queue, entry, |amt| consumer.buffered(amt))
+                                            .await;
                                     }
                                 }
                             }
@@ -1135,13 +1148,12 @@ fn to_s3_config(config: &Arc<S3InputConfig>) -> aws_sdk_s3::Config {
 #[cfg(any(test, feature = "testing"))]
 pub mod test {
     use crate::{
-        InputConsumer, InputReader,
+        InputReader,
         preprocess::PassthroughPreprocessorFactory,
         test::{engine_test, parser, published_schema, run_async_on},
         transport::s3::{Metadata, MockS3Client, PartiallyProcessedKey, S3InputReader},
     };
     use anyhow::anyhow;
-    use arrow::{array::AsArray, datatypes::Int64Type};
     use aws_sdk_s3::{
         config::http::HttpResponse,
         error::{ErrorMetadata, SdkError},
@@ -1153,37 +1165,29 @@ pub mod test {
         types::error::builders::{NoSuchBucketBuilder, NoSuchKeyBuilder},
     };
     use feldera_adapterlib::{
-        format::{BufferSize, MessageOrientedPreprocessedParser, ParseError, Parser},
+        format::{MessageOrientedPreprocessedParser, Parser},
         preprocess::{PreprocessorFactory, PreprocessorWatchdog},
         test::{
             ConnectorTestEngine, ErrorCallback, InputOptions, MockInputConsumer, MockInputParser,
-            TestCollection, Updates, wait, wait_for_rows_within,
+            TestCollection, Updates, async_wait, completes, recv, wait, wait_for_rows,
         },
-        transport::{Resume, Watermark},
     };
     use feldera_types::{
         adapter_stats::{ConnectorHealth, ConnectorHealthStatus},
-        config::{FtModel, InputEndpointConfig, TransportConfig},
-        coordination::Completion,
+        config::{InputEndpointConfig, TransportConfig},
         preprocess::PreprocessorConfig,
         program_schema::{ColumnType, Field, Relation},
         secret_redaction::SecretRedactor,
+        transport::s3::S3InputConfig,
     };
     use mockall::predicate::eq;
     use std::{
         collections::BTreeMap,
         sync::{
-            Arc, OnceLock,
+            Arc,
             atomic::{AtomicUsize, Ordering},
         },
-        time::Duration,
     };
-
-    /// How long a case waits for an error that the connector must report.
-    const ERROR_TIMEOUT: Duration = Duration::from_secs(60);
-
-    /// How long a case waits for the rows of the objects.
-    const ROWS_TIMEOUT_MS: u64 = 10_000;
 
     /// The table that the cases read into: one BIGINT column, `i`.
     pub fn relation() -> Relation {
@@ -1255,6 +1259,26 @@ pub mod test {
         collection: Box<dyn TestCollection>,
     }
 
+    /// Returns the transport of `config`, and a parser of its format that writes into the returned
+    /// table.
+    fn open_table(
+        engine: &dyn ConnectorTestEngine,
+        config: &str,
+    ) -> (S3InputConfig, MockInputParser, Box<dyn TestCollection>) {
+        let config: InputEndpointConfig = serde_json::from_str(config).unwrap();
+        let TransportConfig::S3Input(transport) = config.connector_config.transport else {
+            panic!("the configuration is not of an S3 input");
+        };
+        let collection = engine
+            .input_collection(&relation(), &InputOptions::default())
+            .unwrap();
+        let parser = parser(
+            collection.as_ref(),
+            &config.connector_config.format.unwrap(),
+        );
+        (transport, parser, collection)
+    }
+
     /// Builds a reader of `config` over `mock`, with `on_error` already installed, and with the
     /// parser behind a message-oriented preprocessor if `preprocess`.
     ///
@@ -1281,17 +1305,7 @@ pub mod test {
         redactor: Arc<SecretRedactor>,
         resume: Option<Metadata>,
     ) -> Setup {
-        let config: InputEndpointConfig = serde_json::from_str(config).unwrap();
-        let TransportConfig::S3Input(transport) = config.connector_config.transport.clone() else {
-            panic!("the configuration is not of an S3 input");
-        };
-        let collection = engine
-            .input_collection(&relation(), &InputOptions::default())
-            .unwrap();
-        let parser = parser(
-            collection.as_ref(),
-            &config.connector_config.format.unwrap(),
-        );
+        let (transport, parser, collection) = open_table(engine, config);
         let consumer = MockInputConsumer::new();
         consumer.on_error(Some(on_error));
         let endpoint_parser: Box<dyn Parser> = if preprocess {
@@ -1363,12 +1377,9 @@ pub mod test {
         assert!(!setup.consumer.state().eoi);
 
         setup.reader.extend();
-        let updates = wait_for_rows_within(
-            setup.collection.as_ref(),
-            expected.len(),
-            ROWS_TIMEOUT_MS,
-            || setup.reader.queue(false),
-        );
+        let updates = wait_for_rows(setup.collection.as_ref(), expected.len(), || {
+            setup.reader.queue(false)
+        });
         assert!(updates.weights().iter().all(|weight| *weight == 1));
         assert_eq!(updates.zset().unwrap(), expected.zset().unwrap());
     }
@@ -1416,12 +1427,9 @@ pub mod test {
         );
         setup.consumer.set_max_batch_size(MAX_BATCH_SIZE);
         setup.reader.extend();
-        let updates = wait_for_rows_within(
-            setup.collection.as_ref(),
-            RECORDS as usize,
-            ROWS_TIMEOUT_MS,
-            || setup.reader.queue(false),
-        );
+        let updates = wait_for_rows(setup.collection.as_ref(), RECORDS as usize, || {
+            setup.reader.queue(false)
+        });
         assert!(updates.weights().iter().all(|weight| *weight == 1));
         assert_eq!(updates.zset().unwrap(), rows(1..=RECORDS).zset().unwrap());
     }
@@ -1465,161 +1473,35 @@ pub mod test {
         check(engine, MULTI_KEY_CONFIG, mock, 1..7);
     }
 
-    /// How long the reader that counts first waits in `buffered()`. It holds the queue lock
-    /// during the wait, so with the fix the other reader cannot queue and the wait runs out.
-    const FIRST_COUNT_TIMEOUT: Duration = Duration::from_secs(2);
+    /// A buffer is not counted while another reader holds the queue, so the buffer that is counted
+    /// first is queued first, and a completion token names the records that the circuit takes first.
+    #[test]
+    fn a_buffer_is_counted_only_when_it_can_be_queued() {
+        // Only `cargo test` builds this case, so module imports would be unused elsewhere.
+        use crate::transport::s3::{QueuedBuffer, push_counted};
+        use futures::FutureExt;
+        use std::{cell::Cell, collections::VecDeque, pin::pin};
+        use tokio::sync::Mutex;
 
-    /// A consumer that records the first counted buffer, and holds its reader inside
-    /// `buffered()` until the other reader queued a buffer or the wait runs out.
-    #[derive(Clone)]
-    struct CountOrderConsumer {
-        inner: MockInputConsumer,
-        first: Arc<OnceLock<usize>>,
-        release: crossbeam::channel::Receiver<()>,
-    }
-
-    impl InputConsumer for CountOrderConsumer {
-        fn buffered(&self, amt: BufferSize) {
-            if !amt.is_empty() && self.first.set(amt.records).is_ok() {
-                let _ =
-                    tokio::task::block_in_place(|| self.release.recv_timeout(FIRST_COUNT_TIMEOUT));
-            }
-        }
-
-        fn parse_errors(&self, errors: Vec<ParseError>) {
-            self.inner.parse_errors(errors);
-        }
-
-        fn max_batch_size(&self) -> usize {
-            self.inner.max_batch_size()
-        }
-
-        fn pipeline_fault_tolerance(&self) -> Option<FtModel> {
-            self.inner.pipeline_fault_tolerance()
-        }
-
-        fn replayed(&self, amt: BufferSize, hash: u64) {
-            self.inner.replayed(amt, hash);
-        }
-
-        fn extended(&self, amt: BufferSize, resume: Option<Resume>, watermarks: Vec<Watermark>) {
-            self.inner.extended(amt, resume, watermarks);
-        }
-
-        fn eoi(&self) {
-            self.inner.eoi();
-        }
-
-        fn request_step(&self) {
-            self.inner.request_step();
-        }
-
-        fn start_transaction(&self, label: Option<&str>) {
-            self.inner.start_transaction(label);
-        }
-
-        fn commit_transaction(&self) {
-            self.inner.commit_transaction();
-        }
-
-        fn completion_watcher(&self) -> Option<tokio::sync::watch::Receiver<Completion>> {
-            self.inner.completion_watcher()
-        }
-
-        fn error(&self, fatal: bool, error: anyhow::Error, tag: Option<&'static str>) {
-            self.inner.error(fatal, error, tag);
-        }
-
-        fn update_connector_health(&self, health: ConnectorHealth) {
-            self.inner.update_connector_health(health);
-        }
-    }
-
-    /// With two readers, the buffer that is counted first is queued first, so a completion
-    /// token names the records that the circuit takes first.
-    #[engine_test]
-    pub fn first_counted_object_is_queued_first(engine: &dyn ConnectorTestEngine) {
-        let config: InputEndpointConfig = serde_json::from_str(NDJSON_SINGLE_KEY_CONFIG).unwrap();
-        let TransportConfig::S3Input(mut transport) = config.connector_config.transport else {
-            unreachable!()
+        let queue = Mutex::new(VecDeque::new());
+        let is_counted = Cell::new(false);
+        let entry = QueuedBuffer {
+            key_index: 0,
+            key: "obj1".to_string(),
+            start_offset: 0,
+            end_offset: None,
+            buffer: None,
+            timestamp: Default::default(),
         };
-        transport.key = None;
-        transport.prefix = Some(String::new());
-        transport.max_concurrent_fetches = 2;
-        let collection = engine
-            .input_collection(&relation(), &InputOptions::default())
-            .unwrap();
-        let parser = parser(
-            collection.as_ref(),
-            &config.connector_config.format.unwrap(),
-        );
+        let other_reader = queue.try_lock().unwrap();
+        let mut queued = pin!(push_counted(&queue, entry, |_| is_counted.set(true)));
+        assert!(queued.as_mut().now_or_never().is_none());
+        assert!(!is_counted.get(), "counted a buffer that is not queued");
 
-        let (third_fetch, third_fetched) = std::sync::mpsc::channel();
-        let mut mock = MockS3Client::default();
-        mock.expect_get_object_keys()
-            .return_once(|_, _, _, _| Ok((vec!["a".into(), "b".into(), "c".into()], None)));
-        mock.expect_get_object().returning(move |_, key, _, _| {
-            let count = match key {
-                "a" => 1,
-                "b" => 2,
-                "c" => {
-                    let _ = third_fetch.send(());
-                    3
-                }
-                _ => panic!("unexpected object key {key}"),
-            };
-            Ok(object(format!("{{\"i\":{count}}}\n").repeat(count)))
-        });
-
-        run_async_on(3, async {
-            let (sender, receiver) = async_channel::unbounded();
-            let reader = S3InputReader { sender };
-            // Dropping the only sender releases the reader even if the test panics.
-            let (release, paused) = crossbeam::channel::bounded(0);
-            let first = Arc::new(OnceLock::new());
-            let inner = MockInputConsumer::new();
-            inner.set_max_batch_size(1);
-            let consumer = CountOrderConsumer {
-                inner,
-                first: first.clone(),
-                release: paused,
-            };
-            let worker = tokio::spawn(S3InputReader::worker_task(
-                Arc::new(mock),
-                Arc::new(transport),
-                Box::new(consumer),
-                Box::new(parser),
-                receiver,
-                None,
-                Arc::default(),
-            ));
-
-            reader.extend();
-            // With two readers, the third fetch requires one reader to finish its first object.
-            third_fetched
-                .recv_timeout(Duration::from_millis(ROWS_TIMEOUT_MS))
-                .expect("neither reader fetched the third object");
-            drop(release);
-            reader.queue(false);
-            drop(reader);
-            tokio::time::timeout(ERROR_TIMEOUT, worker)
-                .await
-                .expect("the S3 worker did not disconnect")
-                .unwrap()
-                .unwrap();
-            let count = *first.get().expect("the reader did not count a buffer");
-            let updates = collection.updates().unwrap();
-            let values = updates
-                .rows()
-                .column(0)
-                .as_primitive::<Int64Type>()
-                .values();
-            assert_eq!(
-                values.first().copied(),
-                Some(count as i64),
-                "the first counted object had {count} rows"
-            );
-        });
+        drop(other_reader);
+        assert!(queued.now_or_never().is_some());
+        assert!(is_counted.get());
+        assert_eq!(queue.try_lock().unwrap().len(), 1);
     }
 
     /// An endpoint reads a thousand objects of one record each.
@@ -1644,10 +1526,9 @@ pub mod test {
             Arc::default(),
         );
         setup.reader.extend();
-        let updates =
-            wait_for_rows_within(setup.collection.as_ref(), 1000, ROWS_TIMEOUT_MS, || {
-                setup.reader.queue(false)
-            });
+        let updates = wait_for_rows(setup.collection.as_ref(), 1000, || {
+            setup.reader.queue(false)
+        });
         assert!(updates.weights().iter().all(|weight| *weight == 1));
         assert_eq!(updates.zset().unwrap(), rows(0..1000).zset().unwrap());
     }
@@ -1715,81 +1596,87 @@ pub mod test {
         }
     }
 
-    /// Checks that a listing that fails with `error` is a fatal error at once, with no retry,
-    /// and that the error names `name`.
-    fn check_permanent_listing_error(
+    /// Runs a reader, which retries `max_retries` times, over a store whose listing number `n`
+    /// fails with `error(n)`. Returns the error that the reader reports, and the number of
+    /// listings.
+    ///
+    /// Checks that the error is fatal, and that no task of the reader reports the end of input,
+    /// because the reader did not read every object.
+    fn listing_failure(
         engine: &dyn ConnectorTestEngine,
-        error: fn() -> anyhow::Error,
-        name: &str,
-    ) {
+        max_retries: u32,
+        redactor: Arc<SecretRedactor>,
+        error: impl Fn(usize) -> anyhow::Error + Send + 'static,
+    ) -> (String, usize) {
         let mut mock = MockS3Client::default();
-        let calls = Arc::new(AtomicUsize::new(0));
+        let listings = Arc::new(AtomicUsize::new(0));
         mock.expect_get_object_keys()
             .with(eq("test-bucket"), eq(""), eq(&None), eq(&None))
             .returning({
-                let calls = calls.clone();
-                move |_, _, _, _| {
-                    calls.fetch_add(1, Ordering::Relaxed);
-                    Err(error())
-                }
+                let listings = listings.clone();
+                move |_, _, _, _| Err(error(listings.fetch_add(1, Ordering::Relaxed)))
             });
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let setup = setup(
-            engine,
-            &one_retry_config(),
-            mock,
-            // The receiver may be gone when the reader reports during teardown.
-            Box::new(move |fatal, error| {
-                let _ = sender.send((fatal, format!("{error}")));
-            }),
-            false,
-            Arc::default(),
-        );
-        setup.reader.extend();
-        let (fatal, message) = receiver
-            .recv_timeout(ERROR_TIMEOUT)
-            .expect("the connector reports no error for a failed listing");
+        let (transport, parser, _collection) = open_table(engine, &retry_config(max_retries));
+        let (on_error, errors) = error_channel();
+        let consumer = MockInputConsumer::new();
+        consumer.on_error(Some(on_error));
+
+        let (fatal, message) = run_async_on(2, async {
+            let (sender, commands) = async_channel::unbounded();
+            let reader = S3InputReader { sender };
+            let worker = tokio::spawn(S3InputReader::worker_task(
+                Arc::new(mock),
+                Arc::new(transport),
+                Box::new(consumer.clone()),
+                Box::new(parser),
+                commands,
+                None,
+                redactor,
+            ));
+            reader.extend();
+            let error = recv("the error of the listing", &errors);
+            drop(reader);
+            completes("the end of the reader", worker)
+                .await
+                .unwrap()
+                .unwrap();
+            let runtime = tokio::runtime::Handle::current().metrics();
+            async_wait("a task of the reader to end", || async {
+                runtime.num_alive_tasks() == 0
+            })
+            .await
+            .unwrap();
+            error
+        });
         assert!(fatal, "the listing error is not fatal: {message}");
-        assert!(message.contains(name), "{message}");
-        assert_eq!(calls.load(Ordering::Relaxed), 1, "the listing was retried");
+        assert!(!consumer.state().eoi, "the reader reported end of input");
+        (message, listings.load(Ordering::Relaxed))
+    }
+
+    /// The error of a store that has no bucket named `test-bucket`.
+    fn no_such_bucket() -> anyhow::Error {
+        let error = NoSuchBucketBuilder::default()
+            .message("test-bucket")
+            .build();
+        service_error(404, ListObjectsV2Error::NoSuchBucket(error))
     }
 
     /// A missing bucket is a fatal error at once.
     #[engine_test]
     pub fn list_object_read_error(engine: &dyn ConnectorTestEngine) {
-        check_permanent_listing_error(
-            engine,
-            || {
-                service_error(
-                    404,
-                    ListObjectsV2Error::NoSuchBucket(NoSuchBucketBuilder::default().build()),
-                )
-            },
-            "NoSuchBucket",
-        );
+        let (message, listings) = listing_failure(engine, 1, Arc::default(), |_| no_such_bucket());
+        assert!(message.contains("NoSuchBucket"), "{message}");
+        assert_eq!(listings, 1, "the listing was retried");
     }
 
-    /// A missing bucket is fatal and the listing error uses its endpoint reference.
+    /// The error of a listing uses the endpoint reference of the bucket.
     #[engine_test]
     pub fn list_failure_redacts_endpoint_bucket(engine: &dyn ConnectorTestEngine) {
         let bucket = "test-bucket";
         let reference = "${secret:kubernetes:s3/bucket}";
         let redactor = Arc::new(SecretRedactor::new());
         redactor.register(reference, bucket);
-        let mut mock = MockS3Client::default();
-        mock.expect_get_object_keys()
-            .with(eq(bucket), eq(""), eq(&None), eq(&None))
-            .return_once(|bucket, _, _, _| {
-                let error = NoSuchBucketBuilder::default().message(bucket).build();
-                Err(service_error(404, ListObjectsV2Error::NoSuchBucket(error)))
-            });
-        let (on_error, receiver) = error_channel();
-        let setup = setup(engine, MULTI_KEY_CONFIG, mock, on_error, false, redactor);
-        setup.reader.extend();
-        let (fatal, message) = receiver
-            .recv_timeout(ERROR_TIMEOUT)
-            .expect("the connector reports no error for a missing bucket");
-        assert!(fatal);
+        let (message, _) = listing_failure(engine, 1, redactor, |_| no_such_bucket());
         assert!(message.contains("NoSuchBucket"), "{message}");
         assert!(message.contains(reference), "{message}");
         assert!(!message.contains(bucket), "{message}");
@@ -1823,11 +1710,10 @@ pub mod test {
         let (on_error, receiver) = error_channel();
         let setup = setup(engine, &one_retry_config(), mock, on_error, false, redactor);
         setup.reader.extend();
-        wait(
-            || setup.consumer.state().eoi,
-            ERROR_TIMEOUT.as_millis() as u64,
-        )
-        .expect("the connector does not finish the listing");
+        wait("the connector to finish the listing", || {
+            setup.consumer.state().eoi
+        })
+        .unwrap();
         assert_eq!(receiver.try_recv().ok(), None);
         let health = setup.consumer.state().health.clone();
         let description = health[0].description.as_deref().unwrap_or_default();
@@ -1851,8 +1737,7 @@ pub mod test {
         assert_eq!(millis(u32::MAX), 20000);
     }
 
-    /// An object whose first fetch fails is fetched again after a short wait, and its rows
-    /// arrive.
+    /// An object whose first fetch fails is fetched again, and its rows arrive.
     #[engine_test]
     pub fn get_object_retry(engine: &dyn ConnectorTestEngine) {
         let mut mock = MockS3Client::default();
@@ -1870,18 +1755,17 @@ pub mod test {
             .times(1)
             .in_sequence(&mut sequence)
             .returning(|_, _, _, _| Ok(object("1\n2\n")));
-        // The first retry waits 100 ms, far less than the time that `check` gives the rows.
         check(engine, MULTI_KEY_CONFIG, mock, 1..3);
     }
 
     /// A listing that the store refuses is a fatal error at once.
     #[engine_test]
     pub fn list_object_access_denied(engine: &dyn ConnectorTestEngine) {
-        check_permanent_listing_error(
-            engine,
-            || service_error(403, coded("AccessDenied")),
-            "AccessDenied",
-        );
+        let (message, listings) = listing_failure(engine, 1, Arc::default(), |_| {
+            service_error(403, coded("AccessDenied"))
+        });
+        assert!(message.contains("AccessDenied"), "{message}");
+        assert_eq!(listings, 1, "the listing was retried");
     }
 
     /// [`MULTI_KEY_CONFIG`] that retries `max_retries` times.
@@ -1951,21 +1835,17 @@ pub mod test {
         mock.expect_get_object()
             .with(eq("test-bucket"), eq("obj2"), eq(0), eq(&None))
             .return_once(|_, _, _, _| Ok(object("2\n")));
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (on_error, receiver) = error_channel();
         let setup = setup(
             engine,
             &one_retry_config(),
             mock,
-            Box::new(move |fatal, error| {
-                let _ = sender.send((fatal, format!("{error}")));
-            }),
+            on_error,
             false,
             Arc::default(),
         );
         setup.reader.extend();
-        let updates = wait_for_rows_within(setup.collection.as_ref(), 2, ROWS_TIMEOUT_MS, || {
-            setup.reader.queue(false)
-        });
+        let updates = wait_for_rows(setup.collection.as_ref(), 2, || setup.reader.queue(false));
         assert!(updates.weights().iter().all(|weight| *weight == 1));
         assert_eq!(updates.zset().unwrap(), rows(1..3).zset().unwrap());
         assert_eq!(receiver.try_recv().ok(), None);
@@ -2033,64 +1913,30 @@ pub mod test {
             Arc::default(),
         );
         setup.reader.extend();
-        let updates = wait_for_rows_within(setup.collection.as_ref(), 2, ROWS_TIMEOUT_MS, || {
-            setup.reader.queue(false)
-        });
+        let updates = wait_for_rows(setup.collection.as_ref(), 2, || setup.reader.queue(false));
         assert_eq!(updates.zset().unwrap(), rows(1..3).zset().unwrap());
         assert_eq!(receiver.try_recv().ok(), None);
     }
 
-    /// A permanent error on a retry is fatal at once, and the connector does not report end of
-    /// input.
+    /// A permanent error on a retry is fatal at once.
     #[engine_test]
     pub fn list_object_transient_then_permanent(engine: &dyn ConnectorTestEngine) {
-        let mut mock = MockS3Client::default();
-        let calls = Arc::new(AtomicUsize::new(0));
-        mock.expect_get_object_keys()
-            .with(eq("test-bucket"), eq(""), eq(&None), eq(&None))
-            .returning({
-                let calls = calls.clone();
-                move |_, _, _, _| match calls.fetch_add(1, Ordering::Relaxed) {
-                    0 => Err(timeout()),
-                    _ => Err(service_error(
-                        403,
-                        ListObjectsV2Error::generic(
-                            ErrorMetadata::builder()
-                                .code("AccessDenied")
-                                .message("Access Denied")
-                                .build(),
-                        ),
-                    )),
-                }
-            });
-        let (on_error, receiver) = error_channel();
-        let setup = setup(
-            engine,
-            &retry_config(3),
-            mock,
-            on_error,
-            false,
-            Arc::default(),
-        );
-        setup.reader.extend();
-        let (fatal, message) = receiver
-            .recv_timeout(ERROR_TIMEOUT)
-            .expect("the connector reports no error for a failed listing");
-        assert!(fatal, "the listing error is not fatal: {message}");
+        let (message, listings) = listing_failure(engine, 3, Arc::default(), |listing| {
+            if listing == 0 {
+                return timeout();
+            }
+            let access_denied = ErrorMetadata::builder()
+                .code("AccessDenied")
+                .message("Access Denied")
+                .build();
+            service_error(403, ListObjectsV2Error::generic(access_denied))
+        });
         // One line, with the status and the code, and without the raw response.
         assert_eq!(
             message,
             "error retrieving object list: HTTP 403 AccessDenied: Access Denied"
         );
-        assert_eq!(
-            calls.load(Ordering::Relaxed),
-            2,
-            "the permanent error was retried"
-        );
-
-        // Give the connector time to report end of input, which it must not do.
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(!setup.consumer.state().eoi);
+        assert_eq!(listings, 2, "the permanent error was retried");
     }
 
     /// A connector that resumes from a checkpoint lists after the last object that it finished.
@@ -2141,43 +1987,18 @@ pub mod test {
             Some(resume),
         );
         setup.reader.extend();
-        let updates = wait_for_rows_within(setup.collection.as_ref(), 1, ROWS_TIMEOUT_MS, || {
-            setup.reader.queue(false)
-        });
+        let updates = wait_for_rows(setup.collection.as_ref(), 1, || setup.reader.queue(false));
         assert_eq!(updates.zset().unwrap(), rows(1..2).zset().unwrap());
         assert_eq!(receiver.try_recv().ok(), None);
     }
 
-    /// A listing that still fails after its retries is a fatal error, and the connector does not
-    /// report end of input, because it did not read every object.
+    /// A listing that still fails after its retries is a fatal error.
     #[engine_test]
     pub fn list_object_retries_exhausted(engine: &dyn ConnectorTestEngine) {
-        let mut mock = MockS3Client::default();
-        mock.expect_get_object_keys()
-            .with(eq("test-bucket"), eq(""), eq(&None), eq(&None))
-            .times(2)
-            .returning(|_, _, _, _| Err(anyhow!("connection reset")));
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let setup = setup(
-            engine,
-            &one_retry_config(),
-            mock,
-            Box::new(move |fatal, error| {
-                let _ = sender.send((fatal, format!("{error}")));
-            }),
-            false,
-            Arc::default(),
-        );
-        setup.reader.extend();
-        let (fatal, error) = receiver
-            .recv_timeout(ERROR_TIMEOUT)
-            .expect("the connector reports no error for a failed listing");
-        assert!(fatal, "the listing error is not fatal: {error}");
-        assert!(error.contains("connection reset"), "{error}");
-
-        // Give the connector time to report end of input, as it did before the fix.
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(!setup.consumer.state().eoi);
+        let (message, listings) =
+            listing_failure(engine, 1, Arc::default(), |_| anyhow!("connection reset"));
+        assert!(message.contains("connection reset"), "{message}");
+        assert_eq!(listings, 2);
     }
 
     /// An object that fails to read is skipped, and the next object still arrives.

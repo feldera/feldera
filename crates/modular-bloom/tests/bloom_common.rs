@@ -3,7 +3,6 @@
 //! Every generator here is deterministic. A filter test that samples randomly
 //! reports a different false positive rate on every run, which turns a real
 //! accuracy regression into "that test is flaky".
-
 #![allow(dead_code)]
 
 use feldera_modular_bloom::{ModularBloomFilter, ModularBloomFilterBuilder, ModuleLayout};

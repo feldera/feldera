@@ -73,13 +73,13 @@ describe('refreshConceptualHqDeviceId', () => {
         seen.push(conceptualHq.deviceId)
       })
     })
-    await vi.waitFor(() => expect(seen).toEqual(['']))
+    await expect.poll(() => seen).toEqual([''])
 
     loaderReports('late-loader')
     refreshConceptualHqDeviceId()
 
     // A plain (non-state) variable would leave the effect asleep here.
-    await vi.waitFor(() => expect(seen).toEqual(['', 'late-loader']))
+    await expect.poll(() => seen).toEqual(['', 'late-loader'])
 
     stop()
   })

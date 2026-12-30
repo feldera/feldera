@@ -1,6 +1,6 @@
 """Build a UC-Uniform-over-Iceberg-shaped Delta table fixture with pyarrow.
 
-``tests.utils.ensure_delta_spark_fixture`` runs this as a subprocess
+``tests.delta_spark`` runs this as a subprocess
 (``uv run --with pyarrow python uniform_iceberg.py <output_dir>``). Unlike the
 column-mapping fixture, this one cannot be written by Delta Spark: it reproduces
 what a *native Iceberg writer* (Flink / pyiceberg, exposed as Delta by Unity

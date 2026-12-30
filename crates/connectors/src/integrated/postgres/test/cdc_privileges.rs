@@ -11,11 +11,11 @@ use crate::{
     Controller,
     integrated::postgres::test::{
         cdc_tests::{
-            CdcTestTable, build_simple_cdc_test_circuit, cdc_connector_url, read_output_json,
-            wait_for_etl_sync_completed, wait_for_slots_released,
+            CdcTestTable, build_simple_cdc_test_circuit, cdc_connector_url, cdc_reader_config,
+            read_output_json, wait_for_etl_sync_completed, wait_for_slots_released,
         },
         pg::pg_connect,
-        unique_pg_name,
+        unique_pg_name, wait_without_error,
     },
     test::{
         engine_test,
@@ -212,11 +212,7 @@ impl Drop for Database {
 }
 
 fn config(url: &str, table: &CdcTestTable, migrations: Option<bool>) -> serde_json::Value {
-    let mut config = json!({
-        "uri": url,
-        "publication": table.publication_name,
-        "source_table": format!("public.{}", table.table_name),
-    });
+    let mut config = cdc_reader_config(url, &table.publication_name, &table.qualified_name());
     if let Some(enabled) = migrations {
         config["run_source_migrations"] = json!(enabled);
     }
@@ -243,22 +239,16 @@ impl Run {
     }
 
     fn wait_row(&self, operation: &str, id: i64, text: Option<&str>) {
-        wait(
+        wait_without_error(
+            &format!("the {operation} of row {id}"),
+            &self.errors,
             || {
-                !self.errors.is_empty()
-                    || read_output_json(self.output.path()).iter().any(|row| {
-                        row.get(operation).is_some_and(|row| {
-                            row["id"] == id && text.is_none_or(|text| row["s"] == text)
-                        })
+                read_output_json(self.output.path()).iter().any(|row| {
+                    row.get(operation).is_some_and(|row| {
+                        row["id"] == id && text.is_none_or(|text| row["s"] == text)
                     })
+                })
             },
-            60_000,
-        )
-        .expect("timed out waiting for CDC row");
-        assert!(
-            self.errors.is_empty(),
-            "CDC error: {:?}",
-            self.errors.try_recv()
         );
     }
 
@@ -284,6 +274,20 @@ impl Drop for Run {
             let _ = controller.stop();
         }
     }
+}
+
+/// The one slot of the database that a connector resumes from. etl can still have the slot of a
+/// copy that has ended.
+fn apply_slot(table: &mut CdcTestTable) -> String {
+    table
+        .client
+        .query_one(
+            "SELECT slot_name::text FROM pg_replication_slots
+             WHERE database = current_database() AND slot_name LIKE 'supabase_etl_apply_%'",
+            &[],
+        )
+        .unwrap()
+        .get(0)
 }
 
 fn startup_error(engine: &dyn PipelineTestEngine, config: serde_json::Value) -> String {
@@ -386,11 +390,10 @@ pub fn snapshot_stream_restart_and_ddl(engine: &dyn PipelineTestEngine) {
     db.assert_trigger(&mut table.client);
     run.stop(&mut table);
 
-    let slots = table.client.query(
-        "SELECT slot_name::text FROM pg_replication_slots WHERE database = current_database() ORDER BY slot_name", &[],
-    ).unwrap().iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>();
-    assert!(!slots.is_empty());
+    let slot = apply_slot(&mut table);
     let run = Run::new(engine, config(&db.runtime_url, &table, Some(false)));
+    // A copy that etl started again ends before the next row is streamed.
+    wait_for_etl_sync_completed(&mut table);
     table.execute(&format!(
         "INSERT INTO {} (id, b, s) VALUES (4, true, 'restart')",
         table.table_name
@@ -402,10 +405,7 @@ pub fn snapshot_stream_restart_and_ddl(engine: &dyn PipelineTestEngine) {
             .any(|r| r["insert"]["id"] == 1),
         "restart repeated the initial snapshot"
     );
-    let resumed_slots = table.client.query(
-        "SELECT slot_name::text FROM pg_replication_slots WHERE database = current_database() ORDER BY slot_name", &[],
-    ).unwrap().iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>();
-    assert_eq!(slots, resumed_slots);
+    assert_eq!(slot, apply_slot(&mut table));
 
     // An incompatible change still becomes a connector error with migrations off.
     table
@@ -421,7 +421,10 @@ pub fn snapshot_stream_restart_and_ddl(engine: &dyn PipelineTestEngine) {
         "INSERT INTO {} (id, b) VALUES (5, true)",
         table.table_name,
     ));
-    wait(|| !run.errors.is_empty(), 60_000).expect("missing required column was not reported");
+    wait("the report of the missing column", || {
+        !run.errors.is_empty()
+    })
+    .unwrap();
     let error = run.errors.try_recv().unwrap();
     assert!(
         error.contains("missing required Feldera columns")
@@ -445,11 +448,11 @@ pub fn switch_credentials_resumes(engine: &dyn PipelineTestEngine) {
     ));
     run.wait_row("insert", 2, None);
     run.stop(&mut table);
-    let slot = table.client.query_one(
-        "SELECT slot_name::text FROM pg_replication_slots WHERE database = current_database() AND slot_name LIKE 'supabase_etl_apply_%'", &[],
-    ).unwrap().get::<_, String>(0);
+    let slot = apply_slot(&mut table);
 
     let run = Run::new(engine, config(&db.runtime_url, &table, Some(false)));
+    // A copy that etl started again ends before the next row is streamed.
+    wait_for_etl_sync_completed(&mut table);
     table.execute(&format!(
         "INSERT INTO {} VALUES (3, true, 30, 'after_switch')",
         table.table_name
@@ -577,7 +580,7 @@ pub fn missing_setup_errors(engine: &dyn PipelineTestEngine) {
                 .replace("{role}", &db.role),
         );
         let run = Run::new(engine, config(&db.runtime_url, &source, Some(false)));
-        wait(|| !run.errors.is_empty(), 60_000).expect("copy failure was not reported");
+        wait("the report of the failed copy", || !run.errors.is_empty()).unwrap();
         let error = run.errors.try_recv().unwrap();
         assert!(
             error.contains(&object.replace("{table}", &source.table_name))
@@ -681,6 +684,8 @@ pub fn documented_recipe(engine: &dyn PipelineTestEngine) {
     // Step 3: the runtime role resumes the bootstrap pipeline with the source
     // migrations off. Streamed writes and DDL through the trigger go through.
     let run = Run::new(engine, config(&db.runtime_url, &table, Some(false)));
+    // A copy that etl started again ends before the next row is streamed.
+    wait_for_etl_sync_completed(&mut table);
     table.execute(&format!(
         "INSERT INTO {} VALUES (2, false, 20, 'stream')",
         table.table_name

@@ -6,29 +6,22 @@ import {
   killPipelineAndWaitForStopped,
   startPipelineAndWaitForRunning,
   TEST_COMPILATION_PROFILE,
+  uniquePipelineName,
   waitForCompilation,
   waitForPipeline
 } from '#lib/services/testPipelineHelpers.ts'
 
-// The status chip follows `usePipelineList`, which polls every 2 s, so the DOM
-// trails the API by up to one poll plus request latency.
-const STATUS_CHIP_TIMEOUT_MS = 6_000
-
-const PREFIX = `test-name-tooltip-${Date.now()}`
-const PIPELINE_NAME = `${PREFIX}`
+const PIPELINE_NAME = uniquePipelineName('test-name-tooltip')
 
 test.describe('Pipeline name edit tooltip', () => {
-  test.setTimeout(120_000)
-
-  test.beforeAll(async ({}, testInfo) => {
-    testInfo.setTimeout(60_000)
+  test.beforeAll(async () => {
     await putPipeline(PIPELINE_NAME, {
       name: PIPELINE_NAME,
       description: 'E2E test pipeline for name-edit tooltip',
       program_code: 'create view v as (select 1)',
       program_config: { profile: TEST_COMPILATION_PROFILE }
     })
-    await waitForPipeline(PIPELINE_NAME, (p) => p.status === 'Stopped', 60_000)
+    await waitForPipeline(PIPELINE_NAME, (p) => p.status === 'Stopped')
   })
 
   test.afterAll(async () => {
@@ -52,6 +45,12 @@ test.describe('Pipeline name edit tooltip', () => {
       await page.mouse.move(0, 0)
       await pipelineNameTrigger.hover()
     }
+    // The page re-renders on each poll of the pipeline, which can close the tooltip, so hover again.
+    const expectTooltipOnHover = (text: string) =>
+      expect(async () => {
+        await hoverPipelineName()
+        await expect(page.getByText(text)).toBeVisible({ timeout: 5_000 })
+      }).toPass()
 
     // Stopped: edit is enabled, no tooltip on hover.
     await expect(editButton).not.toBeDisabled()
@@ -62,33 +61,27 @@ test.describe('Pipeline name edit tooltip', () => {
     await expect(page.getByText("Cannot edit the deleted pipeline's name")).not.toBeVisible()
 
     // Start the pipeline and wait for Running.
-    await waitForCompilation(PIPELINE_NAME, 60_000)
-    await startPipelineAndWaitForRunning(PIPELINE_NAME, 60_000)
-    await expect(statusChip).toHaveText(/running/i, { timeout: STATUS_CHIP_TIMEOUT_MS })
+    await waitForCompilation(PIPELINE_NAME)
+    await startPipelineAndWaitForRunning(PIPELINE_NAME)
+    await expect(statusChip).toHaveText(/running/i)
 
     // Running: edit is disabled, "running" tooltip appears on hover.
     await expect(editButton).toBeDisabled()
-    await hoverPipelineName()
-    await expect(page.getByText("Cannot edit the pipeline's name while it's running")).toBeVisible({
-      timeout: 5_000
-    })
+    await expectTooltipOnHover("Cannot edit the pipeline's name while it's running")
 
     // Kill the pipeline and wait for Stopped.
     await killPipelineAndWaitForStopped(PIPELINE_NAME)
-    await expect(statusChip).not.toHaveText(/running/i, { timeout: STATUS_CHIP_TIMEOUT_MS })
+    await expect(statusChip).not.toHaveText(/running/i)
 
     // Delete the pipeline out-of-band (simulates another tab / API client).
     // The server refuses a delete until storage is cleared, so clear it first.
     await clearAndDeletePipeline(PIPELINE_NAME)
 
     // Wait for the page to enter the frozen "Deleted" state.
-    await expect(statusChip).toHaveText(/deleted/i, { timeout: 10_000 })
+    await expect(statusChip).toHaveText(/deleted/i)
 
     // Deleted: edit is disabled, "deleted" tooltip appears on hover.
     await expect(editButton).toBeDisabled()
-    await hoverPipelineName()
-    await expect(page.getByText("Cannot edit the deleted pipeline's name")).toBeVisible({
-      timeout: 5_000
-    })
+    await expectTooltipOnHover("Cannot edit the deleted pipeline's name")
   })
 })

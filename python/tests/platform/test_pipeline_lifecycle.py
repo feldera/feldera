@@ -1,11 +1,10 @@
 from feldera.enums import PipelineStatus, ProgramStatus, StorageStatus
 from feldera.rest.errors import FelderaAPIError
-import time
 import pytest
 from http import HTTPStatus
 from feldera import PipelineBuilder, Pipeline
 from feldera.runtime_config import RuntimeConfig
-from feldera.enums import BootstrapPolicy
+from feldera.enums import BootstrapPolicy, FaultToleranceModel
 from tests import TEST_CLIENT
 from .helper import (
     STORAGE_CLASS,
@@ -22,6 +21,7 @@ from .helper import (
     get_pipeline,
     start_pipeline,
     start_pipeline_as_paused,
+    start_up_to,
     pause_pipeline,
     resume_pipeline,
     stop_pipeline,
@@ -40,14 +40,9 @@ from feldera.testutils import (
 )
 
 
-def _wait_for_stopped_with_error(name: str, timeout_s: float = 90.0):
+def _wait_for_stopped_with_error(name: str):
     pipeline = Pipeline.get(name, TEST_CLIENT)
-    wait_for_condition(
-        "become stopped",
-        lambda: pipeline.status() == PipelineStatus.STOPPED,
-        timeout_s=timeout_s,
-        poll_interval_s=0.5,
-    )
+    pipeline.wait_for_status(PipelineStatus.STOPPED)
     error = pipeline.deployment_error()
     if error is None:
         raise AssertionError("pipeline did stop but not with an error as expected")
@@ -64,6 +59,22 @@ def _ingress(name: str, table: str, body: str):
     return r
 
 
+def _ingest(name: str, table: str, body: str):
+    """Ingest `body`, which must succeed, and wait until it is processed."""
+    r = _ingress(name, table, body)
+    assert r.status_code == HTTPStatus.OK, r.text
+    TEST_CLIENT.wait_for_token(name, r.json()["token"])
+
+
+# A start without a bootstrap goes through these statuses, in this order.
+START_PHASES = [
+    PipelineStatus.STOPPED,
+    PipelineStatus.PROVISIONING,
+    PipelineStatus.INITIALIZING,
+    PipelineStatus.RUNNING,
+]
+
+
 @gen_pipeline_name
 def test_deploy_pipeline(pipeline_name):
     """
@@ -78,8 +89,8 @@ def test_deploy_pipeline(pipeline_name):
 
     start_pipeline(pipeline_name)
     wait_for_pipeline_reachable(pipeline_name)
-    assert _ingress(pipeline_name, "t1", "1\n2\n3\n").status_code == HTTPStatus.OK
-    assert _ingress(pipeline_name, "t1", "4\r\n5\r\n6").status_code == HTTPStatus.OK
+    _ingest(pipeline_name, "t1", "1\n2\n3\n")
+    _ingest(pipeline_name, "t1", "4\r\n5\r\n6")
 
     pause_pipeline(pipeline_name)
     got = adhoc_query_json(pipeline_name, "select * from t1 order by c1")
@@ -155,8 +166,6 @@ def test_pipeline_start_without_compiling(pipeline_name):
             pipeline.program_status()
             not in (ProgramStatus.Pending, ProgramStatus.CompilingSql)
         ),
-        timeout_s=1800.0,
-        poll_interval_s=1.0,
     )
 
     start_pipeline(pipeline_name, wait=False)
@@ -165,11 +174,16 @@ def test_pipeline_start_without_compiling(pipeline_name):
 @gen_pipeline_name
 def test_pipeline_deleted_during_program_compilation(pipeline_name):
     """
-    Delete pipeline at various intervals during compilation; ensure no server failure
+    Delete pipeline in each phase of its compilation; ensure no server failure
     and later we can still compile a simple program.
     """
-    delays = [0, 0.5, 1.0, 1.5, 2.0]
-    for idx, delay in enumerate(delays):
+    phases = [
+        ProgramStatus.Pending,
+        ProgramStatus.CompilingSql,
+        ProgramStatus.SqlCompiled,
+        ProgramStatus.CompilingRust,
+    ]
+    for idx, phase in enumerate(phases):
         name = f"{pipeline_name}_{idx}"
         cleanup_pipeline(name)
         r = post_json(
@@ -180,7 +194,13 @@ def test_pipeline_deleted_during_program_compilation(pipeline_name):
             },
         )
         assert r.status_code == HTTPStatus.CREATED
-        time.sleep(delay)
+        pipeline = Pipeline.get(name, TEST_CLIENT)
+        # A phase can pass between two polls, so a later one will do.
+        wait_for_condition(
+            f"the compilation reaches {phase}",
+            lambda: pipeline.program_status().value >= phase.value,
+            poll_interval_s=0.1,
+        )
         dr = delete_pipeline(name)
         assert dr.status_code == HTTPStatus.OK, dr.text
 
@@ -197,15 +217,14 @@ def test_pipeline_deleted_during_program_compilation(pipeline_name):
 @gen_pipeline_name
 def test_pipeline_stop_with_force_after_start(pipeline_name):
     """
-    Start and then force stop after varying short delays.
+    Force stop in each phase of a start.
     """
     pipeline = PipelineBuilder(
         TEST_CLIENT, pipeline_name, "CREATE TABLE t1(c1 INTEGER);"
     ).create_or_replace()
 
-    for delay_sec in [0, 0.1, 0.5, 1, 3, 10, 20]:
-        pipeline.start(wait=False)
-        time.sleep(delay_sec)
+    for phase in START_PHASES:
+        start_up_to(pipeline, phase)
         pipeline.stop(force=True)
         pipeline.start(wait=False)
         pipeline.stop(force=True)
@@ -259,15 +278,14 @@ def test_pipeline_stop_with_force(pipeline_name):
 @gen_pipeline_name
 def test_pipeline_stop_without_force_after_start(pipeline_name):
     """
-    Start and then stop after varying short delays.
+    Stop in each phase of a start.
     """
     pipeline = PipelineBuilder(
         TEST_CLIENT, pipeline_name, "CREATE TABLE t1(c1 INTEGER);"
     ).create_or_replace()
 
-    for delay_sec in [0, 0.1, 0.5, 1, 3, 10, 20]:
-        pipeline.start(wait=False)
-        time.sleep(delay_sec)
+    for phase in START_PHASES:
+        start_up_to(pipeline, phase)
         pipeline.stop(force=False)
         pipeline.start(wait=False)
         pipeline.stop(force=False)
@@ -633,7 +651,10 @@ def test_pipeline_storage_details_checkpoints(pipeline_name):
     );
     """,
         runtime_config=RuntimeConfig(
-            hosts=FELDERA_TEST_NUM_HOSTS, workers=FELDERA_TEST_NUM_WORKERS
+            hosts=FELDERA_TEST_NUM_HOSTS,
+            workers=FELDERA_TEST_NUM_WORKERS,
+            # Without an interval, so there are only the checkpoints that the test makes.
+            fault_tolerance_model=FaultToleranceModel.AtLeastOnce,
         ),
     ).create_or_replace()
 
@@ -654,26 +675,28 @@ def test_pipeline_storage_details_checkpoints(pipeline_name):
     # Explicitly perform a checkpoint
     pipeline.checkpoint(wait=True)
 
-    # Check one checkpoint was created
+    def listed_checkpoints() -> list:
+        return pipeline.storage_status_details()["checkpoints"]
+
+    # The manager lists the checkpoint once it has polled the pipeline.
+    [first] = wait_for_condition("the manager lists a checkpoint", listed_checkpoints)
     assert pipeline.storage_status() == StorageStatus.INUSE
-    time.sleep(20)
-    details = pipeline.storage_status_details()
-    assert len(details["checkpoints"]) == 1
-    first = details["checkpoints"][0]
 
     # Explicitly perform another checkpoint
     pipeline.checkpoint(wait=True)
 
     # Check another checkpoint was made.  A single host keeps only the newest
     # checkpoint.  A multihost pipeline can also keep the one before it.
+    wait_for_condition(
+        "the manager lists the second checkpoint",
+        lambda: listed_checkpoints()[-1] != first,
+    )
     assert pipeline.storage_status() == StorageStatus.INUSE
-    time.sleep(20)
     details = pipeline.storage_status_details()
     # Show the full list, in order, if an assertion fails.
     listing = f"first={first}\ncheckpoints={details['checkpoints']}"
     print(listing)
     assert 1 <= len(details["checkpoints"]) <= 2, listing
-    assert details["checkpoints"][-1] != first, listing
 
     # After stopping, the details should still be available
     pipeline.stop(force=True)
@@ -697,33 +720,34 @@ def test_pipeline_storage_details_checkpoints(pipeline_name):
 @gen_pipeline_name
 def test_refresh_version_due_to_status_changes(pipeline_name):
     """
-    The `refresh_version` should only be sparingly incremented over the lifetime of a pipeline.
-    The refresh versions in this test are approximate as resources, runtime and storage status
-    details can be updated over time during deployment.
+    The `refresh_version` must grow only when something about the pipeline changes, so
+    it settles once the pipeline runs, and each step of the lifecycle adds only a few.
     """
+
+    def refresh_version() -> int:
+        return TEST_CLIENT.http.get(f"/pipelines/{pipeline_name}?selector=status")[
+            "refresh_version"
+        ]
+
     pipeline = PipelineBuilder(TEST_CLIENT, pipeline_name, "").create_or_replace()
-    assert (
-        TEST_CLIENT.http.get(f"/pipelines/{pipeline_name}?selector=status")[
-            "refresh_version"
-        ]
-        == 1 + compilation_refreshes()
-    )
+    assert refresh_version() == 1 + compilation_refreshes()
     pipeline.start()
-    time.sleep(30.0)
-    assert (
-        TEST_CLIENT.http.get(f"/pipelines/{pipeline_name}?selector=status")[
-            "refresh_version"
-        ]
-        <= 15
+
+    # The runner polls the pipeline every 2.5 s. If it wrote on each poll, no two
+    # versions that are two polls apart would be equal.
+    versions = []
+
+    def version_settled() -> bool:
+        versions.append(refresh_version())
+        return len(versions) > 1 and versions[-1] == versions[-2]
+
+    wait_for_condition(
+        "the refresh version settles", version_settled, poll_interval_s=6.0
     )
+
     pipeline.stop(force=True)
     pipeline.clear_storage()
-    assert (
-        TEST_CLIENT.http.get(f"/pipelines/{pipeline_name}?selector=status")[
-            "refresh_version"
-        ]
-        <= 25
-    )
+    assert refresh_version() <= versions[-1] + 10
 
 
 def helper_test_restricted_runtime_config_edit(
@@ -943,7 +967,8 @@ def test_deployment_resources(pipeline_name):
     assert after["deployment_config"]["resources"]["cpu_cores_min"] == 0.25
     assert after["runtime_config"] == before["runtime_config"]
     assert after["version"] == before["version"]
-    assert after["refresh_version"] == before["refresh_version"] + 1
+    # The runner also refreshes the pipeline when it writes the new resources.
+    assert after["refresh_version"] > before["refresh_version"]
 
     # PUT accepts the deployment config only unchanged. While running, a PUT is
     # also refused when the platform version differs, as any PUT then changes it.
@@ -1057,43 +1082,30 @@ def test_connector_stats_errors_count(pipeline_name):
     ).create_or_replace()
     pipeline.start()
     wait_for_pipeline_reachable(pipeline_name)
-    assert _ingress(pipeline_name, "t1", "1\n2\n3\n").status_code == HTTPStatus.OK
+    _ingest(pipeline_name, "t1", "1\n2\n3\n")
     assert (
         _ingress(pipeline_name, "t1", "a\nb\nc\nd\n").status_code
         == HTTPStatus.BAD_REQUEST
     )
-    assert _ingress(pipeline_name, "t1", "4\n5\n6\n").status_code == HTTPStatus.OK
+    _ingest(pipeline_name, "t1", "4\n5\n6\n")
 
-    # The pipeline itself must count the errors right away.
-    start_s = time.monotonic()
-    while True:
+    def pipeline_counts_all_errors() -> bool:
         num_errors = sum(
             endpoint.metrics.num_parse_errors for endpoint in pipeline.stats().inputs
         )
-        if num_errors == 4:
-            break
-        elif time.monotonic() - start_s >= 30.0 or num_errors > 4:
-            raise ValueError(
-                f"Pipeline /stats: number of parse errors is not 4 but {num_errors}"
-            )
-        time.sleep(0.5)
+        assert num_errors <= 4
+        return num_errors == 4
 
-    # The manager copy lags: the runner polls every 2.5s and writes details at
-    # most every 10s (`DETAILS_UPDATE_MIN_INTERVAL`), so about 12.5s at most.
-    # The deadline allows for a busy CI instance.
-    start_s = time.monotonic()
-    while True:
-        num_errors = pipeline.deployment_runtime_status_details()["connector_stats"][
-            "num_errors"
-        ]
-        if num_errors == 4:
-            break
-        elif time.monotonic() - start_s >= 90.0 or num_errors > 4:
-            raise ValueError(
-                f"Manager connector_stats: number of errors is not 4 but"
-                f" {num_errors} after {time.monotonic() - start_s:.1f}s"
-            )
-        time.sleep(0.5)
+    def manager_counts_all_errors() -> bool:
+        # Without `connector_stats` if the last probe of the pipeline timed out.
+        details = pipeline.deployment_runtime_status_details() or {}
+        num_errors = details.get("connector_stats", {}).get("num_errors", 0)
+        assert num_errors <= 4
+        return num_errors == 4
+
+    wait_for_condition("/stats counts 4 parse errors", pipeline_counts_all_errors)
+    # The manager polls the pipeline, and stores the details at most every 10 s.
+    wait_for_condition("the manager counts 4 errors", manager_counts_all_errors)
     assert pipeline.stats().global_metrics.total_completed_records == 6
     assert (
         TEST_CLIENT.http.get(

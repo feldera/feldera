@@ -2,6 +2,7 @@
 //! a service answers.
 
 use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -147,11 +148,19 @@ fn url_endpoint(url: &str) -> Option<String> {
     Some(format!("{host}:{port}"))
 }
 
-/// Returns `true` if a server takes a TCP connection at `endpoint`, a `host:port`.
+/// Returns `true` if a server listens at `endpoint`, a `host:port`.
 fn answers(endpoint: &str) -> bool {
+    let connect = |address| TcpStream::connect_timeout(&address, PROBE_TIMEOUT);
     endpoint.to_socket_addrs().is_ok_and(|mut addresses| {
-        addresses.any(|address| TcpStream::connect_timeout(&address, PROBE_TIMEOUT).is_ok())
+        addresses.any(|address| shows_a_server(connect(address).map(drop)))
     })
+}
+
+/// Returns `false` if `connection`, the result of a TCP connect, shows that no server listens.
+///
+/// A connect that times out does not show it: a slow service is there, and its cases must run.
+fn shows_a_server(connection: std::io::Result<()>) -> bool {
+    connection.map_or_else(|error| error.kind() == ErrorKind::TimedOut, |()| true)
 }
 
 /// Returns `true` if a directory in `path`, a value of `PATH`, holds a file named `binary`.
@@ -167,18 +176,31 @@ mod tests {
     use std::net::TcpListener;
     use std::path::Path;
 
-    use super::{Service, answers, names_a_ca, on_path, url_endpoint, with_port};
+    use tokio::net::TcpSocket;
+
+    use super::{
+        ErrorKind, Service, answers, names_a_ca, on_path, shows_a_server, url_endpoint, with_port,
+    };
 
     /// A probe finds a server that listens, and no server where none listens.
     #[test]
     fn a_probe_finds_a_listening_server() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = listener.local_addr().unwrap().to_string();
-        assert!(answers(&endpoint));
-        drop(listener);
-        assert!(!answers(&endpoint));
+        assert!(answers(&listener.local_addr().unwrap().to_string()));
+
+        // A socket that is bound but does not listen keeps its port from other processes.
+        let silent = TcpSocket::new_v4().unwrap();
+        silent.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert!(!answers(&silent.local_addr().unwrap().to_string()));
         // An address without a port names no server.
         assert!(!answers("localhost"));
+    }
+
+    /// A service that takes longer than the probe waits counts as there.
+    #[test]
+    fn a_slow_service_is_present() {
+        assert!(shows_a_server(Err(ErrorKind::TimedOut.into())));
+        assert!(!shows_a_server(Err(ErrorKind::ConnectionRefused.into())));
     }
 
     /// A broker without a port gets the Kafka port, and a broker with one keeps it.

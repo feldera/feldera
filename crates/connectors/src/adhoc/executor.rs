@@ -377,7 +377,7 @@ mod tests {
         use datafusion::execution::memory_pool::FairSpillPool;
         use datafusion::execution::runtime_env::RuntimeEnvBuilder;
         use datafusion::prelude::{SessionConfig, SessionContext};
-        use std::time::Duration;
+        use feldera_adapterlib::test::completes;
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -409,11 +409,7 @@ mod tests {
                 .await
                 .unwrap();
             // Either outcome is correct; only a hang is not.
-            let result = tokio::time::timeout(Duration::from_secs(60), query.collect()).await;
-            assert!(
-                result.is_ok(),
-                "the query neither returned nor failed within 60s"
-            );
+            let _ = completes("the query to return or fail", query.collect()).await;
         });
     }
 

@@ -1,4 +1,3 @@
-import time
 import json
 from http import HTTPStatus
 from urllib.parse import quote_plus
@@ -16,6 +15,7 @@ from .helper import (
     start_pipeline_as_paused,
     stop_pipeline,
     connector_paused,
+    connector_stats,
     connector_action,
     wait_for_condition,
     gen_pipeline_name,
@@ -100,8 +100,6 @@ def test_checkpoint_enterprise(pipeline_name):
         wait_for_condition(
             f"checkpoint seq={seq} reaches success",
             checkpoint_seq_reached_success,
-            timeout_s=10.0,
-            poll_interval_s=0.2,
         )
 
 
@@ -233,8 +231,6 @@ def test_suspend_enterprise(pipeline_name):
     wait_for_condition(
         "1 record from c1",
         lambda: _adhoc_count(pipeline_name) == 1,
-        timeout_s=10.0,
-        poll_interval_s=1.0,
     )
 
     # Suspend (non-force) and resume pipeline
@@ -262,8 +258,6 @@ def test_suspend_enterprise(pipeline_name):
     wait_for_condition(
         "9 total records after c2/c3",
         lambda: _adhoc_count(pipeline_name) == 9,
-        timeout_s=15.0,
-        poll_interval_s=1.0,
     )
 
     # Suspend/resume again
@@ -276,27 +270,20 @@ def test_suspend_enterprise(pipeline_name):
     assert not connector_paused(pipeline_name, "t1", "c2")
     assert not connector_paused(pipeline_name, "t1", "c3")
 
-    # Ensure no new records arrive for a continuous 5s window.
-    final_count = _adhoc_count(pipeline_name)
-    stable_since = [None]
-
-    def no_new_records_for_5s():
-        now = time.monotonic()
-        current = _adhoc_count(pipeline_name)
-        if current == final_count:
-            if stable_since[0] is None:
-                stable_since[0] = now
-            return now - stable_since[0] >= 5.0
-        stable_since[0] = None
-        return False
-
-    wait_for_condition(
-        "no new records for 5s after all connectors reached EOI",
-        no_new_records_for_5s,
-        timeout_s=30.0,
-        poll_interval_s=1.0,
-    )
-    assert _adhoc_count(pipeline_name) == final_count, (
+    # No connector may send its rows again. At the end of its input it has sent all
+    # that it ever will, and the token covers all of that.
+    for connector in ["c1", "c2", "c3"]:
+        wait_for_condition(
+            f"{connector} reports the end of its input",
+            lambda: connector_stats(pipeline_name, "t1", connector)["metrics"][
+                "end_of_input"
+            ],
+        )
+        TEST_CLIENT.wait_for_token(
+            pipeline_name,
+            TEST_CLIENT.generate_completion_token(pipeline_name, "t1", connector),
+        )
+    assert _adhoc_count(pipeline_name) == 9, (
         "Received new records after all connectors reached EOI"
     )
 
@@ -355,8 +342,6 @@ def test_suspend_failure_enterprise(pipeline_name):
     wait_for_condition(
         "pipeline stopped after failed suspend",
         lambda: deployment()[0] == "Stopped",
-        timeout_s=60.0,
-        poll_interval_s=0.5,
     )
 
     # The failure must be recorded, not masked as a clean suspend. The old

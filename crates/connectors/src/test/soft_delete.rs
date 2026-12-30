@@ -24,7 +24,7 @@ use arrow::{
 use feldera_adapterlib::{
     catalog::RecordFormat,
     format::{InputBuffer, Parser},
-    test::{ConnectorTestEngine, TestCollection, Updates, default_timeout_ms, wait},
+    test::{ConnectorTestEngine, TestCollection, Updates, wait},
 };
 use feldera_types::{
     config::{FormatConfig, PipelineConfig},
@@ -455,7 +455,10 @@ pub fn controller_ingests_history(engine: &dyn PipelineTestEngine) {
         )
         .unwrap();
     controller.start();
-    wait(|| controller.pipeline_complete(), default_timeout_ms()).unwrap();
+    wait("the pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
     let contents = controller
         .execute_query_text_sync("select * from test_output1 order by id, is_delete nulls first")
         .unwrap();

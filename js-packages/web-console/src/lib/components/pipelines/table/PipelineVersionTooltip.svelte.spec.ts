@@ -20,9 +20,6 @@ vi.mock('#lib/compositions/pipelines/usePipelineList.svelte.ts', () => ({
 import PipelineVersionTooltip from './PipelineVersionTooltip.svelte'
 
 describe('PipelineVersionTooltip.svelte', () => {
-  // The screenshot can take longer while other test files run in the same browser.
-  const screenshotOptions = { timeout: 15_000 }
-
   beforeAll(async () => {
     await page.viewport(800, 600)
     document.documentElement.dataset.theme = 'feldera-modern-theme'
@@ -47,17 +44,22 @@ describe('PipelineVersionTooltip.svelte', () => {
   }
 
   afterEach(() => {
+    vi.useRealTimers()
     pipeline.status = 'Stopped'
   })
 
   it('closes the popover 2 seconds after a click on Update', async () => {
     const { button, props, rerender } = await openPopover()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     await button.click()
     // The click sets the new runtime version, so the version status becomes 'latest' at once.
     await rerender({ ...props, status: 'latest' })
-    await new Promise((resolve) => setTimeout(resolve, 1_000))
-    await expect.element(button).toBeVisible()
-    await expect.element(button, { timeout: 3_000 }).not.toBeInTheDocument()
+    await vi.advanceTimersByTimeAsync(1_999)
+    expect(button.element()).toBeVisible()
+    await vi.advanceTimersByTimeAsync(1)
+    // A poll advances fake timers, so only the real clock runs while the popover fades out.
+    vi.useRealTimers()
+    await expect.element(button).not.toBeInTheDocument()
   })
 
   it('centers the spinner vertically on the busy Update button', async () => {
@@ -73,6 +75,6 @@ describe('PipelineVersionTooltip.svelte', () => {
     ).toBeLessThan(1)
 
     const popover = page.elementLocator(button.element().closest('[popover]')!)
-    await expect.element(popover).toMatchScreenshot('update-busy', screenshotOptions)
+    await expect.element(popover).toMatchScreenshot('update-busy')
   })
 })

@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -30,7 +31,7 @@ def test_advance_clock_wait_normalizes_rfc3339_timezone(monkeypatch, settled):
     assert response["now"] == "2030-01-01T05:30:00+05:30"
 
 
-def test_datagen_wait_polls_connector_status(monkeypatch):
+def test_datagen_wait_polls_connector_status(monkeypatch, fake_clock):
     from tests.workloads import test_now
 
     statuses = iter([False, True])
@@ -40,5 +41,9 @@ def test_datagen_wait_polls_connector_status(monkeypatch):
             assert (table_name, connector_name) == ("t", "datagen")
             return SimpleNamespace(metrics=SimpleNamespace(end_of_input=next(statuses)))
 
-    monkeypatch.setattr(test_now.time, "sleep", lambda _: None)
-    test_now._wait_datagen_end_of_input(Pipeline(), timeout_s=1)
+        def stats(self):
+            return SimpleNamespace(global_metrics=mock.Mock())
+
+    monkeypatch.setattr("tests.wait.time", fake_clock)
+    test_now._wait_datagen_end_of_input(Pipeline())
+    assert next(statuses, None) is None, "the wait must poll until the end of the input"

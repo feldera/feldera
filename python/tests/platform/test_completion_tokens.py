@@ -15,6 +15,7 @@ from .helper import (
     start_pipeline,
     gen_pipeline_name,
     adhoc_query_json,
+    connector_stats,
     wait_for_condition,
     wait_for_pipeline_reachable,
 )
@@ -79,7 +80,7 @@ CREATE MATERIALIZED VIEW v1 AS SELECT * FROM t1;
             format="json",
             update_format="raw",
         )
-        TEST_CLIENT.wait_for_token(pipeline_name, token, timeout_s=30.0)
+        TEST_CLIENT.wait_for_token(pipeline_name, token)
         assert _count_for_value(pipeline_name, i) == 1, f"Value {i} expected count 1"
 
 
@@ -165,7 +166,7 @@ WITH (
             format="json",
             update_format="raw",
         )
-        TEST_CLIENT.wait_for_token(pipeline_name, token, timeout_s=30.0)
+        TEST_CLIENT.wait_for_token(pipeline_name, token)
         assert _count_for_value(pipeline_name, i) == 1
 
     # Start the datagen connector
@@ -176,11 +177,12 @@ WITH (
         ),
     )
     assert r.status_code == HTTPStatus.OK, (r.status_code, r.text)
+    # A token covers only what the connector has sent so far, so wait for its one row.
     wait_for_condition(
-        "datagen connector emits at least one row",
-        lambda: _count_for_value(pipeline_name, 0) >= 2,
-        timeout_s=10.0,
-        poll_interval_s=1.0,
+        "the datagen connector reports the end of its input",
+        lambda: connector_stats(pipeline_name, "t1", "datagen_connector")["metrics"][
+            "end_of_input"
+        ],
     )
 
     # Obtain a completion token for the datagen connector
@@ -193,7 +195,7 @@ WITH (
     token = r.json().get("token")
     assert token, f"Missing token in connector completion_token response: {r.text}"
 
-    TEST_CLIENT.wait_for_token(pipeline_name, token, timeout_s=30.0)
+    TEST_CLIENT.wait_for_token(pipeline_name, token)
 
     # Datagen (limit 1) produces c1=0 row; we inserted c1=0 already -> expected count becomes 2
     rows = adhoc_query_json(pipeline_name, "select count(*) as c from t1 where c1 = 0")

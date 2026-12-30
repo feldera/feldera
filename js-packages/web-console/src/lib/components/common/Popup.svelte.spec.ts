@@ -10,6 +10,7 @@
 import { flushSync } from 'svelte'
 import { afterEach, describe, expect, it } from 'vitest'
 import { render } from 'vitest-browser-svelte'
+import { nextTask } from '#lib/functions/vitest/eventLoop.ts'
 import PopupFixture from './PopupFixture.svelte'
 
 let mounted: { unmount: () => Promise<void> } | undefined
@@ -90,8 +91,8 @@ describe('Popup.svelte', () => {
 
     find('box-popup-content')!.click()
 
-    // The close runs on a timer, so give it the turn of the event loop it would use.
-    await new Promise((resolve) => setTimeout(resolve))
+    // The close runs on a timer without a delay.
+    await nextTask()
     expect(fixture.isOpen()).toBe(true)
     expect(find('box-popup-content')).toBeTruthy()
   })

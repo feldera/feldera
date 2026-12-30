@@ -28,24 +28,23 @@ and runs via ``uv run --with pyarrow``.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from feldera import PipelineBuilder
 from feldera.runtime_config import RuntimeConfig
 from feldera.testutils import FELDERA_TEST_NUM_HOSTS, FELDERA_TEST_NUM_WORKERS
 
 from tests import TEST_CLIENT
+from tests.delta_spark import DeltaSparkFixture
 from tests.platform.fixtures.uniform_iceberg import EXPECTED_ROWS, V1_ROWS
-from tests.utils import DeltaTestLocation, ensure_delta_spark_fixture
+from tests.utils import DeltaTestLocation
 
 TABLE = "t"
 CONNECTOR = "delta_in"
-# Bump to invalidate cached MinIO/local copies when the fixture definition changes.
-FIXTURE_VERSION = "v3"
-
-# pyarrow builder that writes the logical-name Parquet + hand-written _delta_log.
-# It runs in a subprocess (see ensure_delta_spark_fixture) with only pyarrow.
-_FIXTURE_BUILDER = Path(__file__).parent / "fixtures" / "uniform_iceberg.py"
+# The builder writes the logical-name Parquet and the _delta_log by hand, so it
+# needs pyarrow but no Spark.
+FIXTURE = DeltaSparkFixture(
+    "uniform_iceberg_id_v3", "uniform_iceberg.py", packages="pyarrow>=15"
+)
 
 
 # Replay the second commit only: v0 is the already-consumed baseline. A follow or
@@ -124,16 +123,8 @@ def _run_uniform_test(
     the test function, and parametrized cases sharing one name could collide
     under ``pytest -n``.
     """
-    loc = DeltaTestLocation.create(
-        pipeline_name,
-        mode=mode,
-        stable_subpath=f"uniform_iceberg_id_{FIXTURE_VERSION}",
-    )
+    loc = FIXTURE.location(mode)
     try:
-        ensure_delta_spark_fixture(
-            loc, _FIXTURE_BUILDER, delta_spark_spec="pyarrow>=15"
-        )
-
         pipeline = PipelineBuilder(
             TEST_CLIENT,
             pipeline_name,
@@ -145,7 +136,7 @@ def _run_uniform_test(
             ),
         ).create_or_replace()
         pipeline.start()
-        pipeline.wait_for_completion(force_stop=False, timeout_s=600)
+        pipeline.wait_for_completion()
 
         expected = sorted(
             (

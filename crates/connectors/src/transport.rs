@@ -357,7 +357,7 @@ mod tests {
     use feldera_adapterlib::catalog::StagedBuffers;
     use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
     use feldera_adapterlib::format::{InputBuffer, ParseError, Parser, Splitter};
-    use feldera_adapterlib::test::MockInputConsumer;
+    use feldera_adapterlib::test::{MockInputConsumer, recv};
     use feldera_types::program_schema::Relation;
 
     struct UnusedParser;
@@ -413,9 +413,7 @@ mod tests {
         })));
         let reader = open(Box::new(consumer), Box::new(UnusedParser)).unwrap();
         reader.extend();
-        receiver
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap()
+        recv("the error of the input", &receiver)
     }
 
     /// Opening a missing input file hides its configured path.

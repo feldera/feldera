@@ -32,6 +32,7 @@ pub mod avro;
 #[cfg(feature = "with-deltalake")]
 pub mod delta;
 mod harness;
+pub(crate) mod held_backfill;
 #[cfg(feature = "with-kafka")]
 pub mod kafka;
 #[cfg(test)]

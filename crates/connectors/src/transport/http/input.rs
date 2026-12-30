@@ -602,8 +602,9 @@ mod test {
     use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::future::Future;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{Receiver, channel};
     use std::task::Poll;
     use std::time::Duration;
 
@@ -612,6 +613,7 @@ mod test {
     use feldera_adapterlib::ConnectorMetadata;
     use feldera_adapterlib::catalog::StagedBuffers;
     use feldera_adapterlib::format::{InputBuffer, ParseError, Parser, Splitter};
+    use feldera_adapterlib::test::{async_wait, paused_now, recv};
     use feldera_sqllib::FlatVariant;
     use feldera_types::program_schema::Relation;
     use feldera_types::transport::http::HttpInputConfig;
@@ -620,7 +622,7 @@ mod test {
     use proptest::prelude::*;
     use serde_bytes::ByteBuf;
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-    use tokio::time::{Instant, sleep, timeout};
+    use tokio::time::{sleep, timeout};
 
     use super::{Data, HttpInputEndpoint, PausedLimits, REPLAY_GATES, RequestMetadata};
     use crate::format::{LineSplitter, SpongeSplitter};
@@ -758,7 +760,7 @@ mod test {
             metadata: serde_json::Value::Null,
             data: rmpv::Value::Nil,
         });
-        wait(|| endpoint.is_closed(), 10_000).expect("the endpoint never closed");
+        wait("the endpoint to close", || endpoint.is_closed()).unwrap();
     }
 
     /// Of two fields with one name, the last one counts, as in a JSON object.
@@ -819,18 +821,14 @@ mod test {
         }
     }
 
-    /// The errors that an endpoint reports, with whether each is fatal.
-    type Errors = Arc<Mutex<Vec<(bool, String)>>>;
-
     /// Opens an HTTP input endpoint named `name` and has it replay a request
     /// whose connector metadata it refuses.  Returns the reader and the errors
-    /// that the replay reports.
-    fn replay_refused_metadata(name: &str) -> (Box<dyn InputReader>, Errors) {
+    /// that the replay reports, with whether each is fatal.
+    fn replay_refused_metadata(name: &str) -> (Box<dyn InputReader>, Receiver<(bool, String)>) {
         let consumer = MockInputConsumer::new();
-        let errors = Arc::new(Mutex::new(Vec::new()));
-        consumer.on_error(Some(Box::new({
-            let errors = errors.clone();
-            move |fatal, error| errors.lock().unwrap().push((fatal, error.to_string()))
+        let (sender, errors) = channel();
+        consumer.on_error(Some(Box::new(move |fatal, error| {
+            sender.send((fatal, error.to_string())).unwrap()
         })));
         let endpoint = HttpInputEndpoint::new(HttpInputConfig {
             name: name.to_string(),
@@ -860,40 +858,23 @@ mod test {
     /// that replay from running.
     #[test]
     fn replay_gate_does_not_block_other_endpoints() {
-        let entered = Arc::new(AtomicBool::new(false));
-        let other_replayed = Arc::new(AtomicBool::new(false));
-        let other_errors = Arc::new(Mutex::new(None::<(Box<dyn InputReader>, Errors)>));
+        let (enter, entered) = channel();
+        let (release, released) = channel::<()>();
         REPLAY_GATES.lock().unwrap().insert(
             "gated-replay".into(),
-            Box::new({
-                let entered = entered.clone();
-                let other_replayed = other_replayed.clone();
-                let other_errors = other_errors.clone();
-                move || {
-                    entered.store(true, Ordering::Release);
-                    let replayed = wait(
-                        || {
-                            other_errors
-                                .lock()
-                                .unwrap()
-                                .as_ref()
-                                .is_some_and(|(_, errors)| !errors.lock().unwrap().is_empty())
-                        },
-                        10_000,
-                    );
-                    other_replayed.store(replayed.is_ok(), Ordering::Release);
-                }
+            Box::new(move || {
+                enter.send(()).unwrap();
+                // An error means that the test is over.
+                let _ = released.recv();
             }),
         );
         let (_gated_reader, gated_errors) = replay_refused_metadata("gated-replay");
-        wait(|| entered.load(Ordering::Acquire), 10_000).expect("the gate never ran");
-        *other_errors.lock().unwrap() = Some(replay_refused_metadata("other-replay"));
-        wait(|| !gated_errors.lock().unwrap().is_empty(), 20_000)
-            .expect("the gated replay never finished");
-        assert!(
-            other_replayed.load(Ordering::Acquire),
-            "the other endpoint could not replay while the gate waited"
-        );
+        recv("the start of the gate", &entered);
+        let (_other_reader, other_errors) = replay_refused_metadata("other-replay");
+        recv("the replay of the other endpoint", &other_errors);
+        assert!(gated_errors.try_recv().is_err(), "the gate did not wait");
+        drop(release);
+        recv("the gated replay", &gated_errors);
     }
 
     /// A replay of a journal that holds connector metadata this version refuses, as a journal
@@ -901,22 +882,17 @@ mod test {
     #[test]
     fn replay_of_refused_metadata_fails_the_endpoint() {
         let (reader, errors) = replay_refused_metadata("replay");
-
-        wait(|| !errors.lock().unwrap().is_empty(), 10_000).unwrap();
-
-        // The endpoint closes, so that the controller does not wait forever
-        // for the replay to finish.
-        wait(|| reader.is_closed(), 10_000).expect("the endpoint never closed");
-
-        let errors = errors.lock().unwrap();
-        let (fatal, error) = &errors[0];
-        assert!(*fatal, "{error}");
+        let (fatal, error) = recv("the error of the replay", &errors);
+        assert!(fatal, "{error}");
         assert!(
             error.starts_with(
                 "Cannot replay a journaled request: 'connector_metadata' holds a value"
             ),
             "{error}"
         );
+        // The endpoint closes, so that the controller does not wait forever
+        // for the replay to finish.
+        wait("the endpoint to close", || reader.is_closed()).unwrap();
     }
 
     /// A parser that counts the chunks that an endpoint pushes: one for each
@@ -1006,14 +982,13 @@ mod test {
     }
 
     /// Waits until `condition` holds.
-    async fn until(condition: impl Fn() -> bool) {
-        timeout(Duration::from_secs(600), async {
-            while !condition() {
-                sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("the condition never held");
+    async fn until(what: &str, condition: impl Fn() -> bool) {
+        async_wait(what, || async { condition() }).await.unwrap();
+    }
+
+    /// Lets `duration` pass on the paused clock.
+    async fn pass(duration: Duration) {
+        sleep(duration).await;
     }
 
     /// Waits for `request` to end. On the paused clock, a request that waits
@@ -1030,7 +1005,7 @@ mod test {
     async fn paused_endpoint_refuses_a_request_before_its_first_push() {
         let (endpoint, pushed) = open_counting("refuses");
 
-        let started = Instant::now();
+        let started = paused_now();
         let result = ended(endpoint.complete_request_within(
             stream::iter([line("1\n")]),
             false,
@@ -1044,7 +1019,7 @@ mod test {
             matches!(result, Err(PipelineError::IngressPaused { .. })),
             "{result:?}"
         );
-        let waited = started.elapsed();
+        let waited = paused_now() - started;
         assert!(
             waited >= LIMITS.max_wait && waited < LIMITS.max_wait + Duration::from_secs(1),
             "{waited:?}"
@@ -1065,13 +1040,13 @@ mod test {
             body(receiver, &read),
             false,
             None,
-            Instant::now(),
+            paused_now(),
             LIMITS,
         );
         let client = async {
             // Half a record, which the endpoint cannot push.
             sender.send(line("1")).unwrap();
-            until(|| read.get() == 1).await;
+            until("the first read", || read.get() == 1).await;
             endpoint.inner.set_state(PipelineState::Paused);
             sender.send(line("\n2\n")).unwrap();
             drop(sender);
@@ -1098,7 +1073,7 @@ mod test {
         sender.send(line("1\n")).unwrap();
         sender.send(line("2\n")).unwrap();
         let read = Cell::new(0);
-        let started = Instant::now();
+        let started = paused_now();
         let result = ended(endpoint.complete_request_within(
             body(receiver, &read),
             false,
@@ -1114,7 +1089,7 @@ mod test {
         );
         assert_eq!(read.get(), 2);
         assert_eq!(pushed.load(Ordering::Acquire), 0);
-        let waited = started.elapsed();
+        let waited = paused_now() - started;
         let limit = LIMITS.max_wait + LIMITS.refusal_drain;
         assert!(
             waited >= limit && waited < limit + Duration::from_secs(1),
@@ -1131,11 +1106,11 @@ mod test {
             stream::iter([line("1\n")]),
             false,
             None,
-            Instant::now(),
+            paused_now(),
             LIMITS,
         );
         let resume = async {
-            sleep(LIMITS.max_wait / 2).await;
+            pass(LIMITS.max_wait / 2).await;
             assert_eq!(pushed.load(Ordering::Acquire), 0);
             endpoint.inner.set_state(PipelineState::Running);
         };
@@ -1159,12 +1134,12 @@ mod test {
             body(receiver, &read),
             false,
             None,
-            Instant::now(),
+            paused_now(),
             LIMITS,
         );
         let client = async {
             sender.send(line("1\n")).unwrap();
-            until(|| pushed.load(Ordering::Acquire) == 1).await;
+            until("the first push", || pushed.load(Ordering::Acquire) == 1).await;
             endpoint.inner.set_state(PipelineState::Paused);
             sender.send(line("2\n")).unwrap();
             drop(sender);
@@ -1189,21 +1164,21 @@ mod test {
         let finished = Cell::new(false);
         let request = async {
             let result = endpoint
-                .complete_request_within(body(receiver, &read), false, None, Instant::now(), LIMITS)
+                .complete_request_within(body(receiver, &read), false, None, paused_now(), LIMITS)
                 .await;
             finished.set(true);
             result
         };
         let client = async {
             sender.send(line("1\n")).unwrap();
-            until(|| pushed.load(Ordering::Acquire) == 1).await;
+            until("the first push", || pushed.load(Ordering::Acquire) == 1).await;
             endpoint.inner.set_state(PipelineState::Paused);
             // These 6 bytes are more than `LIMITS.tail_bytes`.
             sender.send(line("22\n")).unwrap();
             sender.send(line("33\n")).unwrap();
             drop(sender);
-            until(|| read.get() == 3).await;
-            sleep(10 * LIMITS.max_wait).await;
+            until("the third read", || read.get() == 3).await;
+            pass(10 * LIMITS.max_wait).await;
             assert!(!finished.get(), "the request ended during the pause");
             assert_eq!(pushed.load(Ordering::Acquire), 2);
             endpoint.inner.set_state(PipelineState::Running);
@@ -1220,7 +1195,7 @@ mod test {
     async fn termination_during_the_wait_is_not_a_refusal() {
         let (endpoint, pushed) = open_counting("terminates");
 
-        let started = Instant::now();
+        let started = paused_now();
         let request = endpoint.complete_request_within(
             stream::iter([line("1\n")]),
             false,
@@ -1229,7 +1204,7 @@ mod test {
             LIMITS,
         );
         let stop = async {
-            sleep(LIMITS.max_wait / 2).await;
+            pass(LIMITS.max_wait / 2).await;
             endpoint.inner.set_state(PipelineState::Terminated);
         };
         let (result, ()) = ended(async { tokio::join!(request, stop) }).await;
@@ -1239,9 +1214,9 @@ mod test {
             "{result:?}"
         );
         assert!(
-            started.elapsed() < LIMITS.max_wait,
+            paused_now() - started < LIMITS.max_wait,
             "{:?}",
-            started.elapsed()
+            paused_now() - started
         );
         assert_eq!(pushed.load(Ordering::Acquire), 0);
     }
@@ -1251,7 +1226,7 @@ mod test {
     async fn forced_request_is_not_refused() {
         let (endpoint, pushed) = open_counting("forced");
 
-        let started = Instant::now();
+        let started = paused_now();
         ended(endpoint.complete_request_within(
             stream::iter([line("1\n")]),
             true,
@@ -1263,9 +1238,9 @@ mod test {
         .unwrap();
 
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            paused_now() - started < Duration::from_secs(1),
             "{:?}",
-            started.elapsed()
+            paused_now() - started
         );
         assert_eq!(pushed.load(Ordering::Acquire), 1);
     }
@@ -1276,7 +1251,7 @@ mod test {
     async fn pause_again_before_the_first_push_refuses_at_the_deadline() {
         let (endpoint, pushed) = open_counting("pauses again");
 
-        let started = Instant::now();
+        let started = paused_now();
         let request = endpoint.complete_request_within(
             stream::iter([line("1\n")]),
             false,
@@ -1285,7 +1260,7 @@ mod test {
             LIMITS,
         );
         let flap = async {
-            sleep(LIMITS.max_wait / 2).await;
+            pass(LIMITS.max_wait / 2).await;
             endpoint.inner.set_state(PipelineState::Running);
             endpoint.inner.set_state(PipelineState::Paused);
         };
@@ -1295,7 +1270,7 @@ mod test {
             matches!(result, Err(PipelineError::IngressPaused { .. })),
             "{result:?}"
         );
-        let waited = started.elapsed();
+        let waited = paused_now() - started;
         assert!(
             waited >= LIMITS.max_wait && waited < LIMITS.max_wait + Duration::from_secs(1),
             "{waited:?}"
@@ -1318,18 +1293,18 @@ mod test {
             body(receiver, &read),
             false,
             None,
-            Instant::now(),
+            paused_now(),
             LIMITS,
         );
         let client = async {
             sender.send(line("1\n")).unwrap();
-            sleep(LIMITS.max_wait + Duration::from_secs(5)).await;
+            pass(LIMITS.max_wait + Duration::from_secs(5)).await;
             sender.send(line("2\n")).unwrap();
-            until(|| read.get() == 2).await;
+            until("the second read", || read.get() == 2).await;
             endpoint.inner.set_state(PipelineState::Paused);
             sender.send(line("3\n")).unwrap();
             drop(sender);
-            sleep(LIMITS.max_wait / 2).await;
+            pass(LIMITS.max_wait / 2).await;
             assert_eq!(pushed.load(Ordering::Acquire), 0);
             endpoint.inner.set_state(PipelineState::Running);
         };
@@ -1350,18 +1325,18 @@ mod test {
 
         let (sender, receiver) = unbounded_channel();
         let read = Cell::new(0);
-        let started = Instant::now();
+        let started = paused_now();
         let request = async {
             let result = endpoint
                 .complete_request_within(body(receiver, &read), false, None, started, LIMITS)
                 .await;
-            (result, started.elapsed())
+            (result, paused_now() - started)
         };
         let upload = LIMITS.max_wait + Duration::from_secs(5);
         let client = async {
-            sleep(upload).await;
+            pass(upload).await;
             sender.send(line("1\n")).unwrap();
-            until(|| read.get() == 1).await;
+            until("the first read", || read.get() == 1).await;
             endpoint.inner.set_state(PipelineState::Paused);
             drop(sender);
         };

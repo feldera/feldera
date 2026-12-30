@@ -39,7 +39,7 @@ use crate::is_supported_runtime;
 use crate::oidc::destination::TenantIssuerPolicy;
 use crate::{auth::TenantRecord, config::DatabaseConfig};
 use async_trait::async_trait;
-use deadpool_postgres::{Manager, Pool, RecyclingMethod};
+use deadpool_postgres::{Manager, RecyclingMethod};
 use feldera_types::config::{PipelineConfig, RuntimeConfig};
 use feldera_types::error::ErrorResponse;
 use feldera_types::runtime_status::{BootstrapConfig, RuntimeDesiredStatus, RuntimeStatus};
@@ -87,7 +87,7 @@ pub struct StoragePostgres {
     /// Postgres configuration.
     pub config: tokio_postgres::Config,
     /// Pool from which clients can be taken.
-    pub(crate) pool: Pool,
+    pub(crate) pool: transaction::Pool,
     /// Embedded Postgres instance which is used in development mode.
     /// It will not be persisted after termination.
     #[cfg(feature = "postgresql_embedded")]
@@ -234,7 +234,7 @@ impl Storage for StoragePostgres {
     ) -> Result<(Vec<UserMembership>, Option<Timestamp>), DBError> {
         // One read-only statement needs no transaction.
         let client = self.pool.get().await?;
-        operations::user::list_user_memberships(&client, provider, subject).await
+        operations::user::list_user_memberships(&*client, provider, subject).await
     }
 
     async fn enroll_in_existing_tenants(
@@ -2083,7 +2083,7 @@ impl StoragePostgres {
         if db_config.uses_postgres_embed() {
             let database_dir = pg_embed_config.pg_embed_data_dir();
             let port = pg_embed_config.pg_embed_port;
-            let pg_inst = pg_setup::install(database_dir, true, Some(port))
+            let pg_inst = pg_setup::install(database_dir, port)
                 .await
                 .inspect_err(|_| {
                     // Postgres only reports that it could not start; name the
@@ -2134,7 +2134,14 @@ impl StoragePostgres {
             recycling_method: RecyclingMethod::Fast,
         };
         let mgr = Manager::from_config(config.clone(), tls, mgr_config);
-        let pool = Pool::builder(mgr).max_size(16).build().unwrap();
+        let connections = deadpool_postgres::Pool::builder(mgr)
+            .max_size(16)
+            .build()
+            .unwrap();
+        let pool = transaction::Pool {
+            connections,
+            lock_timeout: transaction::LOCK_TIMEOUT,
+        };
         #[cfg(feature = "postgresql_embedded")]
         return Ok(Self {
             db_config: db_config.clone(),
@@ -2171,7 +2178,7 @@ impl StoragePostgres {
             .await?;
 
         let report = embedded::migrations::runner()
-            .run_async(&mut **client)
+            .run_async(&mut ***client)
             .await?;
         if report.applied_migrations().is_empty() {
             debug!(
@@ -2295,7 +2302,9 @@ impl StoragePostgres {
             .iter()
             .map(|m| m.version())
             .fold(0i32, |a, b| a.max(b));
-        let migration = runner.get_last_applied_migration_async(&mut **client).await;
+        let migration = runner
+            .get_last_applied_migration_async(&mut ***client)
+            .await;
         if let Ok(Some(m)) = migration {
             let v = m.version();
             info!("Expected version = {expected_max_version}. Actual version = {v}.");

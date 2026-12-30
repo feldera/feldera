@@ -628,7 +628,7 @@ mod tests {
             metadata: json!("not metadata"),
             data: rmpv::Value::Nil,
         });
-        wait(|| bid.is_closed(), 10_000).expect("the endpoint never closed");
+        wait("the endpoint to close", || bid.is_closed()).unwrap();
         assert!(
             errors.lock().unwrap().iter().all(|(fatal, _)| *fatal),
             "{:?}",

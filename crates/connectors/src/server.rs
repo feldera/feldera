@@ -120,7 +120,7 @@ use std::mem::take;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{
     borrow::Cow,
     net::TcpListener,
@@ -130,7 +130,7 @@ use std::{
 use tokio::spawn;
 use tokio::sync::Notify;
 use tokio::task::spawn_blocking;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::WatchStream;
 use tracing::{Instrument, Level, debug, error, info, info_span, warn};
@@ -2769,22 +2769,16 @@ fn json_profile_body(
 pub mod test_http_helpers {
     use std::collections::BTreeMap;
 
-    use actix_test::{PayloadError, TestServer, TestServerConfig};
+    use actix_test::PayloadError;
     use actix_web::{
         App,
         http::StatusCode,
         middleware::Logger,
         web::{self, Data as WebData},
     };
-    use std::{
-        io::Write,
-        path::Path,
-        sync::Arc,
-        thread::{self, sleep},
-        time::{Duration, Instant},
-    };
+    use std::{io::Write, path::Path, sync::Arc, thread, time::Duration};
 
-    use feldera_adapterlib::test::{Updates, ZSet, async_wait};
+    use feldera_adapterlib::test::{Updates, ZSet, async_wait, default_timeout};
     use feldera_types::{
         adapter_stats::{ExternalControllerStatus, ExternalOutputEndpointMetrics},
         completion_token::{CompletionStatus, CompletionStatusResponse, CompletionTokenResponse},
@@ -2794,7 +2788,6 @@ pub mod test_http_helpers {
             BootstrapConfig, BootstrapPolicy, ExtendedRuntimeStatus, RuntimeDesiredStatus,
             RuntimeStatus,
         },
-        transaction::ConcurrentBootstrapPhase,
     };
     use futures::{Stream, StreamExt};
 
@@ -2808,7 +2801,7 @@ pub mod test_http_helpers {
     use crate::{
         Controller, ControllerError,
         controller::ControllerBuilder,
-        engine::ProgramLoader,
+        engine::{CircuitFactory, ProgramLoader},
         ensure_default_crypto_provider,
         server::test_http::{TestHttpSender, batches_zset},
         test::{
@@ -2822,24 +2815,70 @@ pub mod test_http_helpers {
     use tracing::trace;
     use uuid::Uuid;
 
-    /// Per-request timeout for the test HTTP client.
+    /// A pipeline server in this process, and a client for it.
     ///
-    /// awc defaults to a 5s response timeout, shorter than the harness's own 20s
-    /// `async_wait`/completion budgets. Under CI load (or a k8s CPU-quota freeze)
-    /// the in-process server can stall past 5s and trip that deadline, panicking an
-    /// otherwise-healthy request. The `/ingress` POST is non-idempotent and cannot
-    /// be retried safely, so we widen the client deadline and let the higher-level
-    /// waits govern liveness.
-    pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+    /// A request and its answer have [`default_timeout`]. The 5 s that the client of
+    /// actix-test allows would fail a request on a busy machine.
+    pub(crate) struct TestServer(actix_test::TestServer);
 
-    /// Returns actix-test's server configuration with the pipeline server's client
-    /// request timeout.
-    ///
-    /// actix-test keeps actix's 5 s timeout, so a handler that holds the test
-    /// server's only worker for 5 s fails the new connections waiting behind it
-    /// with 408 Request Timeout.
-    fn test_server_config() -> TestServerConfig {
-        actix_test::config().client_request_timeout(CLIENT_REQUEST_TIMEOUT)
+    impl TestServer {
+        /// Serves the pipeline of `state`.
+        fn start(state: WebData<ServerState>) -> Self {
+            // actix-test keeps actix's 5 s timeout, so a handler that holds the server's only
+            // worker for 5 s would fail the connections that wait behind it with 408 Request
+            // Timeout.
+            let config = actix_test::config().client_request_timeout(CLIENT_REQUEST_TIMEOUT);
+            Self(actix_test::start_with(config, move || {
+                build_app(App::new().wrap(Logger::default()), state.clone())
+            }))
+        }
+
+        /// The address that the server listens on.
+        pub(crate) fn addr(&self) -> std::net::SocketAddr {
+            self.0.addr()
+        }
+
+        /// The URL of `path` on the server.
+        pub(crate) fn url(&self, path: &str) -> String {
+            self.0.url(path)
+        }
+
+        /// Creates a `GET` request.
+        pub(crate) fn get(&self, path: impl AsRef<str>) -> awc::ClientRequest {
+            self.0.get(path).timeout(Self::request_timeout())
+        }
+
+        /// Creates a `POST` request.
+        pub(crate) fn post(&self, path: impl AsRef<str>) -> awc::ClientRequest {
+            self.0.post(path).timeout(Self::request_timeout())
+        }
+
+        /// Creates a `PATCH` request.
+        pub(crate) fn patch(&self, path: impl AsRef<str>) -> awc::ClientRequest {
+            self.0.patch(path).timeout(Self::request_timeout())
+        }
+
+        fn request_timeout() -> Duration {
+            default_timeout()
+        }
+    }
+
+    /// Calls `poll` until it returns a value, and returns the value. Panics, naming `what`,
+    /// after [`default_timeout`].
+    pub(crate) async fn wait_for_value<T, F>(what: &str, poll: impl Fn() -> F) -> T
+    where
+        F: Future<Output = Option<T>>,
+    {
+        let value = std::cell::Cell::new(None);
+        async_wait(what, || async {
+            let polled = poll().await;
+            let is_some = polled.is_some();
+            value.set(polled);
+            is_some
+        })
+        .await
+        .unwrap();
+        value.into_inner().expect("the wait ends with a value")
     }
 
     /// Writes `config` to a temporary file, as a launcher writes `config.json`.
@@ -3072,7 +3111,6 @@ pub mod test_http_helpers {
     pub(crate) async fn get_stats(server: &TestServer) -> ExternalControllerStatus {
         server
             .get("/stats")
-            .timeout(REQUEST_TIMEOUT)
             .send()
             .await
             .unwrap()
@@ -3254,7 +3292,7 @@ pub mod test_http_helpers {
                     attribute_defaults: BTreeMap::new(),
                 });
                 let factory = engine.circuit_factory(&circuit, None).unwrap();
-                let factory: crate::engine::CircuitFactory = Box::new(move |mut params| {
+                let factory: CircuitFactory = Box::new(move |mut params| {
                     params.exchange_listener = Some(listener);
                     factory(params)
                 });
@@ -3262,10 +3300,7 @@ pub mod test_http_helpers {
                     let state = state.clone();
                     move || bootstrap(builder, factory, state)
                 });
-                servers.push(actix_test::start_with(test_server_config(), {
-                    let state = state.clone();
-                    move || build_app(App::new().wrap(Logger::default()), state.clone())
-                }));
+                servers.push(TestServer::start(state.clone()));
                 states.push(state);
             }
 
@@ -3415,28 +3450,19 @@ pub mod test_http_helpers {
 
             // Wait for every host's controller.
             for state in &states {
-                let started = tokio::time::timeout(Duration::from_secs(30), async {
-                    loop {
-                        if state.controller().is_ok() {
-                            return Ok(());
+                wait_for_value("a host to start", || async {
+                    if state.controller().is_ok() {
+                        return Some(Ok(()));
+                    }
+                    match state.phase() {
+                        PipelinePhase::InitializationError(error)
+                        | PipelinePhase::Failed(error) => {
+                            Some(Err(format!("a host did not start (failed: {error})")))
                         }
-                        if let PipelinePhase::InitializationError(error)
-                        | PipelinePhase::Failed(error) = state.phase()
-                        {
-                            return Err(format!("a host did not start (failed: {error})"));
-                        }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        _ => None,
                     }
                 })
-                .await
-                .unwrap_or_else(|_| {
-                    let phase = match state.phase() {
-                        PipelinePhase::Initializing(state) => format!("initializing: {state:?}"),
-                        _ => "other".into(),
-                    };
-                    Err(format!("a host did not start ({phase})"))
-                });
-                started?;
+                .await?;
             }
 
             let mut pipeline = MultihostTestPipeline {
@@ -3472,22 +3498,19 @@ pub mod test_http_helpers {
         ) {
             use feldera_types::coordination::CheckpointCoordination;
             for host in 0..self.servers.len() {
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    loop {
-                        let status: CheckpointCoordination = self
-                            .first_line(host, "/coordination/checkpoint/status")
-                            .await;
-                        match status {
-                            status if status == wanted => return,
-                            CheckpointCoordination::Error(error) => {
-                                panic!("host {host} failed to checkpoint: {error}")
-                            }
-                            _ => tokio::time::sleep(Duration::from_millis(10)).await,
-                        }
+                async_wait(&format!("host {host} to report {wanted:?}"), || async {
+                    let status: CheckpointCoordination = self
+                        .first_line(host, "/coordination/checkpoint/status")
+                        .await;
+                    if status != wanted
+                        && let CheckpointCoordination::Error(error) = &status
+                    {
+                        panic!("host {host} failed to checkpoint: {error}");
                     }
+                    status == wanted
                 })
                 .await
-                .unwrap_or_else(|_| panic!("host {host} never reported {wanted:?}"));
+                .unwrap();
             }
         }
 
@@ -3578,17 +3601,7 @@ pub mod test_http_helpers {
 
         /// Returns `host`'s first step status.
         async fn step_status(&self, host: usize) -> feldera_types::coordination::StepStatus {
-            let mut response = self.servers[host]
-                .get("/coordination/step/status")
-                .send()
-                .await
-                .unwrap();
-            let mut line = Vec::new();
-            while !line.ends_with(b"\n") {
-                line.extend_from_slice(&response.next().await.unwrap().unwrap());
-            }
-            let end = line.iter().position(|&b| b == b'\n').unwrap();
-            serde_json::from_slice(&line[..end]).unwrap()
+            self.first_line(host, "/coordination/step/status").await
         }
 
         /// Runs one step on every host, as the coordinator does, and waits
@@ -3606,19 +3619,18 @@ pub mod test_http_helpers {
                 assert!(response.status().is_success());
             }
             for host in 0..self.servers.len() {
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    while self.step_status(host).await.step <= self.step {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
+                async_wait(
+                    &format!("host {host} to finish step {}", self.step),
+                    || async { self.step_status(host).await.step > self.step },
+                )
                 .await
-                .unwrap_or_else(|_| panic!("host {host} did not finish step {}", self.step));
+                .unwrap();
             }
             self.step += 1;
         }
     }
 
-    pub(crate) async fn print_stats(server: &TestServer) {
+    async fn print_stats(server: &TestServer) {
         let stats = serde_json::to_string_pretty(&get_stats(server).await).unwrap();
 
         println!("{stats}")
@@ -3718,7 +3730,7 @@ pub mod test_http_helpers {
 
     /// Serves `controller`, which has started, on a test server with every route of a running
     /// pipeline's server. An engine tests the programs that it builds itself through it.
-    pub fn serve_running_controller(controller: Controller) -> TestServer {
+    pub fn serve_running_controller(controller: Controller) -> actix_test::TestServer {
         // The client that the test server makes needs the crypto provider that the server picks.
         ensure_default_crypto_provider();
         let state = WebData::new(ServerState::new(
@@ -3736,9 +3748,7 @@ pub mod test_http_helpers {
             state.complete_initialization(controller).is_ok(),
             "a new server state takes the controller"
         );
-        actix_test::start_with(test_server_config(), move || {
-            build_app(App::new(), state.clone())
-        })
+        TestServer::start(state).0
     }
 
     /// Like [`start_test_server_with_state`], but the tables and views of the
@@ -3781,6 +3791,40 @@ pub mod test_http_helpers {
         program_ir: Option<ProgramIr>,
         relation: Relation,
         attribute_defaults: BTreeMap<String, String>,
+        program_loader: Option<Box<dyn ProgramLoader>>,
+    ) -> (TestServer, WebData<ServerState>) {
+        let circuit = TestCircuit::Identity {
+            relation,
+            persistent_output_ids: persistent_output_ids
+                .iter()
+                .map(|id| id.map(str::to_string))
+                .collect(),
+            input_properties: Vec::new(),
+            materialized: true,
+            persistent_ids: true,
+            table_version: 0,
+            attribute_defaults,
+        };
+        start_test_server_with_factory(
+            engine,
+            config_json,
+            deployment_id,
+            bootstrap_config,
+            program_ir,
+            engine.circuit_factory(&circuit, None).unwrap(),
+            program_loader,
+        )
+        .await
+    }
+
+    /// Like [`start_test_server_with_loader`], but the pipeline runs the circuit of `factory`.
+    pub(crate) async fn start_test_server_with_factory(
+        engine: &dyn PipelineTestEngine,
+        config_json: &serde_json::Value,
+        deployment_id: Uuid,
+        bootstrap_config: BootstrapConfig,
+        program_ir: Option<ProgramIr>,
+        factory: CircuitFactory,
         program_loader: Option<Box<dyn ProgramLoader>>,
     ) -> (TestServer, WebData<ServerState>) {
         let config_file = json_config_file(config_json);
@@ -3826,37 +3870,19 @@ pub mod test_http_helpers {
             None,
         ));
         let state_clone = state.clone();
-        let circuit = TestCircuit::Identity {
-            relation,
-            persistent_output_ids: persistent_output_ids
-                .iter()
-                .map(|id| id.map(str::to_string))
-                .collect(),
-            input_properties: Vec::new(),
-            materialized: true,
-            persistent_ids: true,
-            table_version: 0,
-            attribute_defaults,
-        };
-        let factory = engine.circuit_factory(&circuit, None).unwrap();
         thread::spawn(move || bootstrap(builder, factory, state_clone));
         if let Some(loader) = program_loader {
             state.enable_program_load(loader, engine.open_storage());
         }
 
-        let state_ret = state.clone();
-        let server = actix_test::start_with(test_server_config(), move || {
-            build_app(App::new().wrap(Logger::default()), state.clone())
-        });
+        let server = TestServer::start(state.clone());
+        async_wait("the pipeline to start", || async {
+            server.get("/stats").send().await.unwrap().status() != StatusCode::SERVICE_UNAVAILABLE
+        })
+        .await
+        .unwrap();
 
-        let start = Instant::now();
-        while server.get("/stats").send().await.unwrap().status() == StatusCode::SERVICE_UNAVAILABLE
-        {
-            assert!(start.elapsed() < Duration::from_millis(20_000));
-            sleep(Duration::from_millis(200));
-        }
-
-        (server, state_ret)
+        (server, state)
     }
 
     /// Downloads the JSON circuit profile from a running pipeline.
@@ -4027,14 +4053,11 @@ pub mod test_http_helpers {
     }
 
     pub(crate) async fn wait_for_completion(server: &TestServer, token: &str) {
-        let completed = async_wait(
-            || async {
-                let CompletionStatusResponse { status, .. } =
-                    get_completion_status(server, token).await;
-                status == CompletionStatus::Complete
-            },
-            20_000,
-        )
+        let completed = async_wait("the completion token", || async {
+            let CompletionStatusResponse { status, .. } =
+                get_completion_status(server, token).await;
+            status == CompletionStatus::Complete
+        })
         .await
         .is_ok();
 
@@ -4044,7 +4067,7 @@ pub mod test_http_helpers {
             // `total_completed_steps` back.
             let status = get_completion_status(server, token).await;
             print_stats(server).await;
-            panic!("completion token '{token}' is still {status:?} after 20 seconds");
+            panic!("completion token '{token}' is still {status:?}");
         }
     }
 
@@ -4059,33 +4082,33 @@ pub mod test_http_helpers {
     }
 
     /// Returns the rows of the CSV file at `output_path`, each of which must have weight 1, or no
-    /// rows if the file does not exist.
+    /// rows if the file does not exist. Leaves out a last line that is still being written.
     fn read_file_output(output_path: &Path) -> ZSet {
         if !output_path.exists() {
             return ZSet::empty(crate::test::published_schema(&relation())).unwrap();
         }
-        let actual = read::csv_updates(&relation(), &std::fs::read(output_path).unwrap()).unwrap();
+        let contents = std::fs::read(output_path).unwrap();
+        let end = contents.iter().rposition(|&byte| byte == b'\n');
+        let lines = &contents[..end.map_or(0, |end| end + 1)];
+        let actual = read::csv_updates(&relation(), lines).unwrap();
         assert!(actual.weights().iter().all(|weight| *weight == 1));
         actual.zset().unwrap()
     }
 
     pub(crate) async fn wait_for_status(server: &TestServer, expected: RuntimeStatus) {
-        async_wait(
-            || async {
-                let Ok(status) = server
-                    .get("/status")
-                    .send()
-                    .await
-                    .unwrap()
-                    .json::<ExtendedRuntimeStatus>()
-                    .await
-                else {
-                    return false;
-                };
-                status.runtime_status == expected
-            },
-            20_000,
-        )
+        async_wait(&format!("the runtime status {expected:?}"), || async {
+            let Ok(status) = server
+                .get("/status")
+                .send()
+                .await
+                .unwrap()
+                .json::<ExtendedRuntimeStatus>()
+                .await
+            else {
+                return false;
+            };
+            status.runtime_status == expected
+        })
         .await
         .unwrap();
     }
@@ -4107,10 +4130,9 @@ pub mod test_http_helpers {
     /// Wait until the previous pipeline runtime has released the storage in
     /// `storage_dir`.
     async fn wait_for_storage_unlock(engine: &dyn PipelineTestEngine, storage_dir: &Path) {
-        async_wait(
-            || async move { engine.storage_released(storage_dir) },
-            20_000,
-        )
+        async_wait("the engine to release the storage", || async move {
+            engine.storage_released(storage_dir)
+        })
         .await
         .unwrap();
     }
@@ -4148,10 +4170,9 @@ pub mod test_http_helpers {
     pub(crate) async fn wait_for_file_output(output_path: &Path, expected: &[Updates]) {
         let expected = batches_zset(expected);
 
-        async_wait(
-            || std::future::ready(read_file_output(output_path) == expected),
-            20_000,
-        )
+        async_wait("the expected output in the file", || {
+            std::future::ready(read_file_output(output_path) == expected)
+        })
         .await
         .unwrap();
     }
@@ -4209,19 +4230,13 @@ pub mod test_http_helpers {
             .expect("test_output1 output endpoint")
     }
 
-    /// `(total_processed_input_records, transmitted_records, queued_records)` of
-    /// the `test_output1` endpoint, with the pipeline's concurrent-bootstrap
-    /// phase.
-    pub(crate) async fn output_progress(
-        server: &TestServer,
-    ) -> (u64, u64, u64, ConcurrentBootstrapPhase) {
+    /// `(total_processed_input_records, transmitted_records)` of the `test_output1` endpoint.
+    pub(crate) async fn output_progress(server: &TestServer) -> (u64, u64) {
         let stats = get_stats(server).await;
         let metrics = output_metrics(&stats);
         (
             metrics.total_processed_input_records,
             metrics.transmitted_records,
-            metrics.queued_records,
-            stats.global_metrics.concurrent_bootstrap_phase,
         )
     }
 
@@ -4239,11 +4254,11 @@ pub mod test_http_helpers {
         wait_for_status(server, RuntimeStatus::Paused).await;
 
         async_wait(
+            &format!("{min_processed_records} records at the output"),
             || async {
                 output_metrics(&get_stats(server).await).total_processed_input_records
                     >= min_processed_records
             },
-            20_000,
         )
         .await
         .unwrap();
@@ -4259,12 +4274,13 @@ pub mod test_http_helpers {
         assert!(read_file_output(output_path).is_empty());
     }
 }
+
 #[cfg(all(feature = "with-kafka", any(test, feature = "testing")))]
 pub mod test_with_kafka {
-    use std::{thread::sleep, time::Duration};
-
     use feldera_adapterlib::test::async_wait;
-    use feldera_types::completion_token::{CompletionStatus, CompletionTokenResponse};
+    use feldera_types::{
+        adapter_stats::ExternalInputEndpointMetrics, completion_token::CompletionTokenResponse,
+    };
 
     use proptest::{
         strategy::{Strategy, ValueTree},
@@ -4281,21 +4297,35 @@ pub mod test_with_kafka {
                 start_input_endpoint,
             },
             test_http_helpers::{
-                get_completion_status, get_stats, pause_pipeline, print_stats, send_input_no_wait,
-                start_pipeline, start_test_server, wait_for_completion,
+                TestServer, get_stats, pause_pipeline, send_input_no_wait, start_pipeline,
+                start_test_server, wait_for_completion,
             },
         },
-        test::{engine_test, pipeline::PipelineTestEngine, rows, suites::controller::relation},
+        test::{
+            engine_test,
+            pipeline::PipelineTestEngine,
+            rows,
+            suites::controller::{for_ids, relation},
+        },
     };
     use uuid::Uuid;
 
-    /// A pipeline between Kafka topics, with HTTP ingress and egress on the side: paused and
-    /// started inputs, invalid input, many short-lived egress connections, and input forced
-    /// into a paused pipeline.
+    /// Returns the metrics of the Kafka input `test_input1`.
+    async fn kafka_input_metrics(server: &TestServer) -> ExternalInputEndpointMetrics {
+        let stats = get_stats(server).await;
+        let mut inputs = stats.inputs.into_iter();
+        inputs
+            .find(|input| input.endpoint_name == "test_input1")
+            .expect("the pipeline has the input")
+            .metrics
+    }
+
+    /// A pipeline between Kafka topics, with HTTP ingress and egress on the side: a paused and
+    /// started input beside one that always runs, invalid input, and input forced into a paused
+    /// pipeline.
     #[engine_test(services(Kafka))]
     pub fn kafka_server(engine: &dyn PipelineTestEngine) {
         actix_web::rt::System::new().block_on(async {
-            use crate::controller::MAX_API_CONNECTIONS;
             use crate::test::kafka::{BufferConsumer, KafkaResources, TestProducer, unique_topic};
 
             ensure_default_crypto_provider();
@@ -4308,14 +4338,15 @@ pub mod test_with_kafka {
                 .unwrap()
                 .current();
 
-            //let _ = log::set_logger(&TEST_LOGGER);
-            //log::set_max_level(LevelFilter::Debug);
-
             // Create topics.
             let input_topic = unique_topic("test_server_input_topic");
+            let witness_topic = unique_topic("test_server_witness_topic");
             let output_topic = unique_topic("test_server_output_topic");
-            let kafka_resources =
-                KafkaResources::create_topics(&[(&input_topic, 1), (&output_topic, 1)]);
+            let kafka_resources = KafkaResources::create_topics(&[
+                (&input_topic, 1),
+                (&witness_topic, 1),
+                (&output_topic, 1),
+            ]);
 
             // Create buffer consumer
             let buffer_consumer =
@@ -4338,6 +4369,17 @@ pub mod test_with_kafka {
                         },
                         "format": {"name": "csv"},
                     },
+                    "witness": {
+                        "stream": "test_input1",
+                        "transport": {
+                            "name": "kafka_input",
+                            "config": {
+                                "auto.offset.reset": "earliest",
+                                "topics": [&witness_topic],
+                            },
+                        },
+                        "format": {"name": "csv"},
+                    },
                 },
                 "outputs": {
                     "test_output2": {
@@ -4352,86 +4394,72 @@ pub mod test_with_kafka {
             });
             let server = start_test_server(engine, &config_json, Uuid::new_v4()).await;
 
-            // Write data to Kafka.
-            println!("Send test data");
+            // Rows that go through the pipeline while `test_input1` is paused. If that input read
+            // its topic, its rows would come out during these round trips.
             let producer = TestProducer::new();
+            let witness_rows = [for_ids([1, 2])];
+            let assert_only_witness_runs = || {
+                for _ in 0..5 {
+                    producer.send_to_topic(&csv_messages(&witness_rows), &witness_topic);
+                    buffer_consumer.wait_for_output_unordered(&witness_rows);
+                    buffer_consumer.clear();
+                }
+            };
+
+            // The input is paused from the start, so it reads nothing of its topic.
             producer.send_to_topic(&csv_messages(&data), &input_topic);
-
-            sleep(Duration::from_millis(2000));
-            assert!(buffer_consumer.is_empty());
-
-            // Start pipeline.
+            producer.flush();
             start_pipeline(&server).await;
+            assert_only_witness_runs();
+            assert_eq!(kafka_input_metrics(&server).await.total_records, 0);
 
-            sleep(Duration::from_millis(3000));
-
-            // Unpause input endpoint.
+            // The started input reads the topic.
             start_input_endpoint(&server, "test_input1").await;
-
-            // Wait for data.
             buffer_consumer.wait_for_output_unordered(&data);
             buffer_consumer.clear();
 
-            println!("/stats");
-            get_stats(&server).await;
-
-            println!("/metadata");
             let resp = server.get("/metadata").send().await.unwrap();
             assert!(resp.status().is_success());
 
-            // Pause input endpoint.
+            // The first push in a new format opens an endpoint, which starts only after the
+            // controller has told the Kafka input to pause. The step of the push then waits for
+            // an answer of that input.
             pause_input_endpoint(&server, "test_input1").await;
+            let CompletionTokenResponse { token } = server
+                .post("/ingress/test_input1?format=json&update_format=raw")
+                .send_body(
+                    r#"{"id": 1, "b": false, "i": null, "s": ""}
+                       {"id": 2, "b": false, "i": null, "s": ""}"#,
+                )
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            wait_for_completion(&server, &token).await;
+            buffer_consumer.wait_for_output_unordered(&witness_rows);
+            buffer_consumer.clear();
 
-            // Pause pipeline.
-            pause_pipeline(&server).await;
-            sleep(Duration::from_millis(1000));
-
-            // Send more data, receive none
             producer.send_to_topic(&csv_messages(&data), &input_topic);
-            sleep(Duration::from_millis(2000));
-            assert_eq!(buffer_consumer.len(), 0);
+            producer.flush();
+            assert_only_witness_runs();
 
-            // Start pipeline; still no data because the endpoint is paused.
+            // The input stays paused when the pipeline pauses and starts again.
+            pause_pipeline(&server).await;
             start_pipeline(&server).await;
+            assert_only_witness_runs();
 
-            sleep(Duration::from_millis(2000));
-            assert_eq!(buffer_consumer.len(), 0);
-
-            // Resume input endpoint, receive data.
             start_input_endpoint(&server, "test_input1").await;
-
             buffer_consumer.wait_for_output_unordered(&data);
             buffer_consumer.clear();
 
             println!("Testing invalid input");
             producer.send_string("invalid\n", &input_topic);
-            loop {
-                let stats = get_stats(&server).await;
-                // println!("stats: {stats:#}");
-                let num_errors = stats.inputs[0].metrics.num_parse_errors;
-                if num_errors == 1 {
-                    break;
-                }
-            }
-
-            // Make sure that HTTP connections get dropped on client disconnect
-            // (see comment in `HttpOutputEndpoint::request`).  We create 2x the
-            // number of supported simultaneous API connections and drop the client
-            // side instantly, which should cause the server side to close within
-            // 6 seconds.  If everything works as intended, this should _not_
-            // trigger the API connection limit error.
-            for _ in 0..2 * MAX_API_CONNECTIONS {
-                assert!(
-                    server
-                        .post("/egress/test_output1")
-                        .send()
-                        .await
-                        .unwrap()
-                        .status()
-                        .is_success()
-                );
-                sleep(Duration::from_millis(150));
-            }
+            async_wait("the parse error to appear in the statistics", || async {
+                kafka_input_metrics(&server).await.num_parse_errors == 1
+            })
+            .await
+            .unwrap();
 
             println!("Connecting to HTTP output endpoint");
             let mut resp1 = server
@@ -4459,7 +4487,6 @@ pub mod test_with_kafka {
 
             // Force-push data in paused state.
             pause_pipeline(&server).await;
-            sleep(Duration::from_millis(1000));
 
             println!("Force-push data via HTTP");
             let req = server.post("/ingress/test_input1?force=true");
@@ -4470,25 +4497,9 @@ pub mod test_with_kafka {
             println!("completion token: {token}");
 
             tokio::join!(
-                // Wait for completion.
-                async {
-                    async_wait(
-                        || async {
-                            print_stats(&server).await;
-
-                            let status = get_completion_status(&server, &token).await.status;
-                            println!("completion status: {status:?}");
-
-                            // println!("stats {}", stats.to_str_lossy());
-                            status == CompletionStatus::Complete
-                        },
-                        20_000,
-                    )
-                    .await
-                    .unwrap()
-                },
-                // In parallel, run the HTTP client to receive outputs from the pipeline, otherwise the
-                // HTTP output connector can get stuck, and the /completion_status check above will timeout.
+                wait_for_completion(&server, &token),
+                // The clients read their output at the same time. Otherwise their endpoints, which
+                // wait for them, hold the completion back.
                 async {
                     TestHttpReceiver::wait_for_output_unordered(&mut resp1, &data).await;
                     TestHttpReceiver::wait_for_output_unordered(&mut resp2, &data).await;
@@ -4501,16 +4512,12 @@ pub mod test_with_kafka {
             // Even though we checked completion status of the token, it only means that the connector
             // has sent data to Kafka, not that it has been received by the consumer.
             buffer_consumer.wait_for_output_unordered(&data);
-            print_stats(&server).await;
-
             buffer_consumer.clear();
 
+            // The pipeline goes on after its HTTP clients left.
             start_pipeline(&server).await;
-
-            sleep(Duration::from_millis(5000));
-
+            assert_only_witness_runs();
             pause_pipeline(&server).await;
-            sleep(Duration::from_millis(1000));
 
             drop(buffer_consumer);
             drop(kafka_resources);
@@ -6905,11 +6912,13 @@ mod test_coordination_access {
         web::Data as WebData,
     };
     use bytes::Bytes;
+    use feldera_adapterlib::test::paused_now;
     use feldera_mtls::{Caller, PipelineClientAuth, pipeline_certificate_uri};
     use feldera_types::{
         coordination::CoordinationStatus,
         runtime_status::{BootstrapConfig, RuntimeDesiredStatus},
     };
+    use futures::FutureExt;
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, SanType};
     use std::{future::poll_fn, pin::Pin, time::Duration};
     use uuid::Uuid;
@@ -6971,82 +6980,60 @@ mod test_coordination_access {
         }
     }
 
-    /// Returns the next chunk of `body`, or `None` if none arrives within
-    /// `wait`.
-    async fn next_chunk(body: &mut BoxBody, wait: Duration) -> Option<Bytes> {
-        tokio::time::timeout(wait, poll_fn(|cx| Pin::new(&mut *body).poll_next(cx)))
+    /// Returns the next chunk of `body`.
+    async fn next_chunk(body: &mut BoxBody) -> Bytes {
+        poll_fn(|cx| Pin::new(&mut *body).poll_next(cx))
             .await
-            .ok()
-            .map(|chunk| chunk.unwrap().unwrap())
+            .unwrap()
+            .unwrap()
     }
 
-    /// With `heartbeat_ms`, `/coordination/status` sends an empty line each
-    /// time that much time passes without a status update.
+    /// Returns the first status of `/coordination/status{query}`, and the stream after it.
+    async fn status_stream(query: &str) -> (CoordinationStatus, BoxBody) {
+        let app = init_service(build_app(
+            App::new(),
+            WebData::new(state(RuntimeDesiredStatus::Coordination)),
+        ))
+        .await;
+        let request = TestRequest::get()
+            .uri(&format!("/coordination/status{query}"))
+            .to_request();
+        let mut body = call_service(&app, request).await.into_body();
+        let status = serde_json::from_slice(&next_chunk(&mut body).await).unwrap();
+        (status, body)
+    }
+
+    /// With `heartbeat_ms`, `/coordination/status` sends an empty line each time that much time
+    /// passes without a status update, but at most one each 100 ms.
     #[actix_web::test]
     async fn status_sends_heartbeats() {
-        let app = init_service(build_app(
-            App::new(),
-            WebData::new(state(RuntimeDesiredStatus::Coordination)),
-        ))
-        .await;
-        let request = TestRequest::get()
-            .uri("/coordination/status?heartbeat_ms=100")
-            .to_request();
-        let mut body = call_service(&app, request).await.into_body();
-        let first = next_chunk(&mut body, Duration::from_secs(10))
-            .await
-            .unwrap();
-        let status: CoordinationStatus = serde_json::from_slice(&first).unwrap();
-        assert!(status.capabilities.status_heartbeat);
-        for _ in 0..3 {
-            let heartbeat = next_chunk(&mut body, Duration::from_secs(10)).await;
-            assert_eq!(heartbeat.as_deref(), Some(&b"\n"[..]));
+        tokio::time::pause();
+        for (heartbeat_ms, interval_ms) in [(0, 100), (100, 100), (2500, 2500)] {
+            let (status, mut body) = status_stream(&format!("?heartbeat_ms={heartbeat_ms}")).await;
+            assert!(status.capabilities.status_heartbeat);
+            for _ in 0..3 {
+                let start = paused_now();
+                assert_eq!(next_chunk(&mut body).await, "\n");
+                // The timers of tokio round up to 1 ms.
+                let elapsed_ms = (paused_now() - start).as_millis();
+                assert!(
+                    (interval_ms..=interval_ms + 1).contains(&elapsed_ms),
+                    "{elapsed_ms}"
+                );
+            }
         }
     }
 
-    /// A `heartbeat_ms` below 100 counts as 100, so that heartbeats cannot flood
-    /// the coordinator.
-    #[actix_web::test]
-    async fn status_heartbeats_are_at_least_100_ms_apart() {
-        let app = init_service(build_app(
-            App::new(),
-            WebData::new(state(RuntimeDesiredStatus::Coordination)),
-        ))
-        .await;
-        let request = TestRequest::get()
-            .uri("/coordination/status?heartbeat_ms=0")
-            .to_request();
-        let mut body = call_service(&app, request).await.into_body();
-        next_chunk(&mut body, Duration::from_secs(10))
-            .await
-            .unwrap();
-        let start = std::time::Instant::now();
-        for _ in 0..3 {
-            let heartbeat = next_chunk(&mut body, Duration::from_secs(10)).await;
-            assert_eq!(heartbeat.as_deref(), Some(&b"\n"[..]));
-        }
-        assert!(start.elapsed() >= Duration::from_millis(300));
-    }
-
-    /// Without `heartbeat_ms`, `/coordination/status` sends nothing while the
-    /// status does not change, as before heartbeats.
+    /// Without `heartbeat_ms`, `/coordination/status` sends nothing while the status does not
+    /// change.
     #[actix_web::test]
     async fn status_sends_no_heartbeats_by_default() {
-        let app = init_service(build_app(
-            App::new(),
-            WebData::new(state(RuntimeDesiredStatus::Coordination)),
-        ))
-        .await;
-        let request = TestRequest::get().uri("/coordination/status").to_request();
-        let mut body = call_service(&app, request).await.into_body();
-        let first = next_chunk(&mut body, Duration::from_secs(10))
-            .await
-            .unwrap();
-        serde_json::from_slice::<CoordinationStatus>(&first).unwrap();
-        assert_eq!(
-            next_chunk(&mut body, Duration::from_millis(1500)).await,
-            None
-        );
+        tokio::time::pause();
+        let (_status, mut body) = status_stream("").await;
+        for _ in 0..60 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert_eq!(next_chunk(&mut body).now_or_never(), None);
+        }
     }
 
     async fn assert_no_coordinator(response: ServiceResponse, path: &str) {
@@ -7377,14 +7364,16 @@ mod test_program_load {
 pub mod test_http {
     use std::collections::BTreeMap;
 
-    use actix_test::{PayloadError, TestServer};
+    use actix_test::PayloadError;
     use actix_web::{
         http::StatusCode,
         web::{Bytes, Data as WebData},
     };
     use async_stream::stream;
     use awc::ClientRequest;
-    use feldera_adapterlib::test::{Capability, Updates, ZSet, async_wait, default_timeout_ms};
+    use feldera_adapterlib::test::{
+        Capability, Updates, ZSet, async_wait, completes, default_timeout, wait,
+    };
     use feldera_types::{
         adapter_stats::TransactionStatus,
         checkpoint::{CheckpointResponse, CheckpointStatus},
@@ -7409,12 +7398,13 @@ pub mod test_http {
     use std::{
         collections::HashMap,
         path::{Path, PathBuf},
-        sync::{Arc, Mutex},
-        thread::{self, sleep},
-        time::{Duration, Instant},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
     };
     use tempfile::TempDir;
-    use tokio::time::timeout;
 
     use super::{
         InitializationState, PipelinePhase, ServerState, bootstrap, get_status, parse_config,
@@ -7425,17 +7415,19 @@ pub mod test_http {
         engine::{CircuitFactory, ProgramLoader},
         ensure_default_crypto_provider,
         server::test_http_helpers::{
-            MultihostTestPipeline, REQUEST_TIMEOUT, adhoc_query_count, adhoc_query_rows,
+            MultihostTestPipeline, TestServer, adhoc_query_count, adhoc_query_rows,
             assert_no_file_output, batch_num_records, collect_output_chunks,
             collect_output_chunks_through_step, crash_pipeline, get_completion_status, get_stats,
-            json_config_file, output_progress, pause_pipeline, print_stats, send_input,
-            send_input_no_wait, start_pipeline, start_test_server, start_test_server_for,
-            start_test_server_with_loader, start_test_server_with_options,
-            start_test_server_with_state, suspend_pipeline, test_batches, test_program_ir,
-            wait_for_completion, wait_for_file_output, wait_for_status,
+            json_config_file, output_progress, pause_pipeline, send_input, send_input_no_wait,
+            start_pipeline, start_test_server, start_test_server_for,
+            start_test_server_with_factory, start_test_server_with_loader,
+            start_test_server_with_options, start_test_server_with_state, suspend_pipeline,
+            test_batches, test_program_ir, wait_for_completion, wait_for_file_output,
+            wait_for_status, wait_for_value,
         },
         test::{
             engine_test,
+            held_backfill::hold_backfill,
             pipeline::{PipelineTestEngine, TestCircuit},
             render, rows,
             suites::{
@@ -7540,7 +7532,6 @@ pub mod test_http {
                 .collect();
 
             let mut response = req
-                .timeout(REQUEST_TIMEOUT)
                 .send_stream(stream! {
                     for batch in data {
                         yield <Result<_, anyhow::Error>>::Ok(Bytes::from(batch));
@@ -8174,7 +8165,7 @@ pub mod test_http {
             .await;
             start_pipeline(&server).await;
 
-            // An `/egress` client that disconnects after the first chunk.
+            // An `/egress` client that disconnects after the first row.
             let mut response = server
                 .post("/egress/test_output1?format=csv")
                 .send()
@@ -8182,11 +8173,7 @@ pub mod test_http {
                 .unwrap();
             assert!(response.status().is_success());
             send_input(&server, &test_batches(0, 1)).await;
-            let _ = timeout(
-                Duration::from_secs(10),
-                futures::StreamExt::next(&mut response),
-            )
-            .await;
+            collect_output_chunks(&mut response, 1).await;
             drop(response);
 
             // An `/ingress` request with input that does not parse.
@@ -8221,19 +8208,13 @@ pub mod test_http {
             start_pipeline(&server).await;
 
             for update_format in ["redis", "weighted"] {
-                let mut response = timeout(
-                    Duration::from_secs(20),
-                    server
-                        .post(format!(
-                            "/ingress/test_input1?format=json&update_format={update_format}"
-                        ))
-                        .send_body(r#"{"weight": 1, "data": {}}"#),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    panic!("/ingress with update_format={update_format} did not return")
-                })
-                .unwrap();
+                let mut response = server
+                    .post(format!(
+                        "/ingress/test_input1?format=json&update_format={update_format}"
+                    ))
+                    .send_body(r#"{"weight": 1, "data": {}}"#)
+                    .await
+                    .unwrap();
                 assert_eq!(
                     response.status(),
                     StatusCode::BAD_REQUEST,
@@ -8249,13 +8230,7 @@ pub mod test_http {
                 assert!(body.contains(expected), "{update_format}: {body}");
             }
 
-            let token = timeout(
-                Duration::from_secs(20),
-                send_input_no_wait(&server, &test_batches(0, 10)),
-            )
-            .await
-            .expect("a later /ingress did not return");
-            wait_for_completion(&server, &token).await;
+            send_input(&server, &test_batches(0, 10)).await;
         })
     }
 
@@ -8290,16 +8265,13 @@ pub mod test_http {
             drop(connection);
 
             // Wait until the server has read the broken body.
-            let errors_seen = async_wait(
-                || async {
-                    get_stats(&server)
-                        .await
-                        .inputs
-                        .iter()
-                        .any(|input| input.metrics.num_transport_errors > 0)
-                },
-                20_000,
-            )
+            let errors_seen = async_wait("the transport error of the aborted upload", || async {
+                get_stats(&server)
+                    .await
+                    .inputs
+                    .iter()
+                    .any(|input| input.metrics.num_transport_errors > 0)
+            })
             .await;
             assert!(errors_seen.is_ok(), "the aborted upload was never noticed");
 
@@ -8378,14 +8350,9 @@ pub mod test_http {
     }
 
     /// A paused pipeline refuses an `/ingress` request with a 429 and applies
-    /// none of it, so the client can send the request again (#8233). Before,
-    /// the pipeline held the request for longer than the API server waits,
-    /// and applied it after the client got a 503.
+    /// none of it, so the client can send the request again.
     #[engine_test]
     pub fn ingress_to_a_paused_pipeline_is_refused(engine: &dyn PipelineTestEngine) {
-        /// How long the API server waits for the pipeline to answer `/ingress`.
-        const API_SERVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
         actix_web::rt::System::new().block_on(async {
             ensure_default_crypto_provider();
 
@@ -8401,10 +8368,9 @@ pub mod test_http {
             let refused = |body: String| async {
                 let mut response = server
                     .post(ingress)
-                    .timeout(API_SERVER_TIMEOUT)
                     .send_body(body)
                     .await
-                    .expect("the paused pipeline did not answer in time");
+                    .expect("the paused pipeline did not answer");
                 assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
                 assert!(response.headers().contains_key("retry-after"));
                 let error: serde_json::Value = response.json().await.unwrap();
@@ -8419,7 +8385,6 @@ pub mod test_http {
             start_pipeline(&server).await;
             let mut response = server
                 .post(ingress)
-                .timeout(REQUEST_TIMEOUT)
                 .send_body(r#"{"id": 2, "b": false, "i": 2, "s": "b"}"#)
                 .await
                 .unwrap();
@@ -8436,6 +8401,32 @@ pub mod test_http {
                 .map(|input| input.metrics.total_records)
                 .sum();
             assert_eq!(records, 1, "the pipeline applied a refused request");
+        })
+    }
+
+    /// The output endpoint of an `/egress` client that disconnects goes away. More clients than
+    /// `MAX_API_CONNECTIONS` can come before it does, because that limit applies only to the
+    /// requests that open a stream.
+    #[engine_test]
+    pub fn egress_endpoints_end_with_their_clients(engine: &dyn PipelineTestEngine) {
+        actix_web::rt::System::new().block_on(async {
+            use crate::controller::MAX_API_CONNECTIONS;
+
+            ensure_default_crypto_provider();
+            let config_json = json!({"name": "test", "inputs": {}, "outputs": {}});
+            let server = start_test_server(engine, &config_json, Uuid::new_v4()).await;
+            start_pipeline(&server).await;
+
+            for _ in 0..=MAX_API_CONNECTIONS {
+                let client = server.post("/egress/test_output1").send().await.unwrap();
+                assert!(client.status().is_success(), "{}", client.status());
+            }
+            async_wait(
+                "the server to remove the endpoints of clients that left",
+                || async { get_stats(&server).await.outputs.is_empty() },
+            )
+            .await
+            .unwrap();
         })
     }
 
@@ -8580,12 +8571,7 @@ pub mod test_http {
                 .await
                 .unwrap();
             assert!(response.status().is_success());
-            let (_chunks, records) = timeout(
-                Duration::from_secs(10),
-                collect_output_chunks(&mut response, 2),
-            )
-            .await
-            .unwrap();
+            let (_chunks, records) = collect_output_chunks(&mut response, 2).await;
             assert_eq!(records, batches_zset(&data));
         })
     }
@@ -8788,24 +8774,15 @@ pub mod test_http {
         n_partitions: usize,
         total: i64,
     ) -> Vec<TopicMessage> {
-        let count = || {
-            kafka
-                .watermarks(topic, n_partitions)
-                .into_iter()
-                .map(|watermarks| {
-                    let (low, high) = watermarks.unwrap();
-                    high - low
-                })
-                .sum::<i64>()
-        };
-        timeout(Duration::from_secs(30), async {
-            while count() < total {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        let count = wait_for_value("the output in the topic", || async {
+            // A broker that is late gives no watermarks yet.
+            let watermarks: anyhow::Result<Vec<_>> =
+                kafka.watermarks(topic, n_partitions).into_iter().collect();
+            let count: i64 = watermarks.ok()?.iter().map(|(low, high)| high - low).sum();
+            (count >= total).then_some(count)
         })
-        .await
-        .expect("the topic did not get all of the output");
-        assert_eq!(count(), total);
+        .await;
+        assert_eq!(count, total);
 
         let topic = topic.to_string();
         let messages = tokio::task::spawn_blocking(move || topic_messages(&topic, n_partitions))
@@ -8833,11 +8810,12 @@ pub mod test_http {
             .set("enable.auto.commit", "false")
             .create()
             .unwrap();
+        let timeout = default_timeout();
         let mut assignment = TopicPartitionList::new();
         let mut remaining = 0;
         for partition in 0..n_partitions as i32 {
             let (low, high) = consumer
-                .fetch_watermarks(topic, partition, Duration::from_secs(10))
+                .fetch_watermarks(topic, partition, timeout)
                 .unwrap();
             remaining += high - low;
             assignment
@@ -8848,7 +8826,7 @@ pub mod test_http {
         let mut messages = Vec::new();
         while remaining > 0 {
             let message = consumer
-                .poll(Duration::from_secs(10))
+                .poll(timeout)
                 .expect("the topic has fewer messages than its watermarks say")
                 .unwrap();
             let key = serde_json::from_slice(message.key().unwrap()).unwrap();
@@ -8992,35 +8970,7 @@ pub mod test_http {
                 pipeline.step().await;
             }
 
-            // `step()` does not wait for the output thread to send its records, so wait for
-            // them.
-            timeout(Duration::from_secs(30), async {
-                loop {
-                    let stats = get_stats(&pipeline.servers[1]).await;
-                    let output = stats
-                        .outputs
-                        .iter()
-                        .find(|output| output.endpoint_name == "spread")
-                        .expect("host 1 runs the connector");
-                    if output.metrics.transmitted_records >= 300 {
-                        assert_eq!(output.metrics.transmitted_records, 300);
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("host 1 did not send all of the output");
-            for host in [0, 2] {
-                let stats = get_stats(&pipeline.servers[host]).await;
-                assert!(
-                    stats
-                        .outputs
-                        .iter()
-                        .all(|output| output.endpoint_name != "spread"),
-                    "host {host} runs the connector"
-                );
-            }
+            assert_host_1_sends_all(&pipeline, "spread", 300).await;
             let messages = read_topic(&kafka, topic, 3, 300).await;
             let ops = ops_by_id(&messages);
             assert_eq!(ops.len(), 300);
@@ -9073,34 +9023,24 @@ pub mod test_http {
                 pipeline.step().await;
             }
 
-            timeout(Duration::from_secs(30), async {
-                loop {
-                    let stats = get_stats(&pipeline.servers[1]).await;
-                    let output = stats
-                        .outputs
-                        .iter()
-                        .find(|output| output.endpoint_name == "spread")
-                        .expect("host 1 runs the connector");
-                    if output.metrics.transmitted_records >= 300 {
-                        assert_eq!(output.metrics.transmitted_records, 300);
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("host 1 did not send all of the output");
-            for host in [0, 2] {
-                let stats = get_stats(&pipeline.servers[host]).await;
-                assert!(
-                    stats
-                        .outputs
-                        .iter()
-                        .all(|output| output.endpoint_name != "spread"),
-                    "host {host} runs the connector"
-                );
-            }
+            assert_host_1_sends_all(&pipeline, "spread", 300).await;
         });
+    }
+
+    /// Returns how many records the part of output connector `endpoint` on each host has sent,
+    /// or `None` for a host that does not run the connector.
+    async fn sent_records(pipeline: &MultihostTestPipeline, endpoint: &str) -> Vec<Option<u64>> {
+        let mut sent = Vec::new();
+        for server in &pipeline.servers {
+            let stats = get_stats(server).await;
+            let mut outputs = stats.outputs.iter();
+            sent.push(
+                outputs
+                    .find(|output| output.endpoint_name == endpoint)
+                    .map(|output| output.metrics.transmitted_records),
+            );
+        }
+        sent
     }
 
     /// Waits until the parts of output connector `endpoint` on all of the
@@ -9110,26 +9050,25 @@ pub mod test_http {
         endpoint: &str,
         total: u64,
     ) -> Vec<u64> {
-        timeout(Duration::from_secs(30), async {
-            loop {
-                let mut shares = Vec::new();
-                for server in &pipeline.servers {
-                    let stats = get_stats(server).await;
-                    let output = stats
-                        .outputs
-                        .iter()
-                        .find(|output| output.endpoint_name == endpoint)
-                        .expect("every host runs the distributed connector");
-                    shares.push(output.metrics.transmitted_records);
-                }
-                if shares.iter().sum::<u64>() >= total {
-                    return shares;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        wait_for_value("the output of every host", || async {
+            let sent = sent_records(pipeline, endpoint).await.into_iter();
+            let shares: Option<Vec<u64>> = sent.collect();
+            let shares = shares.expect("every host runs the distributed connector");
+            (shares.iter().sum::<u64>() >= total).then_some(shares)
         })
         .await
-        .expect("the connector did not send all of its output")
+    }
+
+    /// Waits until host 1 of 3 has sent `total` records through output connector `endpoint`, and
+    /// checks that it sent no more and that no other host runs the connector.
+    async fn assert_host_1_sends_all(pipeline: &MultihostTestPipeline, endpoint: &str, total: u64) {
+        let sent = wait_for_value("the output of host 1", || async {
+            let sent = sent_records(pipeline, endpoint).await;
+            let records = sent[1].expect("host 1 runs the connector");
+            (records >= total).then_some(sent)
+        })
+        .await;
+        assert_eq!(sent, [None, Some(total), None]);
     }
 
     /// A distributed Delta Lake output on 3 hosts writes from every host but
@@ -9241,25 +9180,16 @@ pub mod test_http {
             let mut hosts =
                 MultihostTestPipeline::serve(engine, 2, 2, &config, &[("test_output1", 1)], &[]);
             hosts.activate_host(0, None).await;
-            let choices = timeout(Duration::from_secs(10), async {
-                loop {
-                    let mut response = hosts.servers[0]
-                        .get("/coordination/input/choices")
-                        .send()
-                        .await
-                        .unwrap();
-                    if response.status().is_success() {
-                        return response
-                            .json::<feldera_types::coordination::InputChoices>()
-                            .await
-                            .unwrap()
-                            .choices;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+            let choices = wait_for_value("the input choices of host 0", || async {
+                let request = hosts.servers[0].get("/coordination/input/choices");
+                let mut response = request.send().await.unwrap();
+                if !response.status().is_success() {
+                    return None;
                 }
+                let choices = response.json::<feldera_types::coordination::InputChoices>();
+                Some(choices.await.unwrap().choices)
             })
-            .await
-            .expect("host 0 never published its input choices");
+            .await;
             assert!(choices.is_empty(), "{choices:?}");
 
             let mut pipeline = hosts.activate(None).await.unwrap();
@@ -9278,17 +9208,7 @@ pub mod test_http {
                     .sum::<u64>(),
                 300
             );
-            let ids = timeout(Duration::from_secs(30), async {
-                loop {
-                    let ids = read_delta_table_ids(&table_uri).await;
-                    if ids.len() >= 300 {
-                        return ids;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await
-            .expect("the table never got the rows");
+            let ids = wait_for_delta_rows(&table_uri, 300).await;
             assert_eq!(ids, (0..300).collect::<Vec<i64>>());
         });
     }
@@ -9309,16 +9229,13 @@ pub mod test_http {
             hosts.activate_host(0, None).await;
             hosts.activate_host(1, None).await;
             // Host 1 has the leader.
-            let error = timeout(Duration::from_secs(30), async {
-                loop {
-                    if let PipelinePhase::InitializationError(error) = hosts.states[1].phase() {
-                        return error.to_string();
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+            let error = wait_for_value("the leader's host to refuse the start", || async {
+                match hosts.states[1].phase() {
+                    PipelinePhase::InitializationError(error) => Some(error.to_string()),
+                    _ => None,
                 }
             })
-            .await
-            .expect("the leader's host did not refuse to start");
+            .await;
             assert!(error.contains("URL of each host"), "{error}");
         });
     }
@@ -9442,17 +9359,8 @@ pub mod test_http {
                     "host {host} runs the connector"
                 );
             }
-            tokio::time::timeout(Duration::from_secs(30), async {
-                while read_delta_table_ids(&table_uri).await.len() < 300 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("the connector did not write the view");
-            assert_eq!(
-                read_delta_table_ids(&table_uri).await,
-                (0..300).collect::<Vec<i64>>()
-            );
+            let ids = wait_for_delta_rows(&table_uri, 300).await;
+            assert_eq!(ids, (0..300).collect::<Vec<i64>>());
         });
     }
 
@@ -9464,6 +9372,17 @@ pub mod test_http {
             return Vec::new();
         }
         read_delta_table(table_uri).await.1
+    }
+
+    /// Waits until the Delta Lake table at `table_uri` has at least `count` rows, and returns
+    /// the sorted `id`s of its rows.
+    #[cfg(feature = "with-deltalake")]
+    async fn wait_for_delta_rows(table_uri: &std::path::Path, count: usize) -> Vec<i64> {
+        wait_for_value("the rows in the table", || async {
+            let ids = read_delta_table_ids(table_uri).await;
+            (ids.len() >= count).then_some(ids)
+        })
+        .await
     }
 
     /// When the leader's part of a distributed Delta Lake output stops, the other parts' later
@@ -9502,14 +9421,12 @@ pub mod test_http {
                     .metrics
                     .num_transport_errors
             };
-            tokio::time::timeout(Duration::from_secs(30), async {
+            completes("the other parts to report their failed commits", async {
                 while transport_errors(&pipeline, 0) == 0 || transport_errors(&pipeline, 2) == 0 {
                     pipeline.step().await;
-                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
-            .await
-            .expect("the other parts should report their failed commits");
+            .await;
         });
     }
 
@@ -9588,30 +9505,23 @@ pub mod test_http {
             for _ in 0..4 {
                 pipeline.step().await;
             }
-            let errors = timeout(Duration::from_secs(30), async {
-                loop {
-                    let mut errors = Vec::new();
-                    let mut transmitted = 0;
-                    for server in &pipeline.servers {
-                        let stats = get_stats(server).await;
-                        let output = stats
-                            .outputs
-                            .iter()
-                            .find(|output| output.endpoint_name == "spread")
-                            .unwrap();
-                        errors.push(output.metrics.num_transport_errors);
-                        transmitted += output.metrics.transmitted_records;
-                    }
-                    assert_eq!(transmitted, 0);
-                    if errors.iter().all(|&e| e > 0) {
-                        return errors;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+            async_wait("every part to report the failed commit", || async {
+                let mut has_errors = true;
+                for server in &pipeline.servers {
+                    let stats = get_stats(server).await;
+                    let output = stats
+                        .outputs
+                        .iter()
+                        .find(|output| output.endpoint_name == "spread")
+                        .unwrap();
+                    assert_eq!(output.metrics.transmitted_records, 0);
+                    has_errors &= output.metrics.num_transport_errors > 0;
                 }
+                has_errors
             })
-            .await;
+            .await
+            .unwrap();
             set_mode(0o755);
-            errors.expect("every part should report the failed commit");
 
             let healths = async |pipeline: &MultihostTestPipeline| {
                 let mut healths = Vec::new();
@@ -9644,7 +9554,7 @@ pub mod test_http {
                 &[for_ids(300..600)],
             )
             .await;
-            timeout(Duration::from_secs(30), async {
+            completes("a later step to commit, with every part healthy", async {
                 loop {
                     pipeline.step().await;
                     let healthy = healths(&pipeline).await.iter().all(|health| {
@@ -9661,11 +9571,9 @@ pub mod test_http {
                     {
                         return;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
-            .await
-            .expect("a later step should commit, with every part healthy");
+            .await;
         });
     }
 
@@ -10065,17 +9973,7 @@ pub mod test_http {
             for _ in 0..3 {
                 pipeline.step().await;
             }
-            let ids = timeout(Duration::from_secs(30), async {
-                loop {
-                    let (_version, ids) = read_delta_table(&table_uri).await;
-                    if ids.len() >= 700 {
-                        return ids;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("the table never got the new rows"));
+            let ids = wait_for_delta_rows(&table_uri, 700).await;
             let expected: Vec<i64> = (0..300).flat_map(|id| [id, id]).chain(300..400).collect();
             assert_eq!(ids, expected);
         });
@@ -10152,16 +10050,12 @@ pub mod test_http {
                 )
                 .await
                 .unwrap();
-                timeout(Duration::from_secs(30), async {
-                    loop {
+                completes("the view to reach the table again", async {
+                    while read_delta_table(&table_uri).await.1.len() < 600 {
                         pipeline.step().await;
-                        if read_delta_table(&table_uri).await.1.len() >= 600 {
-                            break;
-                        }
                     }
                 })
-                .await
-                .unwrap_or_else(|_| panic!("the view never reached the table again"));
+                .await;
                 for _ in 0..3 {
                     pipeline.step().await;
                 }
@@ -10307,18 +10201,9 @@ pub mod test_http {
                 .unwrap();
             assert!(response.status().is_success());
 
-            let (snapshot_chunks, snapshot_records) = match timeout(
-                Duration::from_secs(10),
-                collect_output_chunks(&mut response, initial_data.iter().map(Updates::len).sum()),
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(error) => {
-                    print_stats(&server).await;
-                    panic!("timed out waiting for snapshot output: {error:?}");
-                }
-            };
+            let num_records = initial_data.iter().map(Updates::len).sum();
+            let (snapshot_chunks, snapshot_records) =
+                collect_output_chunks(&mut response, num_records).await;
             assert_eq!(snapshot_records, batches_zset(&initial_data));
             assert!(!snapshot_chunks.is_empty());
             assert!(snapshot_chunks.iter().all(|chunk| chunk.snapshot));
@@ -10331,12 +10216,9 @@ pub mod test_http {
                 .await;
             wait_for_completion(&server, &token).await;
 
-            let (delta_chunks, delta_records) = timeout(
-                Duration::from_secs(10),
-                collect_output_chunks(&mut response, follow_data.iter().map(Updates::len).sum()),
-            )
-            .await
-            .expect("timed out waiting for follow output");
+            let num_records = follow_data.iter().map(Updates::len).sum();
+            let (delta_chunks, delta_records) =
+                collect_output_chunks(&mut response, num_records).await;
             assert_eq!(delta_records, batches_zset(&follow_data));
             assert!(!delta_chunks.is_empty());
             assert!(delta_chunks.iter().all(|chunk| !chunk.snapshot));
@@ -10353,12 +10235,8 @@ pub mod test_http {
                 .unwrap();
             assert!(response2.status().is_success());
 
-            let (snapshot2_chunks, snapshot2_records) = timeout(
-                Duration::from_secs(10),
-                collect_output_chunks(&mut response2, all_data_len),
-            )
-            .await
-            .expect("timed out waiting for second connection snapshot");
+            let (snapshot2_chunks, snapshot2_records) =
+                collect_output_chunks(&mut response2, all_data_len).await;
 
             let mut all_expected = batches_zset(&initial_data);
             all_expected.add(&batches_zset(&follow_data)).unwrap();
@@ -10448,21 +10326,9 @@ pub mod test_http {
                 .unwrap();
             assert!(response.status().is_success());
 
-            let (snapshot_chunks, snapshot_records) = match timeout(
-                Duration::from_secs(10),
-                collect_output_chunks(&mut response, initial_data.iter().map(Updates::len).sum()),
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(error) => {
-                    print_stats(&server).await;
-                    panic!(
-                        "timed out waiting for snapshot output while paused: {error:?} \
-                 (expected the snapshot to be delivered without resuming)"
-                    );
-                }
-            };
+            let num_records = initial_data.iter().map(Updates::len).sum();
+            let (snapshot_chunks, snapshot_records) =
+                collect_output_chunks(&mut response, num_records).await;
             assert_eq!(snapshot_records, batches_zset(&initial_data));
             assert!(
                 !snapshot_chunks.is_empty(),
@@ -10727,6 +10593,28 @@ pub mod test_http {
         })
     }
 
+    /// Restarts the pipeline of `config_json`, whose checkpoint has the view `v0`, with the view
+    /// `v1` and a concurrent bootstrap, which makes no progress while `is_held`.
+    async fn start_held_bootstrap(
+        engine: &dyn PipelineTestEngine,
+        config_json: &serde_json::Value,
+        is_held: &Arc<AtomicBool>,
+    ) -> TestServer {
+        let circuit = identity(&[Some("v1")]);
+        let factory = engine.circuit_factory(&circuit, None).unwrap();
+        start_test_server_with_factory(
+            engine,
+            config_json,
+            Uuid::new_v4(),
+            BootstrapConfig::from(BootstrapPolicy::Allow).with_concurrent_bootstrap(true),
+            Some(test_program_ir("v1")),
+            hold_backfill(factory, is_held.clone()),
+            None,
+        )
+        .await
+        .0
+    }
+
     /// `total_processed_input_records` must not reach the pipeline's record
     /// count while the concurrent-bootstrap cutover still owes the endpoint the
     /// re-emission of its view.
@@ -10753,9 +10641,6 @@ pub mod test_http {
         let output_path = tempdir.path().join("output.csv");
         std::fs::create_dir(&storage_dir).unwrap();
 
-        // A one-record replay chunk stretches the background backfill over many
-        // pumps, so the pre-cutover window spans several samples of the
-        // endpoint's counters.
         let config_json = json!({
             "name": "test",
             "workers": 4,
@@ -10764,9 +10649,6 @@ pub mod test_http {
             },
             "storage": true,
             "clock_resolution_usecs": null,
-            "dev_tweaks": {
-                "splitter_chunk_size_records": 1,
-            },
             "inputs": {},
             "outputs": {
                 "test_output1": {
@@ -10786,7 +10668,7 @@ pub mod test_http {
             },
         });
 
-        let first_batch = test_batches(0, 2_000);
+        let first_batch = test_batches(0, 100);
         let ingested = batch_num_records(&first_batch);
 
         let (server, _) = start_test_server_with_state(
@@ -10801,7 +10683,7 @@ pub mod test_http {
         start_pipeline(&server).await;
         send_input(&server, &first_batch).await;
         wait_for_file_output(&output_path, &first_batch).await;
-        let (_, transmitted_before, _, _) = output_progress(&server).await;
+        let (_, transmitted_before) = output_progress(&server).await;
         assert_eq!(transmitted_before, ingested);
         suspend_pipeline(engine, &server, Some(&storage_dir)).await;
         drop(server);
@@ -10809,42 +10691,46 @@ pub mod test_http {
         // Restart with a changed view and concurrent bootstrap, feeding no new
         // input: every record the endpoint still owes is derived from the
         // `ingested` records the pipeline processed before the restart.
-        let (server, _) = start_test_server_with_state(
-            engine,
-            &config_json,
-            Uuid::new_v4(),
-            BootstrapConfig::from(BootstrapPolicy::Allow).with_concurrent_bootstrap(true),
-            &[Some("v1")],
-            Some(test_program_ir("v1")),
-        )
-        .await;
+        let is_held = Arc::new(AtomicBool::new(true));
+        let server = start_held_bootstrap(engine, &config_json, &is_held).await;
 
-        // Sample until the endpoint reports the pipeline's full progress. That
-        // reading promises the re-emission has reached the transport, so the
-        // transmitted count must already include it. Every sample before it
-        // must report less than full progress: the endpoint transmits the
-        // re-emission and takes its new progress reading in one move, leaving no
-        // sample in between.
-        let expected_transmitted = 2 * ingested;
-        let mut trace = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let sample = output_progress(&server).await;
-            trace.push(sample);
-            let (processed, transmitted, _queued, _phase) = sample;
-            if processed >= ingested {
-                assert_eq!(
-                    transmitted, expected_transmitted,
-                    "the endpoint reported {processed} processed records with the cutover \
-                 re-emission still owed; trace = {trace:?}"
-                );
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the endpoint never caught up with the cutover re-emission; trace = {trace:?}"
-            );
-        }
+        // Before the cutover the pipeline steps on, and no step gives the
+        // endpoint its progress.
+        let steps = async || {
+            get_stats(&server)
+                .await
+                .global_metrics
+                .total_initiated_steps
+        };
+        let first_step = steps().await;
+        async_wait("the pipeline to step during the backfill", || async {
+            steps().await >= first_step + 10
+        })
+        .await
+        .unwrap();
+        let (processed, _) = output_progress(&server).await;
+        assert!(
+            processed < ingested,
+            "the endpoint reported full progress before the cutover"
+        );
+        is_held.store(false, Ordering::Release);
+
+        // Once the endpoint reports the pipeline's full progress, the re-emission
+        // has reached the transport, so the transmitted count includes it. A
+        // sample reads the counters one after the other, so the transmitted
+        // count comes from the sample after the one with full progress.
+        async_wait(
+            "the endpoint to catch up with the cutover re-emission",
+            || async { output_progress(&server).await.0 >= ingested },
+        )
+        .await
+        .unwrap();
+        let (_, transmitted) = output_progress(&server).await;
+        assert_eq!(
+            transmitted,
+            2 * ingested,
+            "the endpoint reported full progress with the cutover re-emission still owed"
+        );
 
         // The re-emission is also on disk: the modified connector re-truncates
         // the file, so it holds the new view's full contents.
@@ -10875,7 +10761,7 @@ pub mod test_http {
         engine: &dyn PipelineTestEngine,
     ) {
         use crate::test::suites::controller::{
-            OUTPUT_TIMEOUT_MS, checkpoint_buffered_output, output_endpoint_metrics,
+            checkpoint_buffered_output, output_endpoint_metrics,
         };
         use feldera_adapterlib::test::wait;
 
@@ -10920,11 +10806,10 @@ pub mod test_http {
 
         // The snapshot bypasses the buffer. The buffer then holds the full view from cutover.
         let metrics = || output_endpoint_metrics(&controller, "test_output1");
-        wait(
-            || metrics().buffered_records == records as u64,
-            OUTPUT_TIMEOUT_MS,
-        )
-        .expect("the endpoint did not buffer the re-emission");
+        wait("the endpoint to buffer the re-emission", || {
+            metrics().buffered_records == records as u64
+        })
+        .unwrap();
         let before = metrics();
         assert_eq!(before.transmitted_records, records as u64);
         assert_eq!(
@@ -10936,11 +10821,10 @@ pub mod test_http {
         );
 
         controller.pause_output_endpoint("test_output1").unwrap();
-        wait(
-            || metrics().total_processed_input_records == records as u64,
-            OUTPUT_TIMEOUT_MS,
-        )
-        .expect("the endpoint did not report the re-emission");
+        wait("the endpoint to report the re-emission", || {
+            metrics().total_processed_input_records == records as u64
+        })
+        .unwrap();
         assert_eq!(metrics().transmitted_records, 2 * records as u64);
         controller.stop().unwrap();
     }
@@ -11163,9 +11047,6 @@ pub mod test_http {
             let output_path = tempdir.path().join("output.csv");
             std::fs::create_dir(&storage_dir).unwrap();
 
-            // A one-record replay chunk stretches the backfill over many steps, so
-            // the transaction opens before the backfill commits.  The backfill takes
-            // about 20 times as long as opening the transaction.
             let config_json = json!({
                 "name": "test",
                 "workers": 4,
@@ -11174,9 +11055,6 @@ pub mod test_http {
                 },
                 "storage": true,
                 "clock_resolution_usecs": null,
-                "dev_tweaks": {
-                    "splitter_chunk_size_records": 1,
-                },
                 "inputs": {},
                 "outputs": {
                     "test_output1": {
@@ -11195,7 +11073,7 @@ pub mod test_http {
                 },
             });
 
-            let first_batch = test_batches(0, 20_000);
+            let first_batch = test_batches(0, 100);
             let (server, _) = start_test_server_with_state(
                 engine,
                 &config_json,
@@ -11211,38 +11089,35 @@ pub mod test_http {
             suspend_pipeline(engine, &server, Some(&storage_dir)).await;
             drop(server);
 
-            let (server, _) = start_test_server_with_state(
-                engine,
-                &config_json,
-                Uuid::new_v4(),
-                BootstrapConfig::from(BootstrapPolicy::Allow).with_concurrent_bootstrap(true),
-                &[Some("v1")],
-                Some(test_program_ir("v1")),
-            )
-            .await;
+            // The backfill waits until the transaction is open.
+            let is_held = Arc::new(AtomicBool::new(true));
+            let server = start_held_bootstrap(engine, &config_json, &is_held).await;
             start_transaction(&server).await;
+            async_wait("the transaction to open", || async {
+                get_stats(&server).await.global_metrics.transaction_status
+                    == TransactionStatus::TransactionInProgress
+            })
+            .await
+            .unwrap();
             assert_eq!(
                 get_stats(&server)
                     .await
                     .global_metrics
                     .concurrent_bootstrap_phase,
-                ConcurrentBootstrapPhase::ConcurrentBootstrapping,
-                "the backfill finished before the transaction opened"
+                ConcurrentBootstrapPhase::ConcurrentBootstrapping
             );
+            is_held.store(false, Ordering::Release);
 
             // The cutover waits for the transaction.
-            async_wait(
-                || async {
-                    get_stats(&server)
-                        .await
-                        .global_metrics
-                        .concurrent_bootstrap_phase
-                        == ConcurrentBootstrapPhase::Synchronizing
-                },
-                20_000,
-            )
+            async_wait("the backfill to finish", || async {
+                get_stats(&server)
+                    .await
+                    .global_metrics
+                    .concurrent_bootstrap_phase
+                    == ConcurrentBootstrapPhase::Synchronizing
+            })
             .await
-            .expect("the backfill never finished");
+            .unwrap();
             assert_eq!(
                 get_stats(&server).await.global_metrics.transaction_status,
                 TransactionStatus::TransactionInProgress
@@ -11252,25 +11127,22 @@ pub mod test_http {
             // stays queued.  (`force` gets it past the pause.)
             let _: CompletionTokenResponse = TestHttpSender::send_stream_deserialize_resp(
                 server.post("/ingress/test_input1?force=true"),
-                &test_batches(100_000, 10),
+                &test_batches(100, 10),
             )
             .await;
             commit_transaction(&server).await;
 
-            let finished = async_wait(
-                || async {
-                    let stats = get_stats(&server).await;
-                    stats.global_metrics.transaction_status == TransactionStatus::NoTransaction
-                        && stats.global_metrics.concurrent_bootstrap_phase
-                            == ConcurrentBootstrapPhase::Inactive
-                },
-                20_000,
-            )
+            let finished = async_wait("the end of the concurrent bootstrap", || async {
+                let stats = get_stats(&server).await;
+                stats.global_metrics.transaction_status == TransactionStatus::NoTransaction
+                    && stats.global_metrics.concurrent_bootstrap_phase
+                        == ConcurrentBootstrapPhase::Inactive
+            })
             .await;
             if finished.is_err() {
                 let stats = get_stats(&server).await;
                 panic!(
-                    "after 20 s, the transaction is {:?} and the bootstrap is {:?}, after {} steps",
+                    "the transaction is {:?} and the bootstrap is {:?}, after {} steps",
                     stats.global_metrics.transaction_status,
                     stats.global_metrics.concurrent_bootstrap_phase,
                     stats.global_metrics.total_initiated_steps,
@@ -11278,15 +11150,11 @@ pub mod test_http {
             }
 
             // The input queued during the cutover goes into a later transaction.
-            async_wait(
-                || async {
-                    adhoc_query_count(&server, "SELECT COUNT(*) AS c FROM test_output1").await
-                        == 20_010
-                },
-                20_000,
-            )
+            async_wait("the input queued during the cutover", || async {
+                adhoc_query_count(&server, "SELECT COUNT(*) AS c FROM test_output1").await == 110
+            })
             .await
-            .expect("the input queued during the cutover was lost");
+            .unwrap();
         })
     }
 
@@ -11614,37 +11482,12 @@ pub mod test_http {
             .await;
             start_pipeline(&server).await;
 
-            let resp = server
-                .post("/checkpoint")
-                .send()
+            // The checkpoint is complete before the crash, so that the crash does not race the
+            // checkpoint write.
+            let stale_incarnation_uuid = request_checkpoint(&server)
                 .await
-                .unwrap()
-                .json::<CheckpointResponse>()
-                .await
-                .unwrap();
-            let seq = resp.checkpoint_sequence_number;
-            let stale_incarnation_uuid = resp
                 .incarnation_uuid
                 .expect("a current-version server always stamps a real incarnation on /checkpoint");
-
-            // Wait for the checkpoint to actually complete before crashing, so
-            // the crash below can't race the in-flight checkpoint write.
-            let start = Instant::now();
-            loop {
-                let status = server
-                    .get("/checkpoint_status")
-                    .send()
-                    .await
-                    .unwrap()
-                    .json::<CheckpointStatus>()
-                    .await
-                    .unwrap();
-                if status.success == Some(seq) {
-                    break;
-                }
-                assert!(start.elapsed() < Duration::from_secs(20));
-                sleep(Duration::from_millis(50));
-            }
 
             // Simulate the pipeline process dying and a new one starting in its
             // place, e.g. a pod eviction; the new process gets a fresh
@@ -11691,36 +11534,40 @@ pub mod test_http {
         })
     }
 
-    /// Takes a checkpoint through `POST /checkpoint`, waits for it, and returns its uuid.
-    async fn take_checkpoint(server: &TestServer, state: &ServerState) -> Uuid {
-        let sequence_number = server
+    /// Takes a checkpoint through `POST /checkpoint`, waits for it, and returns the answer to the
+    /// request.
+    async fn request_checkpoint(server: &TestServer) -> CheckpointResponse {
+        let response = server
             .post("/checkpoint")
             .send()
             .await
             .unwrap()
             .json::<CheckpointResponse>()
             .await
-            .unwrap()
-            .checkpoint_sequence_number;
-        let completed = async_wait(
-            || async {
-                let status = server
-                    .get("/checkpoint_status")
-                    .send()
-                    .await
-                    .unwrap()
-                    .json::<CheckpointStatus>()
-                    .await
-                    .unwrap();
-                status.success == Some(sequence_number)
-            },
-            default_timeout_ms(),
-        )
+            .unwrap();
+        let sequence_number = response.checkpoint_sequence_number;
+        let completed = async_wait("the checkpoint to complete", || async {
+            let status = server
+                .get("/checkpoint_status")
+                .send()
+                .await
+                .unwrap()
+                .json::<CheckpointStatus>()
+                .await
+                .unwrap();
+            status.success == Some(sequence_number)
+        })
         .await;
         assert!(
             completed.is_ok(),
             "checkpoint {sequence_number} never completed"
         );
+        response
+    }
+
+    /// Takes a checkpoint through `POST /checkpoint`, waits for it, and returns its uuid.
+    async fn take_checkpoint(server: &TestServer, state: &ServerState) -> Uuid {
+        request_checkpoint(server).await;
         state
             .checkpoint_state
             .lock()
@@ -11738,9 +11585,7 @@ pub mod test_http {
             use std::os::unix::fs::PermissionsExt;
 
             async fn checkpoint(state: &ServerState) -> Result<bool, Arc<ControllerError>> {
-                timeout(Duration::from_secs(20), checkpoint_before_exit(state))
-                    .await
-                    .expect("the SIGTERM checkpoint must not hang")
+                completes("the SIGTERM checkpoint", checkpoint_before_exit(state)).await
             }
 
             ensure_default_crypto_provider();
@@ -11873,7 +11718,6 @@ pub mod test_http {
         inner: crate::transport::http::HttpInputEndpoint,
         controller: Controller,
         min_steps_while_opening: u64,
-        has_stepped_while_opening: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl feldera_adapterlib::transport::InputEndpoint for StepsDuringOpenEndpoint {
@@ -11892,16 +11736,11 @@ pub mod test_http {
         ) -> anyhow::Result<Box<dyn feldera_adapterlib::transport::InputReader>> {
             let metrics = &self.controller.status().global_metrics;
             let target_steps = metrics.total_completed_steps() + self.min_steps_while_opening;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                if metrics.total_completed_steps() >= target_steps {
-                    self.has_stepped_while_opening
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                    break;
-                }
+            wait("the steps that run while the endpoint opens", || {
                 self.controller.request_step();
-                sleep(Duration::from_millis(10));
-            }
+                metrics.total_completed_steps() >= target_steps
+            })
+            .unwrap();
             self.inner.open(consumer, parser, schema, resume_info)
         }
     }
@@ -11928,7 +11767,6 @@ pub mod test_http {
             let http_config = feldera_types::transport::http::HttpInputConfig {
                 name: endpoint_name.to_string(),
             };
-            let has_stepped_while_opening = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let endpoint_config = feldera_types::config::InputEndpointConfig::new(
                 "test_input1",
                 feldera_types::config::ConnectorConfig::new(
@@ -11952,15 +11790,10 @@ pub mod test_http {
                         ),
                         controller: controller.clone(),
                         min_steps_while_opening: 2,
-                        has_stepped_while_opening: has_stepped_while_opening.clone(),
                     }),
                     None,
                 )
                 .unwrap();
-            assert!(
-                has_stepped_while_opening.load(std::sync::atomic::Ordering::Relaxed),
-                "the circuit stalled on a step that ran while the endpoint was opening"
-            );
 
             send_input(&server, &[for_ids([1, 2])]).await;
             controller.initiate_stop();
@@ -11985,9 +11818,7 @@ pub mod test_http {
             )
             .await;
             start_pipeline(&server).await;
-            let result = timeout(Duration::from_secs(20), checkpoint_before_exit(&state))
-                .await
-                .expect("the SIGTERM checkpoint must not hang");
+            let result = completes("the SIGTERM checkpoint", checkpoint_before_exit(&state)).await;
             assert!(!result.unwrap());
 
             let error = ControllerError::io_error("test", std::io::Error::other("test"));
@@ -12163,7 +11994,7 @@ pub mod test_http {
         let port_file = tempdir.path().join(SERVER_PORT_FILE);
         let start = || -> (KillOnDrop, String) {
             let _ = std::fs::remove_file(&port_file);
-            let child = KillOnDrop(
+            let mut child = KillOnDrop(
                 Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", &test_name, "--nocapture"])
                     .env(DIR, tempdir.path())
@@ -12171,17 +12002,20 @@ pub mod test_http {
                     .spawn()
                     .unwrap(),
             );
-            let start = Instant::now();
-            let port = loop {
-                if let Ok(port) = std::fs::read_to_string(&port_file) {
-                    break port.trim().to_string();
-                }
-                assert!(start.elapsed() < Duration::from_secs(60), "no port file");
-                sleep(Duration::from_millis(100));
-            };
-            (child, format!("http://127.0.0.1:{port}"))
+            wait("the port file", || {
+                let exit = child.0.try_wait().unwrap();
+                assert!(exit.is_none(), "the pipeline exited: {exit:?}");
+                port_file.exists()
+            })
+            .unwrap();
+            let port = std::fs::read_to_string(&port_file).unwrap();
+            (child, format!("http://127.0.0.1:{}", port.trim()))
         };
-        let client = reqwest::blocking::Client::new();
+        // A push that timed out could still arrive, and its retry would push the rows again.
+        let client = reqwest::blocking::Client::builder()
+            .timeout(default_timeout())
+            .build()
+            .unwrap();
         let count = |url: &str| -> Option<i64> {
             let qs = form_urlencoded::Serializer::new(String::new())
                 .append_pair("sql", "SELECT COUNT(*) AS c FROM test_output1")
@@ -12192,58 +12026,38 @@ pub mod test_http {
             let row: serde_json::Value = serde_json::from_str(text.lines().next()?).ok()?;
             row["c"].as_i64()
         };
-        let wait_for = |what: &str, mut done: Box<dyn FnMut() -> bool + '_>| {
-            let start = Instant::now();
-            while !done() {
-                assert!(start.elapsed() < Duration::from_secs(60), "{what}");
-                sleep(Duration::from_millis(100));
-            }
-        };
         let sigterm = |mut child: KillOnDrop| {
             signal::kill(Pid::from_raw(child.0.id() as i32), signal::SIGTERM).unwrap();
-            let start = Instant::now();
-            let status = loop {
-                if let Some(status) = child.0.try_wait().unwrap() {
-                    break status;
-                }
-                assert!(
-                    start.elapsed() < Duration::from_secs(60),
-                    "the pipeline did not exit on SIGTERM"
-                );
-                sleep(Duration::from_millis(100));
-            };
+            wait("the pipeline to exit on SIGTERM", || {
+                child.0.try_wait().unwrap().is_some()
+            })
+            .unwrap();
+            let status = child.0.wait().unwrap();
             assert_eq!(status.signal(), Some(signal::SIGTERM as i32), "{status}");
         };
 
         let (child, url) = start();
-        wait_for(
-            "the pipeline did not take the input",
-            Box::new(|| {
-                let rows: String = (0..10).map(|id| format!("{id},false,,\n")).collect();
-                client
-                    .post(format!("{url}/ingress/test_input1"))
-                    .body(rows)
-                    .send()
-                    .is_ok_and(|r| r.status().is_success())
-            }),
-        );
-        wait_for(
-            "the input did not reach the view",
-            Box::new(|| count(&url) == Some(10)),
-        );
+        wait("the pipeline to take the input", || {
+            let rows: String = (0..10).map(|id| format!("{id},false,,\n")).collect();
+            client
+                .post(format!("{url}/ingress/test_input1"))
+                .body(rows)
+                .send()
+                .is_ok_and(|r| r.status().is_success())
+        })
+        .unwrap();
+        wait("the input to reach the view", || count(&url) == Some(10)).unwrap();
         sigterm(child);
 
         // No checkpoint holds the rows, so only an engine that keeps each
         // committed transaction restores them.
         let (child, url) = start();
         let mut restored = None;
-        wait_for(
-            "the restarted pipeline did not answer",
-            Box::new(|| {
-                restored = count(&url);
-                restored.is_some()
-            }),
-        );
+        wait("the restarted pipeline to answer", || {
+            restored = count(&url);
+            restored.is_some()
+        })
+        .unwrap();
         sigterm(child);
         let kept = if engine.has(Capability::DurableCommits) {
             10
@@ -12369,12 +12183,7 @@ pub mod test_http {
             wait_for_completion(&server, &token).await;
 
             let step = get_completion_status(&server, &token).await.step.unwrap();
-            let (chunks, records) = timeout(
-                Duration::from_secs(10),
-                collect_output_chunks_through_step(&mut egress, step),
-            )
-            .await
-            .expect("the chunk that ends the step arrives although the step changed nothing");
+            let (chunks, records) = collect_output_chunks_through_step(&mut egress, step).await;
             assert!(records.is_empty(), "{records:?}");
             assert!(chunks.iter().all(|chunk| chunk.text_data.is_none()));
         })
@@ -12523,17 +12332,28 @@ pub mod test_http {
         });
     }
 
-    /// Regression test for issue #6231.
-    /// In a pipeline without output connectors, the number of completed records,
-    /// completed steps, and the `pipeline_complete` flag are updated before the current transaction
-    /// completes.
+    /// Waits until the circuit has taken `count` records, committed or not.
+    async fn wait_for_processed_records(server: &TestServer, count: u64) {
+        async_wait("the circuit to take the input", || async {
+            get_stats(server)
+                .await
+                .global_metrics
+                .total_processed_records
+                == count
+        })
+        .await
+        .unwrap();
+    }
+
+    /// In a pipeline without output connectors, the number of completed records and the
+    /// `pipeline_complete` flag change only when the open transaction commits.
     #[engine_test]
     pub fn transaction_completion_without_output_connectors(engine: &dyn PipelineTestEngine) {
         actix_web::rt::System::new().block_on(async {
             ensure_default_crypto_provider();
 
             let data = vec![for_ids([1, 2, 3])];
-            let input_records = data.iter().map(Updates::len).sum::<usize>() as u64;
+            let input_records = 2 * batch_num_records(&data);
 
             // Keep the controller free of configured output connectors.  This
             // exercises the no-output path in completion accounting instead of
@@ -12554,9 +12374,11 @@ pub mod test_http {
                     .await;
             println!("completion token: {token}");
 
-            // Give the pipeline time to process the input inside the transaction.
-            // Before commit, records must not be reported as completed.
-            sleep(Duration::from_millis(5000));
+            // The step that takes the second push comes after the end of the step that took the
+            // first, which must not report its records as completed before the commit.
+            wait_for_processed_records(&server, batch_num_records(&data)).await;
+            send_input_no_wait(&server, &data).await;
+            wait_for_processed_records(&server, input_records).await;
             let stats = get_stats(&server).await;
             assert!(!stats.global_metrics.pipeline_complete);
             assert_eq!(stats.global_metrics.total_completed_records, 0);
@@ -12568,24 +12390,18 @@ pub mod test_http {
             commit_transaction(&server).await;
 
             // Wait for the transaction to commit.
-            async_wait(
-                || async {
-                    let stats = get_stats(&server).await;
-                    stats.global_metrics.transaction_status == TransactionStatus::NoTransaction
-                },
-                20_000,
-            )
+            async_wait("the end of the transaction", || async {
+                let stats = get_stats(&server).await;
+                stats.global_metrics.transaction_status == TransactionStatus::NoTransaction
+            })
             .await
             .unwrap();
 
-            async_wait(
-                || async {
-                    let CompletionStatusResponse { status, .. } =
-                        get_completion_status(&server, &token).await;
-                    status == CompletionStatus::Complete
-                },
-                20_000,
-            )
+            async_wait("the completion token", || async {
+                let CompletionStatusResponse { status, .. } =
+                    get_completion_status(&server, &token).await;
+                status == CompletionStatus::Complete
+            })
             .await
             .unwrap();
 

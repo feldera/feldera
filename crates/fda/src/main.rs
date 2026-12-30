@@ -4283,6 +4283,7 @@ mod tests {
         ProgramError, RustCompilationInfo, SqlCompilationInfo, SqlCompilerMessage,
         TransactionInitiators,
     };
+    use feldera_test::recv;
     use feldera_types::duration::ConfigDuration;
     use feldera_types::size::ConfigSize;
     use serde_json::json;
@@ -4351,7 +4352,6 @@ mod tests {
             assert_eq!(transaction_to_commit(&retry, Some(5)), Ok(5), "{retry:?}");
         }
     }
-    use std::time::Duration;
 
     /// A duration key stores what the user typed as a duration. One field
     /// holds the setting, so nothing is left behind under an older spelling.
@@ -4779,7 +4779,7 @@ error: failed to compile\n"
             auth: None,
             oidc_token_file: None,
             headers: headers.iter().map(|header| header.to_string()).collect(),
-            timeout_secs: Some(10),
+            timeout_secs: None,
             tenant: None,
             retries: 0,
         }
@@ -4800,10 +4800,7 @@ error: failed to compile\n"
             .send()
             .await
             .expect("the test server answers with an empty list");
-        recorded
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the server recorded the request")
-            .to_lowercase()
+        recv("the request", recorded).to_lowercase()
     }
 
     /// Every `--header` reaches the server: this is how a deployment behind an
@@ -4876,10 +4873,7 @@ error: failed to compile\n"
             .upgrade()
             .send()
             .await;
-        let head = recorded
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the server recorded the upgrade request")
-            .to_lowercase();
+        let head = recv("the upgrade request", &recorded).to_lowercase();
         assert!(head.contains("upgrade: websocket"), "{head}");
         assert!(head.contains("cookie: session=abc"), "{head}");
     }

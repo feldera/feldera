@@ -45,7 +45,8 @@ from feldera.enums import FaultToleranceModel
 from feldera.runtime_config import RuntimeConfig
 from feldera.testutils import FELDERA_TEST_NUM_HOSTS, FELDERA_TEST_NUM_WORKERS
 from tests import TEST_CLIENT, enterprise_only
-from tests.utils import IcebergTestLocation, wait_for_condition
+from tests.utils import IcebergTestLocation
+from tests.wait import wait_for_condition
 
 TABLE = "t"
 CONNECTOR = "iceberg_in"
@@ -347,7 +348,7 @@ def _all_records_completed(pipeline) -> bool:
     return metrics.total_completed_records >= metrics.total_input_records
 
 
-def _wait_for_completed(pipeline, pipeline_name: str, timeout_s: float = 120.0) -> None:
+def _wait_for_completed(pipeline, pipeline_name: str) -> None:
     """Wait until the snapshot has been read *and* is queryable.
 
     The phase gauge is a reader-side signal: the connector sets it right after
@@ -364,14 +365,10 @@ def _wait_for_completed(pipeline, pipeline_name: str, timeout_s: float = 120.0) 
     wait_for_condition(
         "iceberg snapshot completed (phase == 2)",
         lambda: _phase_from_metrics(pipeline_name) == 2,
-        timeout_s=timeout_s,
-        poll_interval_s=0.2,
     )
     wait_for_condition(
         "every ingested record processed to completion",
         lambda: _all_records_completed(pipeline),
-        timeout_s=timeout_s,
-        poll_interval_s=0.2,
     )
 
 
@@ -525,8 +522,6 @@ def test_iceberg_snapshot_uuid_from_string(pipeline_name):
         wait_for_condition(
             "parse error for the batch with a malformed UUID",
             lambda: bad_status().metrics.num_parse_errors > 0,
-            timeout_s=60.0,
-            poll_interval_s=0.5,
         )
         assert "UUID parsing failed" in bad_status().parse_errors[0].message
         assert list(pipeline.query("SELECT * FROM t_bad")) == []
@@ -660,8 +655,6 @@ def test_iceberg_ordered_resume_skips_ingested(pipeline_name):
         wait_for_condition(
             "iceberg ordered read ingested at least one record",
             lambda: _metric_int(pipeline_name, _RECORDS_METRIC) > 0,
-            timeout_s=120.0,
-            poll_interval_s=0.05,
         )
 
         pipeline.checkpoint(wait=True)

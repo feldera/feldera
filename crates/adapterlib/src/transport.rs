@@ -2394,19 +2394,19 @@ mod test {
 #[cfg(test)]
 mod transaction_boundary_tests {
     use std::hash::Hasher;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, LazyLock, Mutex};
     use std::time::{Duration, Instant};
 
     use anyhow::Error as AnyError;
     use feldera_types::adapter_stats::ConnectorHealth;
     use feldera_types::config::FtModel;
     use feldera_types::coordination::Completion;
+    use jiff::Timestamp;
 
     use feldera_types::transaction::TransactionId;
 
     use super::{InputConsumer, InputQueue, InputQueueEntry, Resume, Watermark};
     use crate::format::{BufferSize, InputBuffer, ParseError};
-    use jiff::Timestamp;
 
     /// What the pipeline does with the connector's requests.
     #[derive(Default)]
@@ -2578,10 +2578,12 @@ mod transaction_boundary_tests {
 
     /// A queue entry with records `ids`.
     fn records(pipeline: &Pipeline, ids: &[u32]) -> InputQueueEntry<(), Box<dyn InputBuffer>> {
-        InputQueueEntry::new_with_aux(Timestamp::now(), ()).with_buffer(Some(Box::new(Records {
-            ids: ids.to_vec(),
-            pipeline: pipeline.clone(),
-        })
+        InputQueueEntry::new_with_aux(Timestamp::UNIX_EPOCH, ()).with_buffer(Some(Box::new(
+            Records {
+                ids: ids.to_vec(),
+                pipeline: pipeline.clone(),
+            },
+        )
             as Box<dyn InputBuffer>))
     }
 
@@ -2608,13 +2610,13 @@ mod transaction_boundary_tests {
 
     /// A queue entry with `n` records that the circuit refuses.
     fn refused(n: usize) -> InputQueueEntry<(), Box<dyn InputBuffer>> {
-        InputQueueEntry::new_with_aux(Timestamp::now(), ())
+        InputQueueEntry::new_with_aux(Timestamp::UNIX_EPOCH, ())
             .with_buffer(Some(Box::new(Refused(n)) as Box<dyn InputBuffer>))
     }
 
     /// A queue entry with no records.
     fn marker() -> InputQueueEntry<(), Box<dyn InputBuffer>> {
-        InputQueueEntry::new_with_aux(Timestamp::now(), ())
+        InputQueueEntry::new_with_aux(Timestamp::UNIX_EPOCH, ())
     }
 
     /// The two ways that a connector flushes its queue.
@@ -2859,36 +2861,37 @@ mod transaction_boundary_tests {
         }
     }
 
-    /// Makes the queue's clock read `start + elapsed` on this thread.
-    fn set_clock(start: Instant, elapsed: Duration) {
-        super::FAKE_NOW.with(|now| now.set(Some(start + elapsed)));
+    static CLOCK_START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+    /// Makes the queue's clock read `elapsed` after its start on this thread.
+    fn set_clock(elapsed: Duration) {
+        super::FAKE_NOW.with(|now| now.set(Some(*CLOCK_START + elapsed)));
     }
 
     /// A connector that waits a long time for a boundary reports it.
     #[test]
     fn long_waits_are_reported() {
         let threshold = super::BOUNDARY_WARNING_THRESHOLD;
-        let start = Instant::now();
-        set_clock(start, Duration::ZERO);
+        set_clock(Duration::ZERO);
         let pipeline = Pipeline::default();
         let queue = InputQueue::new(Box::new(pipeline.clone()));
         queue.push_entry(marker().with_start_transaction(Some(None)), Vec::new());
         queue.flush_with_aux();
-        set_clock(start, threshold - Duration::from_nanos(1));
+        set_clock(threshold - Duration::from_nanos(1));
         queue.flush_with_aux();
         assert_eq!(pipeline.0.lock().unwrap().errors.len(), 0);
 
-        set_clock(start, threshold);
+        set_clock(threshold);
         queue.flush_with_aux();
         let errors = std::mem::take(&mut pipeline.0.lock().unwrap().errors);
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("to open the transaction"), "{errors:?}");
 
         // Not again until the wait doubles.
-        set_clock(start, threshold * 2 - Duration::from_nanos(1));
+        set_clock(threshold * 2 - Duration::from_nanos(1));
         queue.flush_with_aux();
         assert_eq!(pipeline.0.lock().unwrap().errors.len(), 0);
-        set_clock(start, threshold * 2);
+        set_clock(threshold * 2);
         queue.flush_with_aux();
         assert_eq!(pipeline.0.lock().unwrap().errors.len(), 1);
     }
@@ -2897,8 +2900,7 @@ mod transaction_boundary_tests {
     /// report the wait.
     #[test]
     fn waits_without_input_are_not_reported() {
-        let start = Instant::now();
-        set_clock(start, Duration::ZERO);
+        set_clock(Duration::ZERO);
         let pipeline = Pipeline::default();
         pipeline.set_open(Some(1));
         let queue = InputQueue::new(Box::new(pipeline.clone()));
@@ -2912,7 +2914,7 @@ mod transaction_boundary_tests {
         assert_eq!(pipeline.take_flushed(), [(1, true)]);
 
         // The transaction stays open, but nothing waits for it to close.
-        set_clock(start, super::BOUNDARY_WARNING_THRESHOLD);
+        set_clock(super::BOUNDARY_WARNING_THRESHOLD);
         queue.flush_with_aux();
         assert_eq!(pipeline.0.lock().unwrap().errors.len(), 0);
     }
@@ -2964,11 +2966,11 @@ mod transaction_boundary_model_tests {
     use feldera_types::config::FtModel;
     use feldera_types::coordination::Completion;
     use feldera_types::transaction::TransactionId;
+    use jiff::Timestamp;
     use proptest::prelude::*;
 
     use super::{InputConsumer, InputQueue, InputQueueEntry, Resume, Watermark};
     use crate::format::{BufferSize, InputBuffer, ParseError};
-    use jiff::Timestamp;
 
     /// What one host reports, and what the coordinator has seen of it.
     #[derive(Default)]
@@ -3241,7 +3243,7 @@ mod transaction_boundary_model_tests {
                 }) as Box<dyn InputBuffer>
             });
             self.queue.push_entry(
-                InputQueueEntry::new_with_aux(Timestamp::now(), ())
+                InputQueueEntry::new_with_aux(Timestamp::UNIX_EPOCH, ())
                     .with_buffer(buffer)
                     .with_start_transaction(entry.start.then_some(None))
                     .with_commit_transaction(entry.commit),
@@ -3450,10 +3452,10 @@ mod synchronized_queue_tests {
     use feldera_types::adapter_stats::ConnectorHealth;
     use feldera_types::config::FtModel;
     use feldera_types::coordination::{Completion, InputFloor, OrderKey};
+    use jiff::Timestamp;
 
     use super::{InputConsumer, InputQueue, InputQueueEntry, Resume, Watermark};
     use crate::format::{BufferSize, InputBuffer, ParseError};
-    use jiff::Timestamp;
 
     /// What the connector reported: the records buffered and held, the IDs
     /// flushed, and the floors reported.
@@ -3564,14 +3566,13 @@ mod synchronized_queue_tests {
         queue.set_push_lower(Some(key(lower)));
         for id in ids {
             queue.push_entry(
-                InputQueueEntry::new_with_aux(Timestamp::now(), ()).with_buffer(Some(Box::new(
-                    Records {
+                InputQueueEntry::new_with_aux(Timestamp::UNIX_EPOCH, ()).with_buffer(Some(
+                    Box::new(Records {
                         ids: vec![*id],
                         consumer: consumer.clone(),
                         on_flush: None,
-                    },
-                )
-                    as Box<dyn InputBuffer>)),
+                    }) as Box<dyn InputBuffer>,
+                )),
                 Vec::new(),
             );
         }
@@ -3581,7 +3582,7 @@ mod synchronized_queue_tests {
     /// Pushes an entry without records, as a connector's resume information.
     fn push_aux(queue: &InputQueue) {
         queue.push_entry(
-            InputQueueEntry::new_with_aux(Timestamp::now(), ()),
+            InputQueueEntry::new_with_aux(Timestamp::UNIX_EPOCH, ()),
             Vec::new(),
         );
     }
@@ -3687,8 +3688,8 @@ mod synchronized_queue_tests {
         let seen = Arc::new(Mutex::new(None));
         queue.set_push_lower(Some(key(0)));
         queue.push_entry(
-            InputQueueEntry::new_with_aux(Timestamp::now(), ()).with_buffer(Some(
-                Box::new(Records {
+            InputQueueEntry::new_with_aux(Timestamp::UNIX_EPOCH, ()).with_buffer(Some(Box::new(
+                Records {
                     ids: vec![1],
                     consumer: consumer.clone(),
                     on_flush: Some(Box::new({
@@ -3700,8 +3701,9 @@ mod synchronized_queue_tests {
                             *seen.lock().unwrap() = consumer.state().reported.last().cloned();
                         }
                     })),
-                }) as Box<dyn InputBuffer>,
-            )),
+                },
+            )
+                as Box<dyn InputBuffer>)),
             Vec::new(),
         );
         queue.set_push_lower(None);

@@ -1,4 +1,3 @@
-import time
 from feldera import PipelineBuilder
 from feldera.rest.errors import FelderaAPIError
 from feldera.enums import PipelineStatus
@@ -96,13 +95,4 @@ def cause_error_and_wait_for_stopped(pipeline):
             f"Response should be 200 OK but is: {response.status_code} with body: {response.json()}"
         )
 
-    # It should stop with an error within 60 seconds
-    timeout_s = 60
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if pipeline.status() == PipelineStatus.STOPPED:
-            return
-        time.sleep(0.2)
-    raise TimeoutError(
-        f"Timed out waiting for pipeline '{pipeline.name}' to stop with an error"
-    )
+    pipeline.wait_for_status(PipelineStatus.STOPPED)

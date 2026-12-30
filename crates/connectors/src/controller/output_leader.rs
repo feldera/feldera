@@ -398,12 +398,60 @@ impl CommitLeader {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        pin::Pin,
+        sync::{
+            Arc,
+            mpsc::{Receiver, channel},
+        },
+        thread::JoinHandle,
+        time::Duration,
+    };
 
+    use feldera_adapterlib::test::{completes, recv, wait};
+    use feldera_types::coordination::Step;
+    use futures::FutureExt;
     use serde_json::json;
     use tokio_util::sync::CancellationToken;
 
-    use super::{CommitLeader, OutputPart, OutputPartRole};
+    use super::{CommitLeader, JsonValue, OutputPart, OutputPartRole};
+
+    /// Reports `step` for `host`, and returns the report, which waits for the leader.
+    fn pending_report(
+        leader: &CommitLeader,
+        host: usize,
+        step: Step,
+    ) -> Pin<Box<impl Future<Output = Result<(), String>>>> {
+        let mut report = Box::pin(leader.report(host, step, Ok(json!(step))));
+        assert_eq!(report.as_mut().now_or_never(), None);
+        report
+    }
+
+    /// What [`CommitLeader::gather`] returns.
+    type Gathered = Result<Vec<JsonValue>, String>;
+
+    /// Gathers step 1 on another thread. Returns the thread, and the hosts that each call of
+    /// `on_wait` names.
+    fn spawn_gather(
+        leader: &Arc<CommitLeader>,
+        shutdown: &CancellationToken,
+    ) -> (JoinHandle<Gathered>, Receiver<Vec<usize>>) {
+        let (sender, waits) = channel();
+        let (leader, shutdown) = (leader.clone(), shutdown.clone());
+        let gather = std::thread::spawn(move || {
+            leader.gather(1, &shutdown, &mut |_, reported| {
+                // The test ends the wait when it has seen enough calls.
+                let _ = sender.send(reported.to_vec());
+            })
+        });
+        (gather, waits)
+    }
+
+    /// Checks that `gather` ends without the reports.
+    fn assert_stops(gather: JoinHandle<Gathered>) {
+        wait("the leader to stop waiting", || gather.is_finished()).unwrap();
+        assert!(gather.join().unwrap().is_err());
+    }
 
     /// The leader gathers every part's report of a step, and each part gets the result of the
     /// leader's commit, including a part that repeats its report afterward.
@@ -441,14 +489,9 @@ mod tests {
         let leader = Arc::new(CommitLeader::new(2, 0));
         let runtime = tokio::runtime::Runtime::new().unwrap();
         for host in [0, 2, usize::MAX] {
-            let error = runtime
-                .block_on(async {
-                    tokio::time::timeout(
-                        Duration::from_secs(10),
-                        leader.report(host, 7, Ok(json!([]))),
-                    )
-                    .await
-                })
+            let error = leader
+                .report(host, 7, Ok(json!([])))
+                .now_or_never()
                 .expect("a report from a host that is not a follower must fail at once")
                 .unwrap_err();
             assert!(error.contains("no part that reports"), "{error}");
@@ -533,84 +576,40 @@ mod tests {
     /// pending report of a step that the leader skipped.
     #[test]
     fn mismatched_steps_fail() {
-        let leader = Arc::new(CommitLeader::new(2, 0));
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let skipped = runtime.spawn({
-            let leader = leader.clone();
-            async move { leader.report(1, 4, Ok(json!(null))).await }
-        });
-        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+        let leader = CommitLeader::new(2, 0);
+        let skipped = pending_report(&leader, 1, 4);
         leader.finish(5, Ok(()));
-        assert!(runtime.block_on(skipped).unwrap().is_err());
-        assert!(
-            runtime
-                .block_on(leader.report(1, 3, Ok(json!(null))))
-                .is_err()
-        );
-        assert_eq!(
-            runtime.block_on(leader.report(1, 5, Ok(json!(null)))),
-            Ok(())
-        );
+        let answer = |step| leader.report(1, step, Ok(json!(null))).now_or_never();
+        assert!(matches!(skipped.now_or_never(), Some(Err(_))));
+        assert!(matches!(answer(3), Some(Err(_))));
+        assert_eq!(answer(5), Some(Ok(())));
     }
 
     /// Closing the leader fails the reports that wait for it and the reports
     /// that come later.
     #[test]
     fn close_fails_reports() {
-        let leader = Arc::new(CommitLeader::new(2, 0));
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let waiting = runtime.spawn({
-            let leader = leader.clone();
-            async move { leader.report(1, 4, Ok(json!(null))).await }
-        });
-        runtime.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+        let leader = CommitLeader::new(2, 0);
+        let waiting = pending_report(&leader, 1, 4);
         leader.close();
-        let within = |report| {
-            runtime
-                .block_on(async { tokio::time::timeout(Duration::from_secs(10), report).await })
-                .expect("the report should fail, not wait")
-        };
-        assert!(within(waiting).unwrap().is_err());
-        assert!(
-            within(runtime.spawn({
-                let leader = leader.clone();
-                async move { leader.report(1, 5, Ok(json!(null))).await }
-            }))
-            .unwrap()
-            .is_err()
-        );
+        let later = leader.report(1, 5, Ok(json!(null)));
+        assert!(matches!(waiting.now_or_never(), Some(Err(_))));
+        assert!(matches!(later.now_or_never(), Some(Err(_))));
     }
 
     /// While the leader waits for parts that do not report, it calls `on_wait` with the hosts
     /// that did report, so that the connector can show the wait.
     #[test]
     fn gather_reports_a_long_wait() {
-        let mut leader = CommitLeader::new(3, 0);
-        leader.wait_warning = Duration::from_millis(50);
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let leader = Arc::new(leader);
-        let _report = runtime.spawn({
-            let leader = leader.clone();
-            async move { leader.report(2, 1, Ok(json!(null))).await }
-        });
+        let leader = Arc::new(CommitLeader::new(3, 0).with_wait_warning(Duration::from_millis(1)));
+        let _report = pending_report(&leader, 2, 1);
         let shutdown = CancellationToken::new();
-        // Stops the wait if `on_wait` is never called.
-        runtime.spawn({
-            let shutdown = shutdown.clone();
-            async move {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                shutdown.cancel();
-            }
-        });
-        let mut waits = Vec::new();
-        let gathered = leader.gather(1, &shutdown, &mut |_, reported| {
-            waits.push(reported.to_vec());
-            if waits.len() == 2 {
-                shutdown.cancel();
-            }
-        });
-        assert!(gathered.is_err());
-        assert_eq!(waits, [vec![2], vec![2]]);
+        let (gather, waits) = spawn_gather(&leader, &shutdown);
+        for _ in 0..2 {
+            assert_eq!(recv("a call of on_wait", &waits), [2]);
+        }
+        shutdown.cancel();
+        assert_stops(gather);
     }
 
     /// A part that reports a later step without the step that the leader waits for has skipped
@@ -618,25 +617,13 @@ mod tests {
     /// the part waits for the later step.
     #[test]
     fn a_skipped_step_fails_instead_of_waiting() {
-        let leader = Arc::new(CommitLeader::new(2, 0));
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _report = runtime.spawn({
-            let leader = leader.clone();
-            async move { leader.report(1, 5, Ok(json!(1))).await }
-        });
-        let gather = std::thread::spawn({
-            let leader = leader.clone();
-            move || leader.gather(4, &CancellationToken::new(), &mut |_, _| {})
-        });
-        let start = std::time::Instant::now();
-        while !gather.is_finished() {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "the leader is still waiting for step 4"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let error = gather.join().unwrap().unwrap_err();
+        let leader = CommitLeader::new(2, 0).with_wait_warning(Duration::ZERO);
+        let _report = pending_report(&leader, 1, 5);
+        let error = leader
+            .gather(4, &CancellationToken::new(), &mut |_, _| {
+                panic!("the leader waits for step 4")
+            })
+            .unwrap_err();
         assert!(
             error.contains("{1}") && error.contains("skipped"),
             "{error}"
@@ -650,11 +637,7 @@ mod tests {
     fn a_part_that_is_behind_fails_instead_of_waiting() {
         let leader = Arc::new(CommitLeader::new(2, 0));
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let behind = runtime.spawn({
-            let leader = leader.clone();
-            async move { leader.report(1, 8, Ok(json!(8))).await }
-        });
-        std::thread::sleep(Duration::from_millis(100));
+        let behind = pending_report(&leader, 1, 8);
         let gather = std::thread::spawn({
             let leader = leader.clone();
             move || leader.gather(10, &CancellationToken::new(), &mut |_, _| {})
@@ -662,9 +645,7 @@ mod tests {
 
         // The part's report of step 8 fails, and it goes on to report step 10.
         let error = runtime
-            .block_on(async { tokio::time::timeout(Duration::from_secs(5), behind).await })
-            .expect("the report of step 8 is still waiting")
-            .unwrap()
+            .block_on(completes("the answer to the report of step 8", behind))
             .unwrap_err();
         assert!(error.contains("step 8"), "{error}");
         let report = runtime.spawn({
@@ -679,22 +660,11 @@ mod tests {
     /// The leader stops waiting when its connector stops.
     #[test]
     fn gather_stops_on_close() {
-        let leader = Arc::new(CommitLeader::new(2, 0));
-        let gather = std::thread::spawn({
-            let leader = leader.clone();
-            move || leader.gather(1, &CancellationToken::new(), &mut |_, _| {})
-        });
-        std::thread::sleep(Duration::from_millis(200));
+        let leader = Arc::new(CommitLeader::new(2, 0).with_wait_warning(Duration::from_millis(1)));
+        let (gather, waits) = spawn_gather(&leader, &CancellationToken::new());
+        recv("the start of the wait", &waits);
         leader.close();
-        let start = std::time::Instant::now();
-        while !gather.is_finished() {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "the leader is still waiting"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(gather.join().unwrap().is_err());
+        assert_stops(gather);
     }
 
     /// The leader stops waiting when the pipeline stops.
@@ -730,24 +700,21 @@ mod tests {
             let shutdown = shutdown.clone();
             let requests = requests.clone();
             move || {
-                let start = std::time::Instant::now();
-                while *requests.lock().unwrap() < 3 && start.elapsed() < Duration::from_secs(10) {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                let retried = wait("three requests", || *requests.lock().unwrap() >= 3);
                 shutdown.cancel();
+                retried
             }
         });
         let result = part.commit(4, Ok(json!([])), &shutdown, &mut |_, _| {}, |_| {
             unreachable!("only the leader commits")
         });
-        stopper.join().unwrap();
+        stopper.join().unwrap().expect("the follower did not retry");
 
         let error = result.unwrap_err().to_string();
         assert!(
             error.contains("the pipeline stopped before the leader committed"),
             "{error}"
         );
-        assert!(*requests.lock().unwrap() >= 3, "the follower did not retry");
     }
 
     /// The leader is stopped once the token that it was given is cancelled.

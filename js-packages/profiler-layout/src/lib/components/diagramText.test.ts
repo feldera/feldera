@@ -10,9 +10,9 @@ import {
   colorDistance,
   mountDiagram,
   type Rgba,
-  settle,
   WIDE_REGION
 } from '../test-support/mountDiagram.js'
+import { settle } from '../test-support/settle.js'
 
 /** The columns of a band, brightest-standing-out pixel first. */
 const strongest = (columns: Array<{ distance: number }>) =>

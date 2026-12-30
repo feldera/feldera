@@ -2,7 +2,8 @@
 // visible workers. The report that a click pinned must follow each change.
 
 import { describe, expect, it } from 'vitest'
-import { mountDiagram, settle } from '../test-support/mountDiagram.js'
+import { mountDiagram } from '../test-support/mountDiagram.js'
+import { settle } from '../test-support/settle.js'
 
 const bytes = (value: number) => ({ type: 'bytes', value })
 const count = (value: number) => ({ type: 'count', value })

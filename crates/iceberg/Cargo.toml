@@ -45,6 +45,7 @@ opendal = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "macros"] }
+feldera-test = { workspace = true }
 crc32fast = { workspace = true }
 feldera-sqllib = { workspace = true }
 parquet-variant = { workspace = true }

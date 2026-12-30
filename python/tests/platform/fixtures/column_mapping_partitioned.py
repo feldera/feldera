@@ -1,6 +1,6 @@
 """Build a column-mapped Delta table partitioned by a string column.
 
-``tests.utils.ensure_delta_spark_fixture`` runs this as a subprocess
+``tests.delta_spark`` runs this as a subprocess
 (``uv run --with "delta-spark>=4.2,<5" python column_mapping_partitioned.py
 <output_dir>``). PySpark is the only writer that can enable column mapping;
 neither ``delta-rs`` nor the ``deltalake`` wheel can.

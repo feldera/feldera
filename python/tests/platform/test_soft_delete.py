@@ -26,8 +26,8 @@ from typing import Any, Iterator, Optional
 import fastavro
 from feldera import Pipeline, PipelineBuilder
 from tests import KAFKA_BOOTSTRAP, TEST_CLIENT
-from tests.kafka import kafka_producer, kafka_topics
-from tests.platform.helper import wait_for_condition
+from tests.kafka import flush, kafka_producer, kafka_topics
+from tests.wait import wait_for_condition
 
 # Debezium envelope schema of the Avro stream.  It has no `is_delete` or `ts`
 # field: those columns are populated from connector metadata, not from the
@@ -84,8 +84,7 @@ def _produce(
     producer = kafka_producer()
     for index, message in enumerate(messages):
         producer.produce(topic, value=message, timestamp=first_change + index * 1_000)
-    remaining = producer.flush(timeout=30)
-    assert remaining == 0, f"failed to flush Kafka messages, remaining={remaining}"
+    flush(producer)
 
 
 def _json_messages() -> list[bytes]:
@@ -228,8 +227,6 @@ def _wait_for_changes(pipeline: Pipeline, expected: int) -> None:
     wait_for_condition(
         f"all {expected} changes ingested",
         lambda: len(_history(pipeline)) == expected,
-        timeout_s=120.0,
-        poll_interval_s=1.0,
     )
 
 
@@ -289,8 +286,9 @@ def test_soft_delete_temporal_filter_bounds_state(pipeline_name):
     """A temporal filter bounds the state of the query to the changes inside
     its window, and drops the keys whose latest change fell out of it."""
     # `NOW()` is the physical clock, so the changes that must stay inside the
-    # window have to be stamped near the present.
-    recent = int(time.time() * 1_000) - 60_000
+    # window have to be stamped near the present. They leave it after 59 minutes,
+    # which is beyond the time limit of a test.
+    recent = int(time.time() * 1_000) - 60_000  # noqa: TID251  see above
 
     with kafka_topics("soft-delete-window-json", "soft-delete-window-avro") as (
         json_topic,

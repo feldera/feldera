@@ -28,7 +28,7 @@ vi.mock('./supportBundleStore', async (importOriginal) => ({
   putBundleRecord
 }))
 
-import { fakeHandle } from '#lib/services/testSupportBundleHelpers.ts'
+import { fakeHandle, watch } from '#lib/services/testSupportBundleHelpers.ts'
 // These imports follow the vi.mock call above, so that the mock is in place.
 import {
   addToBundleHistory,
@@ -46,7 +46,7 @@ import {
   pickSupportBundle,
   resolveStoredBundle
 } from './supportBundleHistory'
-import type { Observable, StoredSupportBundle } from './supportBundleStore'
+import type { StoredSupportBundle } from './supportBundleStore'
 
 /** The unwrapped store module, to restore real behaviour after a test faked it. */
 const actualStore =
@@ -72,16 +72,6 @@ const useCountingClock = () => {
 }
 
 const historyNames = async () => (await listBundleHistory()).map((entry) => entry.name)
-
-/** Collects everything an observable hands over, until the test stops it. */
-const watch = <T>(observable: Observable<T>) => {
-  const seen: T[] = []
-  const subscription = observable.subscribe((value) => seen.push(value))
-  return { seen, stop: () => subscription.unsubscribe() }
-}
-
-/** Long enough for an unwanted re-read to have arrived, had one been coming. */
-const settle = () => new Promise((resolve) => setTimeout(resolve, 100))
 
 describe('supportBundleHistory', () => {
   beforeEach(async () => {
@@ -380,17 +370,17 @@ describe('supportBundleHistory', () => {
       await listBundleHistory()
 
       // The delete runs after the read has returned, so the test waits for it.
-      await vi.waitFor(async () => expect(await actualStore.getBundleRecord(id)).toBeUndefined())
+      await expect.poll(() => actualStore.getBundleRecord(id)).toBeUndefined()
     })
 
     it('still returns the readable entries when the delete fails', async () => {
       await addToBundleHistory(fakeHandle('readable.zip'))
-      await addUnreadableRecord()
+      const id = await addUnreadableRecord()
       deleteBundleRecords.mockRejectedValue(new Error('IndexedDB is unavailable'))
       vi.spyOn(console, 'warn').mockImplementation(() => {})
 
       expect(await historyNames()).toEqual(['readable.zip'])
-      await vi.waitFor(() => expect(deleteBundleRecords).toHaveBeenCalled())
+      await expect.poll(() => deleteBundleRecords).toHaveBeenCalledWith([id])
     })
 
     it('refuses to open it by id', async () => {
@@ -405,14 +395,22 @@ describe('supportBundleHistory', () => {
       // stops the two from feeding each other.
       await addUnreadableRecord()
       vi.spyOn(console, 'warn').mockImplementation(() => {})
+      deleteBundleRecords.mockClear()
       const watcher = watch(observeBundleHistory())
 
       try {
-        await vi.waitFor(() => expect(watcher.seen.length).toBeGreaterThan(1))
-        const reads = watcher.seen.length
-        await settle()
+        await expect.poll(() => watcher.seen.length).toBeGreaterThan(1)
+        // The read after this write comes after any read that a second delete would cause.
+        await actualStore.putBundleRecord(undefined, {
+          name: 'later.zip',
+          openedAt: 2,
+          handle: fakeHandle('later.zip')
+        })
+        await expect
+          .poll(() => watcher.seen.at(-1)?.map((entry) => entry.name))
+          .toEqual(['later.zip'])
 
-        expect(watcher.seen).toHaveLength(reads)
+        expect(deleteBundleRecords).toHaveBeenCalledTimes(1)
       } finally {
         watcher.stop()
       }
@@ -424,12 +422,12 @@ describe('supportBundleHistory', () => {
       const watcher = watch(observeBundleHistory())
 
       try {
-        await vi.waitFor(() => expect(watcher.seen).toHaveLength(1))
+        await expect.poll(() => watcher.seen).toHaveLength(1)
         await addToBundleHistory(fakeHandle('watched.zip'))
 
-        await vi.waitFor(() =>
-          expect(watcher.seen.at(-1)?.map((entry) => entry.name)).toEqual(['watched.zip'])
-        )
+        await expect
+          .poll(() => watcher.seen.at(-1)?.map((entry) => entry.name))
+          .toEqual(['watched.zip'])
       } finally {
         watcher.stop()
       }

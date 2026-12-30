@@ -524,11 +524,32 @@ impl StartErrors {
     }
 }
 
+/// The clock of [`retry_while_starting`], which a test replaces.
+trait StartClock {
+    fn now(&self) -> Instant;
+    fn sleep(&self, duration: Duration);
+}
+
+struct SystemClock;
+
+impl StartClock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        sleep(duration)
+    }
+}
+
 /// What [`retry_while_starting`] needs, besides the call, from the client
 /// that makes the call.
 pub(crate) struct StartRetry<'a> {
     /// When to give up.
     pub deadline: StartDeadline,
+
+    /// The clock that `deadline` refers to.
+    clock: &'a dyn StartClock,
 
     /// The client's error callback events.
     pub errors: &'a StartErrors,
@@ -545,6 +566,7 @@ impl<'a> StartRetry<'a> {
     pub fn new(deadline: StartDeadline, errors: &'a StartErrors) -> Self {
         Self {
             deadline,
+            clock: &SystemClock,
             errors,
             poll: Box::new(|| ()),
         }
@@ -558,6 +580,7 @@ impl<'a> StartRetry<'a> {
     ) -> Self {
         Self {
             deadline,
+            clock: &SystemClock,
             errors,
             poll: Box::new(move || {
                 // The consumer has no partitions assigned yet, so this
@@ -663,7 +686,7 @@ pub(crate) fn retry_while_starting<T>(
         let timeout = start
             .deadline
             .at
-            .saturating_duration_since(Instant::now())
+            .saturating_duration_since(start.clock.now())
             .max(MIN_START_CALL_TIMEOUT);
         let error = match call(timeout) {
             Ok(value) => return Ok(value),
@@ -695,7 +718,10 @@ pub(crate) fn retry_while_starting<T>(
             ));
             return Err(error);
         }
-        let remaining = start.deadline.at.saturating_duration_since(Instant::now());
+        let remaining = start
+            .deadline
+            .at
+            .saturating_duration_since(start.clock.now());
         if remaining <= backoff {
             let error = StartError {
                 error,
@@ -714,7 +740,7 @@ pub(crate) fn retry_while_starting<T>(
             "{what} failed: {error}; retrying in {backoff:?} (attempt {attempt}, {remaining:.0?} left); check broker availability"
         ));
         cause = error.cause;
-        sleep(backoff);
+        start.clock.sleep(backoff);
         backoff = (backoff * 2).min(MAX_START_BACKOFF);
     }
     unreachable!()
@@ -1118,31 +1144,27 @@ mod forbidden_option_tests {
 
 #[cfg(test)]
 mod send_tests {
-    use super::{MAX_POLLING_INTERVAL, kafka_send};
+    use super::kafka_send;
+    use feldera_adapterlib::test::recv;
     use rdkafka::ClientConfig;
     use rdkafka::producer::{BaseRecord, DefaultProducerContext, ThreadedProducer};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, mpsc};
-    use std::time::Duration;
+    use std::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
     /// `kafka_send` gives up its wait on a full producer queue once the
-    /// pipeline goes down.
-    ///
-    /// The wait is otherwise unbounded, and it runs on the controller's output
-    /// thread, a DBSP aux thread that `RuntimeHandle::kill` joins.  A broker
-    /// that stays down keeps the queue full, so waiting it out holds the
-    /// teardown open for as long as the broker is gone.
+    /// pipeline goes down, and reports the wait of every attempt.
     ///
     /// No broker is involved: nothing listens on the configured address, so
     /// the one message the queue holds never leaves it.
     #[test]
     fn a_shutdown_ends_a_full_queue_wait() {
+        const ATTEMPTS: usize = 3;
+
         let mut config = ClientConfig::new();
         config.set("bootstrap.servers", "127.0.0.1:1");
         config.set("queue.buffering.max.messages", "1");
-        let producer: Arc<ThreadedProducer<DefaultProducerContext>> =
-            Arc::new(config.create().expect("failed to create Kafka producer"));
+        let producer: ThreadedProducer<DefaultProducerContext> =
+            config.create().expect("failed to create Kafka producer");
 
         let shutdown = CancellationToken::new();
         kafka_send(
@@ -1156,48 +1178,32 @@ mod send_tests {
 
         // Send from a thread of its own, so that a regression fails this test
         // rather than hanging the whole run.
-        let sending_producer = producer.clone();
-        let sending_shutdown = shutdown.clone();
         let (done, send_returned) = mpsc::channel();
-        let reported_wait = Arc::new(AtomicU64::new(0));
-        let sending_wait = reported_wait.clone();
-        let sender = std::thread::spawn(move || {
+        std::thread::spawn(move || {
+            let mut waits = Vec::new();
             let result = kafka_send(
-                &sending_producer,
+                &producer,
                 "test_topic",
                 BaseRecord::<(), [u8], ()>::to("test_topic").payload(b"second".as_slice()),
-                &sending_shutdown,
+                &shutdown,
                 &mut |waited| {
-                    sending_wait.store(waited.as_micros() as u64, Ordering::Release);
+                    waits.push(waited);
+                    if waits.len() == ATTEMPTS {
+                        shutdown.cancel();
+                    }
                 },
             );
-            let _ = done.send(result.err());
+            let _ = done.send((result, waits));
         });
+        let (result, waits) = recv("the end of the send", &send_returned);
 
-        assert!(
-            send_returned.recv_timeout(MAX_POLLING_INTERVAL).is_err(),
-            "a full queue must make `kafka_send` wait"
-        );
-        assert!(
-            reported_wait.load(Ordering::Acquire) > 0,
-            "report an active wait"
-        );
-
-        shutdown.cancel();
-        let error = send_returned
-            .recv_timeout(Duration::from_secs(30))
-            .expect("a shutdown must end the wait")
-            .expect("a send that gave up must report an error");
-        sender.join().unwrap();
-        assert!(
-            reported_wait.load(Ordering::Acquire) >= MAX_POLLING_INTERVAL.as_micros() as u64,
-            "report the entire wait even when shutdown interrupts it"
-        );
-
+        let error = result.expect_err("a send that gave up must report an error");
         assert!(
             error.to_string().contains("shutting down"),
             "unexpected error: {error}"
         );
+        assert_eq!(waits.len(), ATTEMPTS, "{waits:?}");
+        assert!(waits.is_sorted_by(|a, b| a < b), "{waits:?}");
     }
 }
 
@@ -1485,13 +1491,33 @@ mod client_creation_error_tests {
 #[cfg(test)]
 mod start_retry_tests {
     use super::{
-        MIN_START_CALL_TIMEOUT, StartDeadline, StartErrors, StartRetry, is_transient_broker_error,
-        retry_while_starting,
+        MIN_START_CALL_TIMEOUT, StartClock, StartDeadline, StartError, StartErrors, StartRetry,
+        is_transient_broker_error, retry_while_starting,
     };
-    use rdkafka::{error::KafkaError, types::RDKafkaErrorCode};
+    use rdkafka::{
+        error::{KafkaError, KafkaResult},
+        types::RDKafkaErrorCode,
+    };
+    use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    /// The deadline of the tests that must not reach it.
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    /// A clock that only a sleep moves.
+    struct TestClock(Cell<Instant>);
+
+    impl StartClock for TestClock {
+        fn now(&self) -> Instant {
+            self.0.get()
+        }
+
+        fn sleep(&self, duration: Duration) {
+            self.0.set(self.0.get() + duration);
+        }
+    }
 
     fn metadata_error(code: RDKafkaErrorCode) -> KafkaError {
         KafkaError::MetadataFetch(code)
@@ -1507,8 +1533,19 @@ mod start_retry_tests {
         )
     }
 
-    fn deadline(timeout: Duration) -> StartDeadline {
-        StartDeadline::new(timeout, "the test limit")
+    /// Retries `call` until `timeout` passes on a [`TestClock`].
+    fn retry<T>(
+        timeout: Duration,
+        errors: &StartErrors,
+        call: impl FnMut(Duration) -> KafkaResult<T>,
+    ) -> Result<T, StartError> {
+        let deadline = StartDeadline::new(timeout, "the test limit");
+        let clock = TestClock(Cell::new(deadline.at - timeout));
+        let start = StartRetry {
+            clock: &clock,
+            ..StartRetry::new(deadline, errors)
+        };
+        retry_while_starting("test call", &start, call)
     }
 
     /// A call that fails while the broker is not reachable succeeds once the
@@ -1516,13 +1553,12 @@ mod start_retry_tests {
     #[test]
     fn retries_transient_errors() {
         let errors = errors(&[]);
-        let start = StartRetry::new(deadline(Duration::from_secs(60)), &errors);
         let mut codes = vec![
             RDKafkaErrorCode::OperationTimedOut,
             RDKafkaErrorCode::BrokerTransportFailure,
         ];
         let mut calls = 0;
-        let result = retry_while_starting("test call", &start, |_| {
+        let result = retry(MINUTE, &errors, |_| {
             calls += 1;
             match codes.pop() {
                 Some(code) => Err(metadata_error(code)),
@@ -1536,9 +1572,8 @@ mod start_retry_tests {
     #[test]
     fn does_not_retry_other_errors() {
         let errors = errors(&[]);
-        let start = StartRetry::new(deadline(Duration::from_secs(60)), &errors);
         let mut calls = 0;
-        let result: Result<(), _> = retry_while_starting("test call", &start, |_| {
+        let result: Result<(), _> = retry(MINUTE, &errors, |_| {
             calls += 1;
             Err(metadata_error(RDKafkaErrorCode::UnknownTopicOrPartition))
         });
@@ -1577,11 +1612,9 @@ mod start_retry_tests {
     #[test]
     fn gives_up_at_deadline() {
         let errors = errors(&[]);
-        let begin = Instant::now();
-        let start = StartRetry::new(deadline(Duration::from_secs(3)), &errors);
-        let mut calls = 0;
-        let result: Result<(), _> = retry_while_starting("test call", &start, |_| {
-            calls += 1;
+        let mut timeouts_ms = Vec::new();
+        let result: Result<(), _> = retry(Duration::from_secs(3), &errors, |timeout| {
+            timeouts_ms.push(timeout.as_millis());
             errors.record(
                 &KafkaError::Global(RDKafkaErrorCode::BrokerTransportFailure),
                 "SSL handshake failed",
@@ -1596,22 +1629,21 @@ mod start_retry_tests {
         assert_eq!(error.cause.as_deref(), Some("SSL handshake failed"));
         let message = error.to_string();
         assert!(
-            message.contains(&format!(
-                "the Kafka client reported: SSL handshake failed; gave up after {calls} attempts, when the test limit of 3s passed."
-            )),
+            message.contains(
+                "the Kafka client reported: SSL handshake failed; gave up after 5 attempts, when the test limit of 3s passed."
+            ),
             "{message}"
         );
         assert!(message.contains("`bootstrap.servers`"), "{message}");
-        assert!(calls >= 2, "only {calls} attempts");
-        assert!(begin.elapsed() < Duration::from_secs(30));
+        // The time left before each attempt. The backoff after the last one passes the deadline.
+        assert_eq!(timeouts_ms, [3000, 2900, 2700, 2300, 1500]);
     }
 
     /// A configuration error does not get the hint for an unreachable broker.
     #[test]
     fn only_transient_errors_give_up() {
         let errors = errors(&[]);
-        let start = StartRetry::new(deadline(Duration::from_secs(60)), &errors);
-        let result: Result<(), _> = retry_while_starting("test call", &start, |_| {
+        let result: Result<(), _> = retry(MINUTE, &errors, |_| {
             Err(metadata_error(RDKafkaErrorCode::UnknownTopicOrPartition))
         });
         let error = result.unwrap_err();
@@ -1624,9 +1656,8 @@ mod start_retry_tests {
     #[test]
     fn past_deadline_makes_one_attempt() {
         let errors = errors(&[]);
-        let start = StartRetry::new(deadline(Duration::ZERO), &errors);
         let mut timeouts = Vec::new();
-        let result: Result<(), _> = retry_while_starting("test call", &start, |timeout| {
+        let result: Result<(), _> = retry(Duration::ZERO, &errors, |timeout| {
             timeouts.push(timeout);
             Err(metadata_error(RDKafkaErrorCode::BrokerTransportFailure))
         });
@@ -1639,9 +1670,8 @@ mod start_retry_tests {
     #[test]
     fn authentication_error_is_not_retried() {
         let errors = errors(&[("sasl.mechanism", "SCRAM-SHA-256")]);
-        let start = StartRetry::new(deadline(Duration::from_secs(60)), &errors);
         let mut calls = 0;
-        let result: Result<(), _> = retry_while_starting("test call", &start, |_| {
+        let result: Result<(), _> = retry(MINUTE, &errors, |_| {
             calls += 1;
             errors.record(
                 &KafkaError::Global(RDKafkaErrorCode::Authentication),
@@ -1662,9 +1692,8 @@ mod start_retry_tests {
     #[test]
     fn oauthbearer_authentication_error_is_retried() {
         let errors = errors(&[("sasl.mechanism", "OAUTHBEARER")]);
-        let start = StartRetry::new(deadline(Duration::from_secs(60)), &errors);
         let mut calls = 0;
-        let result = retry_while_starting("test call", &start, |_| {
+        let result = retry(MINUTE, &errors, |_| {
             calls += 1;
             if calls == 1 {
                 errors.record(
@@ -1685,8 +1714,7 @@ mod start_retry_tests {
     #[test]
     fn prefers_log_failure() {
         let errors = errors(&[]);
-        let start = StartRetry::new(deadline(Duration::ZERO), &errors);
-        let result: Result<(), _> = retry_while_starting("test call", &start, |_| {
+        let result: Result<(), _> = retry(Duration::ZERO, &errors, |_| {
             errors.record(
                 &KafkaError::MessageConsumption(RDKafkaErrorCode::BrokerTransportFailure),
                 "Message consumption error: BrokerTransportFailure",
@@ -1707,8 +1735,7 @@ mod start_retry_tests {
     fn earlier_event_is_fallback_cause() {
         let errors = errors(&[]);
         errors.record_log("FAIL", "old failure");
-        let start = StartRetry::new(deadline(Duration::ZERO), &errors);
-        let result: Result<(), _> = retry_while_starting("test call", &start, |_| {
+        let result: Result<(), _> = retry(Duration::ZERO, &errors, |_| {
             Err(metadata_error(RDKafkaErrorCode::BrokerTransportFailure))
         });
         assert_eq!(result.unwrap_err().cause.as_deref(), Some("old failure"));
@@ -1719,8 +1746,7 @@ mod start_retry_tests {
     fn newer_event_replaces_earlier_cause() {
         let errors = errors(&[]);
         errors.record_log("FAIL", "old failure");
-        let start = StartRetry::new(deadline(Duration::ZERO), &errors);
-        let result: Result<(), _> = retry_while_starting("test call", &start, |_| {
+        let result: Result<(), _> = retry(Duration::ZERO, &errors, |_| {
             errors.record_log("FAIL", "new failure");
             Err(metadata_error(RDKafkaErrorCode::BrokerTransportFailure))
         });
@@ -1736,9 +1762,8 @@ mod start_retry_tests {
             &KafkaError::Global(RDKafkaErrorCode::Authentication),
             "old error",
         );
-        let start = StartRetry::new(deadline(Duration::from_secs(60)), &errors);
         let mut calls = 0;
-        let result = retry_while_starting("test call", &start, |_| {
+        let result = retry(MINUTE, &errors, |_| {
             calls += 1;
             if calls == 1 {
                 Err(metadata_error(RDKafkaErrorCode::BrokerTransportFailure))

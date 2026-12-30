@@ -11,22 +11,19 @@ children stayed physical and the read dropped the rows (see
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from feldera import PipelineBuilder
 from feldera.runtime_config import RuntimeConfig
 from feldera.testutils import FELDERA_TEST_NUM_HOSTS, FELDERA_TEST_NUM_WORKERS
 
 from tests import TEST_CLIENT
+from tests.delta_spark import DeltaSparkFixture
 from tests.platform.fixtures.column_mapping_nested import EXPECTED_ROWS
-from tests.utils import DeltaTestLocation, ensure_delta_spark_fixture
+from tests.utils import DeltaTestLocation
 
 TABLE = "t"
 CONNECTOR = "delta_in"
-# Bump to invalidate cached copies when the fixture definition changes.
-FIXTURE_VERSION = "v2"
-
-_FIXTURE_BUILDER = Path(__file__).parent / "fixtures" / "column_mapping_nested.py"
+FIXTURE = DeltaSparkFixture("column_mapping_nested_v2", "column_mapping_nested.py")
 
 
 def _build_sql(
@@ -57,14 +54,8 @@ def _build_sql(
 def test_delta_input_column_mapping_nested_follow(pipeline_name):
     """Follow a nested column-mapped (``mode = 'name'``) table: the nested struct
     children resolve to their logical names instead of being dropped."""
-    loc = DeltaTestLocation.create(
-        pipeline_name,
-        mode="snapshot_and_follow",
-        stable_subpath=f"column_mapping_nested_{FIXTURE_VERSION}",
-    )
+    loc = FIXTURE.location("snapshot_and_follow")
     try:
-        ensure_delta_spark_fixture(loc, _FIXTURE_BUILDER)
-
         pipeline = PipelineBuilder(
             TEST_CLIENT,
             pipeline_name,
@@ -76,7 +67,7 @@ def test_delta_input_column_mapping_nested_follow(pipeline_name):
             ),
         ).create_or_replace()
         pipeline.start()
-        pipeline.wait_for_completion(force_stop=False, timeout_s=600)
+        pipeline.wait_for_completion()
 
         # Project a nested child to exercise resolution inside the struct.
         rows = sorted(
@@ -115,14 +106,8 @@ def test_delta_input_column_mapping_nested_dist_filter(pipeline_name):
     ``filter`` that names a nested field (#7657). Each host reads its part of
     the snapshot as raw Parquet, so the nested names must be logical before the
     filter runs."""
-    loc = DeltaTestLocation.create(
-        pipeline_name,
-        mode="snapshot",
-        stable_subpath=f"column_mapping_nested_{FIXTURE_VERSION}",
-    )
+    loc = FIXTURE.location("snapshot")
     try:
-        ensure_delta_spark_fixture(loc, _FIXTURE_BUILDER)
-
         pipeline = PipelineBuilder(
             TEST_CLIENT,
             pipeline_name,
@@ -137,7 +122,7 @@ def test_delta_input_column_mapping_nested_dist_filter(pipeline_name):
             ),
         ).create_or_replace()
         pipeline.start()
-        pipeline.wait_for_completion(force_stop=False, timeout_s=600)
+        pipeline.wait_for_completion()
 
         ids = sorted(
             r["id"] for r in pipeline.query(f"SELECT after.item_id AS id FROM {TABLE}")

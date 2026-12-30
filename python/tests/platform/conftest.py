@@ -63,6 +63,16 @@ def pytest_configure_node(node):
     node.workerinput["oidc_token_data"] = token_data
 
 
+def pytest_collection_finish(session):
+    """Prepares Delta Spark for the collected tests before the first of them starts,
+    because the time limit of a test must not cover the downloads and the builds."""
+    if session.config.option.collectonly:
+        return
+    from tests.delta_spark import prepare_delta_spark
+
+    prepare_delta_spark({item.module for item in session.items})
+
+
 @pytest.fixture(scope="session", autouse=True)
 def oidc_token_fixture(request):
     """

@@ -11,9 +11,9 @@ A concurrent bootstrap passes through several transient runtime statuses on its
 way to ``RUNNING`` (``PROVISIONING``, ``BOOTSTRAPPING``,
 ``CONCURRENTBOOTSTRAPPING``, ``SYNCHRONIZING``, ...). Any of these can be held
 for a long time or skipped entirely, depending on data size and machine speed.
-These tests therefore never *wait for* a transient status: they only ever wait
-for a terminal status (``RUNNING`` or ``STOPPED``) and tolerate skipping every
-state in between. ``Pipeline.start(wait=True)`` and ``Pipeline.wait_for_status``
+These tests therefore never require a transient status: they wait for a
+terminal status (``RUNNING`` or ``STOPPED``), or for a transient status or any
+later one (``start_up_to``). ``Pipeline.start(wait=True)`` and ``Pipeline.wait_for_status``
 already poll this way -- they advance on the target status and fail fast only on
 a ``STOPPED``-with-error -- so correctness never depends on observing a
 particular phase. ("Old views stay live during the backfill" is verified
@@ -36,13 +36,11 @@ how many times) we crash, the final view contents must equal those of an
 uninterrupted bootstrap.
 """
 
-import time
-
 from feldera.enums import BootstrapPolicy, PipelineStatus
 from feldera.pipeline_builder import PipelineBuilder
 from feldera.runtime_config import RuntimeConfig
 from tests import TEST_CLIENT, enterprise_only
-from .helper import gen_pipeline_name, wait_until_compiled
+from .helper import gen_pipeline_name, start_up_to, wait_until_compiled
 from feldera.testutils import (
     FELDERA_TEST_NUM_WORKERS,
     FELDERA_TEST_NUM_HOSTS,
@@ -100,7 +98,7 @@ def _seed_and_checkpoint(pipeline_name: str, base_sql: str):
     assert _scalar(pipeline, "SELECT c FROM v1;", "c") == PRELOAD_ROWS
     pipeline.checkpoint(wait=True)
     pipeline.stop(force=True)
-    pipeline.wait_for_status(PipelineStatus.STOPPED, timeout=120)
+    pipeline.wait_for_status(PipelineStatus.STOPPED)
     return pipeline
 
 
@@ -128,9 +126,8 @@ def test_concurrent_bootstrap_new_view(pipeline_name):
     pipeline.start(
         bootstrap_policy=BootstrapPolicy.ALLOW,
         concurrent_bootstrap=True,
-        timeout_s=600,
     )
-    pipeline.wait_for_status(PipelineStatus.RUNNING, timeout=600)
+    pipeline.wait_for_status(PipelineStatus.RUNNING)
 
     # New view backfilled over the pre-existing rows; old view intact.
     assert _scalar(pipeline, "SELECT s FROM v2;", "s") == _sum_to(PRELOAD_ROWS)
@@ -161,8 +158,7 @@ LAZY_ADD_VIEW_SQL = (
 def _insert_rows(pipeline, table: str, rows) -> None:
     """Insert `rows`, tuples of column values, into `table` and wait for them to land."""
     values = ",".join(f"({', '.join(str(v) for v in row)})" for row in rows)
-    pipeline.execute(f"INSERT INTO {table} VALUES {values};")
-    pipeline.wait_for_idle()
+    pipeline.execute(f"INSERT INTO {table} VALUES {values};", wait=True)
 
 
 def _check_lazy_table_new_view(pipeline_name: str, concurrent: bool) -> None:
@@ -178,16 +174,15 @@ def _check_lazy_table_new_view(pipeline_name: str, concurrent: bool) -> None:
     assert _scalar(pipeline, "SELECT c FROM v1;", "c") == PRELOAD_ROWS
     pipeline.checkpoint(wait=True)
     pipeline.stop(force=True)
-    pipeline.wait_for_status(PipelineStatus.STOPPED, timeout=120)
+    pipeline.wait_for_status(PipelineStatus.STOPPED)
 
     pipeline.modify(sql=LAZY_ADD_VIEW_SQL)
     wait_until_compiled(pipeline)
     pipeline.start(
         bootstrap_policy=BootstrapPolicy.ALLOW,
         concurrent_bootstrap=concurrent,
-        timeout_s=600,
     )
-    pipeline.wait_for_status(PipelineStatus.RUNNING, timeout=600)
+    pipeline.wait_for_status(PipelineStatus.RUNNING)
 
     # New view backfilled over the pre-existing rows; old view intact.
     assert _scalar(pipeline, "SELECT s FROM v2;", "s") == _sum_to(PRELOAD_ROWS)
@@ -202,7 +197,6 @@ def _check_lazy_table_new_view(pipeline_name: str, concurrent: bool) -> None:
         [{"delete": {"id": PRELOAD_ROWS, "x": PRELOAD_ROWS}}],
         update_format="insert_delete",
     )
-    pipeline.wait_for_idle()
     assert _scalar(pipeline, "SELECT c FROM v1;", "c") == PRELOAD_ROWS - 1
     assert _scalar(pipeline, "SELECT s FROM v2;", "s") == _sum_to(
         PRELOAD_ROWS - 1
@@ -251,9 +245,8 @@ def test_concurrent_bootstrap_modified_view(pipeline_name):
     pipeline.start(
         bootstrap_policy=BootstrapPolicy.ALLOW,
         concurrent_bootstrap=True,
-        timeout_s=600,
     )
-    pipeline.wait_for_status(PipelineStatus.RUNNING, timeout=600)
+    pipeline.wait_for_status(PipelineStatus.RUNNING)
 
     # `v1` now has its new definition, recomputed over the pre-existing rows.
     assert _scalar(pipeline, "SELECT s FROM v1;", "s") == _sum_to(PRELOAD_ROWS)
@@ -272,37 +265,36 @@ def test_concurrent_bootstrap_crash_recovery(pipeline_name):
     """
     Interrupt the concurrent bootstrap repeatedly and verify it converges.
 
-    Each iteration kicks off the bootstrap and force-stops the pipeline at an
-    arbitrary, unobserved point (see the module docstring: this models a crash).
-    The crash may land during compilation, provisioning, backfill,
-    synchronization, after cutover, or after completion -- the test asserts only
-    that, after a final clean recovery, the views hold the correct values.
+    Each iteration kicks off the bootstrap and force-stops the pipeline once it has
+    reached another phase of the start (see the module docstring: this models a
+    crash). The crash may land in that phase or in any later one -- the test asserts
+    only that, after a final clean recovery, the views hold the correct values.
     """
     pipeline = _seed_and_checkpoint(pipeline_name, BASE_SQL)
     pipeline.modify(sql=ADD_VIEW_SQL)
 
-    # Crash at a spread of unobserved points. The exact delays do not affect
-    # correctness -- they only vary where the (unobserved) crash lands -- so the
-    # test is insensitive to timing.
-    for delay in (1.0, 3.0, 6.0):
-        pipeline.start(
+    for phase in (
+        PipelineStatus.PROVISIONING,
+        PipelineStatus.INITIALIZING,
+        PipelineStatus.CONCURRENTBOOTSTRAPPING,
+    ):
+        start_up_to(
+            pipeline,
+            phase,
             bootstrap_policy=BootstrapPolicy.ALLOW,
             concurrent_bootstrap=True,
-            wait=False,
         )
-        time.sleep(delay)
         # "Crash": deprovision without a checkpoint, from whatever state we are
         # in. `stop(force=True)` waits for the pipeline to reach STOPPED.
-        pipeline.stop(force=True, timeout_s=120)
+        pipeline.stop(force=True)
 
     # Recover for real and let the bootstrap finish this time.
     wait_until_compiled(pipeline)
     pipeline.start(
         bootstrap_policy=BootstrapPolicy.ALLOW,
         concurrent_bootstrap=True,
-        timeout_s=600,
     )
-    pipeline.wait_for_status(PipelineStatus.RUNNING, timeout=600)
+    pipeline.wait_for_status(PipelineStatus.RUNNING)
 
     # Convergence: the bootstrap that finally completed produced the same result
     # an uninterrupted bootstrap would have, despite the repeated crashes.
@@ -361,7 +353,7 @@ def test_concurrent_bootstrap_unsupported_diff(pipeline_name):
     assert _scalar(pipeline, "SELECT c FROM keepv;", "c") == 3
     pipeline.checkpoint(wait=True)
     pipeline.stop(force=True)
-    pipeline.wait_for_status(PipelineStatus.STOPPED, timeout=120)
+    pipeline.wait_for_status(PipelineStatus.STOPPED)
 
     pipeline.modify(sql=UNSUPPORTED_MODIFIED_SQL)
     wait_until_compiled(pipeline)
@@ -372,7 +364,6 @@ def test_concurrent_bootstrap_unsupported_diff(pipeline_name):
         pipeline.start(
             bootstrap_policy=BootstrapPolicy.ALLOW,
             concurrent_bootstrap=True,
-            timeout_s=600,
         )
         raise AssertionError(
             "expected concurrent bootstrap to be refused for a stream with no "
@@ -381,4 +372,4 @@ def test_concurrent_bootstrap_unsupported_diff(pipeline_name):
     except RuntimeError as e:
         assert "bootstrapped concurrently" in str(e) or "replay source" in str(e), e
 
-    pipeline.wait_for_status(PipelineStatus.STOPPED, timeout=120)
+    pipeline.wait_for_status(PipelineStatus.STOPPED)

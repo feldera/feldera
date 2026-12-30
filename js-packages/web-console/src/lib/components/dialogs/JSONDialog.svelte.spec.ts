@@ -7,12 +7,12 @@
  * Also covers closing the dialog while its Monaco editor is still loading, and the editor
  * measuring its web font once that font has loaded.
  */
-import loader from '@monaco-editor/loader'
 import { editor } from 'monaco-editor'
 import { describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
 import { useSkeletonTheme } from '#lib/compositions/useSkeletonTheme.svelte.ts'
+import { nextTask } from '#lib/functions/vitest/eventLoop.ts'
 import JSONDialog from './JSONDialog.svelte'
 
 const baseProps = () => ({
@@ -44,12 +44,10 @@ describe('JSONDialog.svelte', () => {
       // so the container is gone by the time the editor would be created.
       const dialog = render(JSONDialog, baseProps())
       await dialog.unmount()
-      await loader.init()
-      // The rejection lands a few turns after the load resolves; stop as soon
-      // as one does, and give a clean run the full budget before believing it.
-      for (let attempt = 0; attempt < 40 && rejections.length === 0; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, 50))
-      }
+      // The editor of a dialog that opens later loads after the one of the closed dialog.
+      render(JSONDialog, baseProps())
+      await expect.poll(() => editor.getEditors()).toHaveLength(1)
+      await nextTask()
     } finally {
       window.removeEventListener('unhandledrejection', collectRejection)
     }
@@ -61,7 +59,8 @@ describe('JSONDialog.svelte', () => {
     // is created, and measures the fallback font, before the font is available.
     useSkeletonTheme().current = 'feldera-modern-theme'
     render(JSONDialog, baseProps())
-    await expect.poll(() => document.fonts.check('13px "Geist Mono Variable"')).toBe(true)
+    await expect.poll(() => editor.getEditors()).toHaveLength(1)
+    await document.fonts.load('13px "Geist Mono Variable"')
 
     const probe = document.createElement('span')
     probe.style.cssText = 'position: absolute; white-space: pre; font: 13px "Geist Mono Variable"'

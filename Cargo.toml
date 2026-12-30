@@ -21,6 +21,7 @@ members = [
   "crates/feldera-mtls",
   "crates/fda",
   "crates/nexmark",
+  "crates/feldera-test",
   "crates/feldera-types",
   "crates/pipeline-manager",
   "crates/sqllib",
@@ -198,6 +199,7 @@ feldera-macros = { version = "0.402.0", path = "crates/feldera-macros" }
 feldera-modular-bloom = { version = "0.402.0", path = "crates/modular-bloom" }
 feldera-sqllib = { version = "0.402.0", path = "crates/sqllib" }
 feldera-storage = { version = "0.402.0", path = "crates/storage" }
+feldera-test = { version = "0.402.0", path = "crates/feldera-test" }
 feldera-types = { version = "0.402.0", path = "crates/feldera-types" }
 feldera-rest-api = { version = "0.402.0", path = "crates/rest-api" }
 feldera-ir = { version = "0.402.0", path = "crates/ir" }

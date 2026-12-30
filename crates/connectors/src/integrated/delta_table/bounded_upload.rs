@@ -222,8 +222,8 @@ mod test {
             Box::pin(async move {
                 let now = live.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(now, Ordering::SeqCst);
-                // Long enough that every part the test starts overlaps without the cap.
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                // Every part that can start does so before the first one ends.
+                tokio::task::yield_now().await;
                 let result = part.await;
                 live.fetch_sub(1, Ordering::SeqCst);
                 result

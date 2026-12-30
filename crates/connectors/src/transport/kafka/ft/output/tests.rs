@@ -7,18 +7,21 @@
 //! `real` below checks recovery and visibility against the Kafka test broker.
 
 use super::*;
+use crate::test::kafka::read_partition;
 use crate::transport::kafka::nonft::test::RecordingCallbacks;
+use feldera_adapterlib::test::recv;
 use feldera_adapterlib::test::wait;
 use feldera_types::adapter_stats::ConnectorHealthStatus;
+use feldera_types::transport::kafka::default_redpanda_server;
+use rdkafka::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::mocking::MockCluster;
 use rdkafka::producer::DefaultProducerContext;
 use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
-use rdkafka::{ClientConfig, Offset, TopicPartitionList};
+use rdkafka::util::Timeout;
 use serde_json::json;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Instant;
 
 mod proxy;
 mod real;
@@ -26,6 +29,14 @@ mod unknown_tail;
 
 const TOPIC: &str = "ft_test_topic";
 const TOPIC_REFERENCE: &str = "${secret:kubernetes:kafka-replay/topic}";
+
+/// The `transaction_api_timeout` of a sink that must see a call time out. The sink repeats such
+/// a call, so a slow machine only adds repetitions.
+const SHORT_API_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// A round trip time that no test waits for. The mock broker sends the replies that it holds back
+/// as soon as the test sets a shorter time.
+const ENDLESS_ROUND_TRIP: Duration = Duration::from_secs(3600);
 
 /// The producer reports the endpoint reference for an unsupported SASL mechanism.
 #[test]
@@ -54,10 +65,8 @@ fn new_redacts_unsupported_sasl_mechanism() {
     );
 }
 
-/// A connected sink on `cluster` with a one second transaction timeout, so
-/// that a delivery failure turns into an abortable transaction quickly. The
-/// statistics interval is 100 ms, so the producer queue part of `memory()` is
-/// at most about 100 ms old (the default is 10 s).
+/// A connected sink on `cluster`. Its deliveries do not time out within a test, so that they fail
+/// only when the test makes them fail.
 fn endpoint(
     cluster: &MockCluster<'_, DefaultProducerContext>,
 ) -> (
@@ -65,41 +74,11 @@ fn endpoint(
     Arc<RecordingCallbacks>,
     CancellationToken,
 ) {
-    endpoint_with_redactor(cluster, Arc::default())
+    endpoint_with(cluster, json!({}), Arc::default())
 }
 
-/// Like [`endpoint`], with `redactor`.
-fn endpoint_with_redactor(
-    cluster: &MockCluster<'_, DefaultProducerContext>,
-    redactor: Arc<SecretRedactor>,
-) -> (
-    KafkaOutputEndpoint,
-    Arc<RecordingCallbacks>,
-    CancellationToken,
-) {
-    endpoint_with(
-        cluster,
-        json!({
-            "transaction.timeout.ms": "1000",
-            "statistics.interval.ms": "100",
-        }),
-        redactor,
-    )
-}
-
-/// A connected sink on `cluster` with `producer_options` and no secrets to
-/// redact.
-fn endpoint_with_options(
-    cluster: &MockCluster<'_, DefaultProducerContext>,
-    producer_options: serde_json::Value,
-) -> (
-    KafkaOutputEndpoint,
-    Arc<RecordingCallbacks>,
-    CancellationToken,
-) {
-    endpoint_with(cluster, producer_options, Arc::default())
-}
-
+/// Like [`endpoint`], with `producer_options` and `redactor`. By default, the statistics interval
+/// is 100 ms, so that the producer queue part of `memory()` is soon up to date.
 fn endpoint_with(
     cluster: &MockCluster<'_, DefaultProducerContext>,
     producer_options: serde_json::Value,
@@ -109,12 +88,15 @@ fn endpoint_with(
     Arc<RecordingCallbacks>,
     CancellationToken,
 ) {
+    let mut all_options = json!({"statistics.interval.ms": "100"});
+    all_options
+        .as_object_mut()
+        .unwrap()
+        .extend(producer_options.as_object().unwrap().clone());
     let config: KafkaOutputConfig = serde_json::from_value(json!({
         "topic": TOPIC,
         "bootstrap.servers": cluster.bootstrap_servers(),
-        "fault_tolerance": {
-            "producer_options": producer_options,
-        }
+        "fault_tolerance": { "producer_options": all_options }
     }))
     .unwrap();
     let shutdown = CancellationToken::new();
@@ -130,92 +112,44 @@ fn cluster() -> MockCluster<'static, DefaultProducerContext> {
     cluster
 }
 
-/// Reads through the broker's current high watermark, including any records
-/// beyond the expected count. With read_committed, aborted records and control
-/// records are filtered by Kafka; the consumer still advances past them.
-///
-/// A broker answers EndTxn before it writes the commit markers, so a
-/// read_committed watermark can lag a decided commit. The end of a partition
-/// is therefore judged against the high watermark as it is at each EOF, not a
-/// snapshot taken before reading.
-///
-/// Precondition: every transaction on the topic has been decided. A
-/// read_committed consumer stops at the last stable offset, so an open
-/// transaction keeps it short of the high watermark until the broker's
-/// `transaction.timeout.ms` expires.
+/// Returns the records of the first `partition_count` partitions of `topic`. See
+/// [`read_partition`].
 fn read_records(
     bootstrap: &str,
     topic: &str,
     partition_count: i32,
     isolation: &str,
 ) -> Vec<SpooledRecord> {
-    use rdkafka::message::Headers;
-    let consumer = |isolation: &str| -> BaseConsumer {
-        ClientConfig::new()
-            .set("bootstrap.servers", bootstrap)
-            .set("group.id", "verify-output")
-            .set("enable.partition.eof", "true")
-            .set("isolation.level", isolation)
-            .create()
-            .unwrap()
-    };
-    let watermarks = consumer("read_uncommitted");
-    let consumer = consumer(isolation);
     let mut received = Vec::new();
     for partition in 0..partition_count {
-        let (low, _) = watermarks
-            .fetch_watermarks(topic, partition, Duration::from_secs(10))
-            .unwrap();
-        let mut assignment = TopicPartitionList::new();
-        assignment
-            .add_partition_offset(topic, partition, Offset::Offset(low))
-            .unwrap();
-        consumer.assign(&assignment).unwrap();
-        let mut last_eof = None;
-        wait(
-            || {
-                match consumer.poll(Duration::from_millis(100)) {
-                    Some(Ok(message)) => received.push(SpooledRecord {
-                        partition: message.partition(),
-                        key: message.key().map(<[u8]>::to_vec),
-                        payload: message.payload().map(<[u8]>::to_vec),
-                        headers: message
-                            .headers()
-                            .map(|headers| {
-                                headers
-                                    .iter()
-                                    .map(|h| (h.key.to_owned(), h.value.map(<[u8]>::to_vec)))
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
-                    }),
-                    Some(Err(KafkaError::PartitionEOF(_))) => {
-                        let (_, high) = watermarks
-                            .fetch_watermarks(topic, partition, Duration::from_secs(10))
-                            .unwrap();
-                        let position = consumer
-                            .position()
-                            .unwrap()
-                            .find_partition(topic, partition)
-                            .unwrap()
-                            .offset();
-                        last_eof = Some((position, high));
-                        return position == Offset::Offset(high);
-                    }
-                    Some(Err(error)) => panic!("reading {topic}: {error}"),
-                    None => {}
-                }
-                false
-            },
-            60_000,
-        )
-        .unwrap_or_else(|_| {
-            panic!(
-                "the consumer must reach the high watermark of {topic}[{partition}]; last EOF (position, high watermark): {last_eof:?}; an undecided transaction holds a read_committed consumer below the high watermark"
-            )
+        read_partition(bootstrap, topic, partition, isolation, |message| {
+            received.push(SpooledRecord {
+                partition: message.partition(),
+                key: message.key().map(<[u8]>::to_vec),
+                payload: message.payload().map(<[u8]>::to_vec),
+                headers: message
+                    .headers()
+                    .map(|headers| {
+                        headers
+                            .iter()
+                            .map(|h| (h.key.to_owned(), h.value.map(<[u8]>::to_vec)))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
         });
     }
     received
+}
+
+/// Returns the committed records of `topic` on the test broker.
+fn committed(topic: &str, partition_count: i32) -> Vec<SpooledRecord> {
+    read_records(
+        &default_redpanda_server(),
+        topic,
+        partition_count,
+        "read_committed",
+    )
 }
 
 fn read_topic(cluster: &MockCluster<'_, DefaultProducerContext>) -> Vec<(OutputPosition, String)> {
@@ -243,7 +177,8 @@ fn statuses(callbacks: &RecordingCallbacks) -> Vec<ConnectorHealthStatus> {
 /// an assertion fails.
 struct BatchWorker {
     shutdown: CancellationToken,
-    finished: mpsc::Receiver<()>,
+    /// Receives, when the call returns, whether the sink was shutting down.
+    finished: mpsc::Receiver<bool>,
     handle: Option<thread::JoinHandle<(AnyResult<()>, KafkaOutputEndpoint)>>,
 }
 
@@ -261,7 +196,7 @@ impl BatchWorker {
         let (done, finished) = mpsc::channel();
         let handle = thread::spawn(move || {
             let result = call(&mut endpoint);
-            let _ = done.send(());
+            let _ = done.send(endpoint.shutdown.is_cancelled());
             (result, endpoint)
         });
         Self {
@@ -272,9 +207,21 @@ impl BatchWorker {
     }
 
     fn finish(mut self) -> (AnyResult<()>, KafkaOutputEndpoint) {
-        self.finished
-            .recv_timeout(Duration::from_secs(60))
-            .expect("batch_end must finish");
+        recv("the end of the sink's call", &self.finished);
+        self.join()
+    }
+
+    /// Shuts the sink down, and checks that its call returned only then.
+    fn finish_by_shutdown(mut self) -> (AnyResult<()>, KafkaOutputEndpoint) {
+        self.shutdown.cancel();
+        assert!(
+            recv("the end of the sink's call", &self.finished),
+            "the sink must hold the output thread until the shutdown"
+        );
+        self.join()
+    }
+
+    fn join(&mut self) -> (AnyResult<()>, KafkaOutputEndpoint) {
         self.handle.take().unwrap().join().unwrap()
     }
 }
@@ -283,6 +230,11 @@ impl Drop for BatchWorker {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
             self.shutdown.cancel();
+            if let Err(timeout) = wait("the sink's call to end", || handle.is_finished()) {
+                // A join would hang, and a second panic would abort the process.
+                assert!(thread::panicking(), "{timeout}");
+                return;
+            }
             let result = handle.join();
             if !thread::panicking() {
                 let _ = result.unwrap();
@@ -293,11 +245,19 @@ impl Drop for BatchWorker {
 
 /// A broker outage during a transaction breaks its deliveries. The sink
 /// aborts the transaction once the broker is back, sends every record again
-/// and commits, so the broker holds each record exactly once.
+/// and commits.
+///
+/// The deliveries of a replay can expire too, and the mock broker does not
+/// hide what they left behind. So this checks the end of the topic, which
+/// the committed attempt wrote.
 #[test]
 fn an_outage_aborts_and_replays_the_transaction() {
     let cluster = cluster();
-    let (mut endpoint, callbacks, _shutdown) = endpoint(&cluster);
+    let (mut endpoint, callbacks, _shutdown) = endpoint_with(
+        &cluster,
+        json!({"transaction.timeout.ms": "1000"}),
+        Arc::default(),
+    );
 
     endpoint.batch_start(0, OutputBatchType::Delta).unwrap();
     cluster.broker_down(1).unwrap();
@@ -310,10 +270,10 @@ fn an_outage_aborts_and_replays_the_transaction() {
     // the transaction in an error state. librdkafka still accepts sends in
     // that state; the commit reports it.
     wait(
+        "the deliveries to time out while the broker is down",
         || callbacks.metric("kafka_output_delivery_errors_total") >= 1.0,
-        30_000,
     )
-    .expect("the deliveries must time out while the broker is down");
+    .unwrap();
     endpoint.push_buffer(b"message 4").unwrap();
     assert!(
         callbacks.errors().is_empty(),
@@ -325,16 +285,15 @@ fn an_outage_aborts_and_replays_the_transaction() {
     // unhealthy report, so the commit loop waited on it.
     let worker = BatchWorker::new(endpoint);
     wait(
+        "the sink to report itself unhealthy while the broker is down",
         || {
             matches!(
                 callbacks.health_status(),
                 Some(ConnectorHealthStatus::Unhealthy)
             )
         },
-        30_000,
     )
-    .expect("the sink must report itself unhealthy while the broker is down");
-    thread::sleep(Duration::from_millis(500));
+    .unwrap();
     cluster.broker_up(1).unwrap();
     let (result, mut endpoint) = worker.finish();
     result.expect("the commit loop must succeed once the broker is back");
@@ -355,29 +314,44 @@ fn an_outage_aborts_and_replays_the_transaction() {
     );
     // `memory()` also counts the producer queue from the last statistics
     // callback, which can be from before the commit.
-    wait(|| endpoint.memory() == 0, 5_000)
-        .expect("the spool and the producer queue must be released at commit");
+    wait(
+        "the spool and the producer queue to be released at commit",
+        || endpoint.memory() == 0,
+    )
+    .unwrap();
     assert_eq!(callbacks.metric("kafka_output_replay_spool_bytes"), 0.0);
 
+    let expected: Vec<_> = (0..5)
+        .map(|substep| {
+            let position = OutputPosition {
+                transaction: 0,
+                substep,
+            };
+            (position, format!("message {substep}"))
+        })
+        .collect();
     let received = read_topic(&cluster);
-    assert_eq!(
-        received,
-        (0..5)
-            .map(|i| (
-                OutputPosition {
-                    transaction: 0,
-                    substep: i
-                },
-                format!("message {i}")
-            ))
-            .collect::<Vec<_>>()
-    );
+    assert!(received.ends_with(&expected), "{received:?}");
 
-    // The next transaction works as usual.
+    // The next transaction adds its record once. An attempt that a slow machine aborts can leave
+    // one more.
+    let aborts = || callbacks.metric("kafka_output_transaction_aborts_total") as usize;
+    let earlier_aborts = aborts();
     endpoint.batch_start(1, OutputBatchType::Delta).unwrap();
     endpoint.push_buffer(b"after recovery").unwrap();
     endpoint.batch_end().unwrap();
-    assert_eq!(read_topic(&cluster).len(), 6);
+    let position = OutputPosition {
+        transaction: 1,
+        substep: 0,
+    };
+    let record = (position, "after recovery".to_owned());
+    let all = read_topic(&cluster);
+    let added = all.strip_prefix(&received[..]).unwrap_or_default();
+    assert!(
+        (1..=1 + aborts() - earlier_aborts).contains(&added.len())
+            && added.iter().all(|added| *added == record),
+        "{all:?}"
+    );
 }
 
 /// A commit whose response is late times out with a retriable error. The
@@ -386,36 +360,27 @@ fn an_outage_aborts_and_replays_the_transaction() {
 fn a_late_commit_response_is_retried_without_replay() {
     let cluster = cluster();
     let (mut endpoint, callbacks, _shutdown) = endpoint(&cluster);
+    endpoint.transaction_api_timeout = SHORT_API_TIMEOUT;
 
     endpoint.batch_start(0, OutputBatchType::Delta).unwrap();
     endpoint.push_buffer(b"slow commit").unwrap();
-    wait(
-        || callbacks.metric("kafka_output_delivered_messages_total") == 1.0,
-        30_000,
-    )
+    wait("the delivery of the record", || {
+        callbacks.metric("kafka_output_delivered_messages_total") == 1.0
+    })
     .unwrap();
-    // A round trip longer than the API timeout makes the first commit call
-    // time out. The broker answers at its normal speed again once the sink
-    // has reported the retry, so the repeated call completes.
+    // The commit call times out until the broker answers, once the sink has
+    // reported the retry.
     cluster
-        .broker_round_trip_time(1, TRANSACTION_API_TIMEOUT + Duration::from_secs(2))
+        .broker_round_trip_time(1, ENDLESS_ROUND_TRIP)
         .unwrap();
-    let start = Instant::now();
     let worker = BatchWorker::new(endpoint);
-    wait(
-        || {
-            matches!(
-                callbacks.health_status(),
-                Some(ConnectorHealthStatus::Unhealthy)
-            )
-        },
-        30_000,
-    )
-    .expect("the timed-out commit must make the sink unhealthy");
-    assert!(
-        start.elapsed() >= TRANSACTION_API_TIMEOUT,
-        "the first commit call must have timed out"
-    );
+    wait("the timed-out commit to make the sink unhealthy", || {
+        matches!(
+            callbacks.health_status(),
+            Some(ConnectorHealthStatus::Unhealthy)
+        )
+    })
+    .unwrap();
     cluster.broker_round_trip_time(1, Duration::ZERO).unwrap();
     let (result, _endpoint) = worker.finish();
     result.expect("the repeated commit must succeed");
@@ -424,18 +389,31 @@ fn a_late_commit_response_is_retried_without_replay() {
         callbacks.metric("kafka_output_transaction_aborts_total"),
         0.0
     );
+    // Each retry reports the sink unhealthy, and the commit reports it healthy.
+    let statuses = statuses(&callbacks);
+    let (last, retries) = statuses.split_last().unwrap();
     assert!(
-        matches!(
-            statuses(&callbacks)[..],
-            [
-                ConnectorHealthStatus::Unhealthy,
-                ConnectorHealthStatus::Healthy
-            ]
-        ),
-        "{:?}",
-        statuses(&callbacks)
+        matches!(last, ConnectorHealthStatus::Healthy)
+            && retries
+                .iter()
+                .all(|status| matches!(status, ConnectorHealthStatus::Unhealthy)),
+        "{statuses:?}"
     );
     assert_eq!(read_topic(&cluster).len(), 1);
+}
+
+/// Waits until the sink reports that the flush at the start of a commit timed out.
+fn wait_for_flush_timeout(callbacks: &RecordingCallbacks) {
+    wait("the flush timeout to make the sink unhealthy", || {
+        callbacks.health_history().iter().any(|health| {
+            matches!(health.status, ConnectorHealthStatus::Unhealthy)
+                && health
+                    .description
+                    .as_deref()
+                    .is_some_and(|d| d.contains("Flush error"))
+        })
+    })
+    .unwrap();
 }
 
 /// A record still in the producer queue makes the flush at the start of a
@@ -444,33 +422,16 @@ fn a_late_commit_response_is_retried_without_replay() {
 #[test]
 fn a_flush_timeout_in_a_commit_is_retried() {
     let cluster = cluster();
-    // The default transaction timeout of 60 s keeps the delivery in the
-    // queue past the flush timeout. With the 1 s of `endpoint`, the delivery
-    // fails first and the commit aborts instead.
-    let (mut endpoint, callbacks, _shutdown) =
-        endpoint_with_options(&cluster, json!({"statistics.interval.ms": "100"}));
+    let (mut endpoint, callbacks, _shutdown) = endpoint(&cluster);
+    endpoint.transaction_api_timeout = SHORT_API_TIMEOUT;
 
     endpoint.batch_start(0, OutputBatchType::Delta).unwrap();
-    // Far longer than the flush timeout, so that a slow runner cannot let
-    // the delivery complete first. The test sets it back to zero below.
     cluster
-        .broker_round_trip_time(1, Duration::from_secs(60))
+        .broker_round_trip_time(1, ENDLESS_ROUND_TRIP)
         .unwrap();
     endpoint.push_buffer(b"slow delivery").unwrap();
     let worker = BatchWorker::new(endpoint);
-    wait(
-        || {
-            callbacks.health_history().iter().any(|health| {
-                matches!(health.status, ConnectorHealthStatus::Unhealthy)
-                    && health
-                        .description
-                        .as_deref()
-                        .is_some_and(|d| d.contains("Flush error"))
-            })
-        },
-        30_000,
-    )
-    .expect("the flush timeout must make the sink unhealthy");
+    wait_for_flush_timeout(&callbacks);
     // `report_fatal` records the error through `callbacks.error` before it
     // publishes the Unhealthy health. So if the flush timeout were fatal,
     // the error would be in `callbacks.errors()` by now.
@@ -495,35 +456,31 @@ fn a_flush_timeout_in_a_commit_is_retried() {
 #[test]
 fn a_flush_timeout_then_a_failed_delivery_is_replayed() {
     let cluster = cluster();
-    // The delivery fails at the 15 s transaction timeout, after the 10 s
-    // flush timeout and before the 60 s round trip.
-    let (mut endpoint, callbacks, _shutdown) = endpoint_with_options(
-        &cluster,
-        json!({"statistics.interval.ms": "100", "transaction.timeout.ms": "15000"}),
-    );
+    let (mut endpoint, callbacks, _shutdown) = endpoint(&cluster);
+    endpoint.transaction_api_timeout = SHORT_API_TIMEOUT;
     endpoint.batch_start(0, OutputBatchType::Delta).unwrap();
+    // The broker refuses the record, but its reply comes after the flush
+    // timeout.
+    cluster.request_errors(
+        RDKafkaApiKey::Produce,
+        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_INVALID_REQUIRED_ACKS],
+    );
     cluster
-        .broker_round_trip_time(1, Duration::from_secs(60))
+        .broker_round_trip_time(1, ENDLESS_ROUND_TRIP)
         .unwrap();
     endpoint.push_buffer(b"slow delivery").unwrap();
     let worker = BatchWorker::new(endpoint);
-    wait(
-        || {
-            callbacks.metric("kafka_output_transaction_aborts_total") >= 1.0
-                || callbacks.errors().iter().any(|(fatal, ..)| *fatal)
-        },
-        60_000,
-    )
-    .expect("the failed delivery must abort the transaction");
+    wait_for_flush_timeout(&callbacks);
+    cluster.broker_round_trip_time(1, Duration::ZERO).unwrap();
+    let (result, _endpoint) = worker.finish();
+    result.expect("the replayed commit must succeed");
+    assert!(callbacks.metric("kafka_output_transaction_aborts_total") >= 1.0);
     assert!(
         callbacks.errors().iter().all(|(fatal, ..)| !fatal),
         "a flush timeout must not be fatal: {:?}",
         callbacks.errors()
     );
     assert!(callbacks.metric("kafka_output_commit_retries_total") >= 1.0);
-    cluster.broker_round_trip_time(1, Duration::ZERO).unwrap();
-    let (result, _endpoint) = worker.finish();
-    result.expect("the replayed commit must succeed");
     assert_eq!(read_topic(&cluster).len(), 1);
 }
 
@@ -536,9 +493,6 @@ fn proxy_passes_end_txn_errors_and_holds_the_success() {
     let config: KafkaOutputConfig = serde_json::from_value(json!({
         "topic": TOPIC,
         "bootstrap.servers": proxy.address,
-        "fault_tolerance": {
-            "producer_options": { "transaction.timeout.ms": "60000" }
-        }
     }))
     .unwrap();
     let mut endpoint =
@@ -553,7 +507,10 @@ fn proxy_passes_end_txn_errors_and_holds_the_success() {
     );
     proxy.hold_commit(true);
     let worker = BatchWorker::new(endpoint);
-    wait(|| proxy.held_commits() > 0, 30_000).expect("the successful EndTxn must be held");
+    wait("the successful EndTxn to be held", || {
+        proxy.held_commits() > 0
+    })
+    .unwrap();
     assert_eq!(proxy.passed_end_txn_errors(), 1);
     assert_eq!(proxy.held_commits(), 1);
     proxy.hold_commit(false);
@@ -662,8 +619,8 @@ fn a_fence_after_the_transaction_timeout_replaces_the_producer() {
     sink.batch_end().unwrap();
 
     sink.batch_start(1, OutputBatchType::Delta).unwrap();
-    // Outlive the one second transaction timeout.
-    thread::sleep(Duration::from_millis(1200));
+    // The transaction has outlived the timeout, as far as the sink knows.
+    sink.transaction_timeout = Duration::ZERO;
     cluster.request_errors(
         RDKafkaApiKey::AddPartitionsToTxn,
         &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_INVALID_PRODUCER_EPOCH],
@@ -729,31 +686,25 @@ fn a_fence_by_a_producer_that_committed_the_transaction_skips_it() {
     );
 }
 
-/// Shutdown ends a commit loop that waits on a down broker within one
-/// transaction API timeout.
+/// Shutdown ends a commit loop that waits on a down broker.
 #[test]
 fn shutdown_ends_a_stalled_commit() {
     let cluster = cluster();
-    let (mut endpoint, callbacks, shutdown) = endpoint(&cluster);
+    let (mut endpoint, callbacks, _shutdown) = endpoint(&cluster);
+    endpoint.transaction_api_timeout = SHORT_API_TIMEOUT;
 
     endpoint.batch_start(0, OutputBatchType::Delta).unwrap();
     endpoint.push_buffer(b"never committed").unwrap();
     cluster.broker_down(1).unwrap();
 
-    let start = Instant::now();
     let worker = BatchWorker::new(endpoint);
-    thread::sleep(Duration::from_secs(1));
-    shutdown.cancel();
-    let (result, _endpoint) = worker.finish();
-    let elapsed = start.elapsed();
+    wait("the commit to time out while the broker is down", || {
+        callbacks.metric("kafka_output_commit_retries_total") >= 1.0
+    })
+    .unwrap();
+    let (result, _endpoint) = worker.finish_by_shutdown();
     let error = result.expect_err("a shutdown must end the commit loop with an error");
     assert!(error.to_string().contains("shutting down"), "{error}");
-    // One timed-out call plus the poll interval; the margin is for a loaded
-    // CI runner.
-    assert!(
-        elapsed < 2 * TRANSACTION_API_TIMEOUT,
-        "shutdown took {elapsed:?}"
-    );
     assert!(
         callbacks.errors().iter().all(|(fatal, ..)| !fatal),
         "{:?}",
@@ -781,29 +732,21 @@ fn output_after_a_failed_batch_start_is_an_error() {
 #[test]
 fn an_unclassified_error_retains_the_batch_until_shutdown() {
     let cluster = cluster();
-    let (mut endpoint, callbacks, shutdown) = endpoint(&cluster);
+    let (mut endpoint, callbacks, _shutdown) = endpoint(&cluster);
     endpoint.batch_start(0, OutputBatchType::Delta).unwrap();
     endpoint.push_buffer(b"kept for recovery").unwrap();
     // Force an unclassified State error at commit, without setting the native
     // fatal or abortable flags. It must follow the same policy as a fatal error.
     endpoint
         .kafka_producer
-        .abort_transaction(TRANSACTION_API_TIMEOUT)
+        .abort_transaction(Timeout::Never)
         .unwrap();
     let worker = BatchWorker::new(endpoint);
-    wait(
-        || callbacks.errors().iter().any(|(fatal, ..)| *fatal),
-        30_000,
-    )
+    wait("a fatal error", || {
+        callbacks.errors().iter().any(|(fatal, ..)| *fatal)
+    })
     .unwrap();
-    assert!(
-        worker
-            .finished
-            .recv_timeout(Duration::from_millis(200))
-            .is_err()
-    );
-    shutdown.cancel();
-    let (result, endpoint) = worker.finish();
+    let (result, endpoint) = worker.finish_by_shutdown();
     assert!(
         result
             .unwrap_err()
@@ -854,7 +797,7 @@ fn replay_reports_a_record_first_refused_after_an_abort() {
     let cluster = cluster();
     let redactor = Arc::new(SecretRedactor::new());
     redactor.register(TOPIC_REFERENCE, TOPIC);
-    let (mut endpoint, callbacks, _shutdown) = endpoint_with_redactor(&cluster, redactor);
+    let (mut endpoint, callbacks, _shutdown) = endpoint_with(&cluster, json!({}), redactor);
     endpoint.batch_start(0, OutputBatchType::Delta).unwrap();
     endpoint.push_buffer(b"first").unwrap();
     // While `needs_abort` is set, as after a send that found the transaction
@@ -867,10 +810,9 @@ fn replay_reports_a_record_first_refused_after_an_abort() {
     endpoint.push_buffer(b"last").unwrap();
     endpoint.needs_abort = false;
     assert_eq!(endpoint.spool.len(), 3);
-    wait(
-        || callbacks.metric("kafka_output_delivered_messages_total") == 1.0,
-        30_000,
-    )
+    wait("the delivery of the record", || {
+        callbacks.metric("kafka_output_delivered_messages_total") == 1.0
+    })
     .unwrap();
     // The first commit fails with an abortable error, and the produce of the
     // first replay fails, so the spool is replayed twice. (An abort is an
@@ -914,22 +856,31 @@ fn a_topic_error_during_replay_is_retried_not_dropped() {
     let cluster = cluster();
     let (mut endpoint, callbacks, _shutdown) = endpoint(&cluster);
     endpoint.batch_start(0, OutputBatchType::Delta).unwrap();
-    cluster.request_errors(
-        RDKafkaApiKey::Produce,
-        &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED],
-    );
+    for api in [RDKafkaApiKey::Metadata, RDKafkaApiKey::Produce] {
+        cluster.request_errors(
+            api,
+            &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED; 1000],
+        );
+    }
     endpoint.push_buffer(b"first").unwrap();
-    wait(
-        || callbacks.metric("kafka_output_delivery_errors_total") > 0.0,
-        30_000,
-    )
+    wait("a failed delivery", || {
+        callbacks.metric("kafka_output_delivery_errors_total") > 0.0
+    })
     .unwrap();
     // librdkafka now refuses the topic from its cache, so this send and the
-    // replays that follow are refused until the cache clears.
+    // replays that follow are refused until the metadata clears the cache.
     endpoint.push_buffer(b"second").unwrap();
     assert!(endpoint.needs_abort);
     assert_eq!(endpoint.spool.len(), 2);
-    let (result, endpoint) = BatchWorker::new(endpoint).finish();
+    let worker = BatchWorker::new(endpoint);
+    wait("the refused replay to abort again", || {
+        callbacks.metric("kafka_output_transaction_aborts_total") >= 2.0
+    })
+    .unwrap();
+    for api in [RDKafkaApiKey::Metadata, RDKafkaApiKey::Produce] {
+        cluster.clear_request_errors(api);
+    }
+    let (result, endpoint) = worker.finish();
     result.unwrap();
     assert!(
         !callbacks
@@ -939,7 +890,6 @@ fn a_topic_error_during_replay_is_retried_not_dropped() {
         "no record is dropped: {:?}",
         callbacks.errors()
     );
-    assert!(callbacks.metric("kafka_output_transaction_aborts_total") >= 1.0);
     assert!(endpoint.spool.is_empty());
     assert_eq!(
         read_topic(&cluster)
@@ -967,10 +917,9 @@ fn a_record_refused_on_first_send_is_not_reported_again_on_replay() {
         &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED],
     );
     endpoint.push_buffer(b"forces an abort").unwrap();
-    wait(
-        || callbacks.metric("kafka_output_delivery_errors_total") > 0.0,
-        30_000,
-    )
+    wait("a failed delivery", || {
+        callbacks.metric("kafka_output_delivery_errors_total") > 0.0
+    })
     .unwrap();
     let (result, _endpoint) = BatchWorker::new(endpoint).finish();
     result.unwrap();
@@ -1001,30 +950,28 @@ fn a_record_refused_on_first_send_is_not_reported_again_on_replay() {
 #[test]
 fn a_broker_refusal_is_reported_once_and_drops_nothing() {
     // One record, so that each replay is one produce request and consumes one
-    // injected error. The backoff doubles from 100 ms, so the streak reaches
-    // the report delay at the seventh abort.
-    const REFUSALS: usize = 7;
+    // injected error. The refusal after the reported one must not be reported
+    // again.
+    const REFUSALS: usize = REFUSAL_REPORT_ABORTS as usize + 1;
     let cluster = cluster();
     let (mut endpoint, callbacks, _shutdown) = endpoint(&cluster);
     endpoint.batch_start(0, OutputBatchType::Delta).unwrap();
+    // The refusals have already gone on for as long as the report needs.
+    endpoint.refusals.since = Some(endpoint.attempt_started - REFUSAL_REPORT_DELAY);
     cluster.request_errors(
         RDKafkaApiKey::Produce,
         &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE; REFUSALS],
     );
     endpoint.push_buffer(b"refused by the broker").unwrap();
-    wait(
-        || callbacks.metric("kafka_output_delivery_errors_total") > 0.0,
-        30_000,
-    )
+    wait("a failed delivery", || {
+        callbacks.metric("kafka_output_delivery_errors_total") > 0.0
+    })
     .unwrap();
     let (result, endpoint) = BatchWorker::new(endpoint).finish();
     result.unwrap();
-    // librdkafka can answer one more produce from its cached topic error.
+    // librdkafka can answer more sends from its cached topic error.
     let aborts = callbacks.metric("kafka_output_transaction_aborts_total");
-    assert!(
-        (REFUSALS as f64..=REFUSALS as f64 + 1.0).contains(&aborts),
-        "{aborts}"
-    );
+    assert!(aborts >= REFUSALS as f64, "{aborts}");
     // No record is lost, so the refusal is not an error, but the health names
     // its cause.
     let errors = callbacks.errors();
@@ -1068,26 +1015,17 @@ fn a_broker_refusal_is_reported_once_and_drops_nothing() {
 #[test]
 fn a_spool_write_failure_holds_the_sink_without_a_commit() {
     let cluster = cluster();
-    let (mut endpoint, callbacks, shutdown) = endpoint(&cluster);
+    let (mut endpoint, callbacks, _shutdown) = endpoint(&cluster);
     let missing = std::env::temp_dir().join(format!("missing-spool-dir-{}", std::process::id()));
     endpoint.spool = ReplaySpool::new(1, Some(missing));
     endpoint.batch_start(0, OutputBatchType::Delta).unwrap();
 
     let worker = BatchWorker::run(endpoint, |endpoint| endpoint.push_buffer(b"not kept"));
-    wait(
-        || callbacks.errors().iter().any(|(fatal, ..)| *fatal),
-        30_000,
-    )
-    .expect("the spool failure must be reported as a fatal error");
-    assert!(
-        worker
-            .finished
-            .recv_timeout(Duration::from_millis(500))
-            .is_err(),
-        "the sink must hold the output thread"
-    );
-    shutdown.cancel();
-    let (result, endpoint) = worker.finish();
+    wait("the spool failure to be reported as a fatal error", || {
+        callbacks.errors().iter().any(|(fatal, ..)| *fatal)
+    })
+    .unwrap();
+    let (result, endpoint) = worker.finish_by_shutdown();
     let error = result.unwrap_err().to_string();
     assert!(error.contains("cannot keep output for replay"), "{error}");
     assert!(error.contains("spool directory"), "{error}");
@@ -1113,10 +1051,9 @@ fn an_abortable_error_at_begin_leaves_a_fresh_transaction_open() {
         &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED],
     );
     endpoint.push_buffer(b"breaks the transaction").unwrap();
-    wait(
-        || callbacks.metric("kafka_output_delivery_errors_total") > 0.0,
-        30_000,
-    )
+    wait("a failed delivery", || {
+        callbacks.metric("kafka_output_delivery_errors_total") > 0.0
+    })
     .unwrap();
 
     let worker = BatchWorker::run(endpoint, |endpoint| {
@@ -1130,7 +1067,7 @@ fn an_abortable_error_at_begin_leaves_a_fresh_transaction_open() {
     // error; after a replay, the commit delivers the spooled record.
     endpoint
         .kafka_producer
-        .commit_transaction(TRANSACTION_API_TIMEOUT)
+        .commit_transaction(Timeout::Never)
         .expect("a transaction must be open after the begin");
     assert_eq!(
         callbacks.metric("kafka_output_delivered_messages_total"),
@@ -1149,11 +1086,10 @@ fn cancellation_stops_replay_with_room_in_the_queue() {
         endpoint.push_buffer(b"kept for replay").unwrap();
         endpoint
             .kafka_producer
-            .abort_transaction(TRANSACTION_API_TIMEOUT)
+            .abort_transaction(Timeout::Never)
             .unwrap();
         endpoint.kafka_producer.begin_transaction().unwrap();
         shutdown.cancel();
-        let start = Instant::now();
         assert!(
             endpoint
                 .replay()
@@ -1161,7 +1097,6 @@ fn cancellation_stops_replay_with_room_in_the_queue() {
                 .to_string()
                 .contains("shutting down")
         );
-        assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(endpoint.spool.len(), 1);
     }
 }

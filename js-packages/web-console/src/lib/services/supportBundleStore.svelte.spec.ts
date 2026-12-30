@@ -8,14 +8,13 @@
 
 import Dexie from 'dexie'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { fakeHandle } from '#lib/services/testSupportBundleHelpers.ts'
+import { fakeHandle, watch } from '#lib/services/testSupportBundleHelpers.ts'
 import {
   clearBundleRecords,
   deleteBundleRecords,
   getBundleRecord,
   type LinkedSupportBundle,
   listBundleRecords,
-  type Observable,
   observeBundleRecords,
   putBundleRecord
 } from './supportBundleStore'
@@ -26,17 +25,7 @@ const linkedRecord = (name: string, openedAt: number) => ({
   handle: fakeHandle(name)
 })
 
-/** Collects everything an observable hands over, until the test stops it. */
-const watch = <T>(observable: Observable<T>) => {
-  const seen: T[] = []
-  const subscription = observable.subscribe((value) => seen.push(value))
-  return { seen, stop: () => subscription.unsubscribe() }
-}
-
 const namesOfLast = (seen: { name: string }[][]) => seen.at(-1)?.map((record) => record.name)
-
-/** Long enough for an unwanted re-read to have arrived, had one been coming. */
-const settle = () => new Promise((resolve) => setTimeout(resolve, 100))
 
 describe('supportBundleStore', () => {
   beforeEach(async () => {
@@ -145,7 +134,7 @@ describe('supportBundleStore', () => {
       const watcher = watch(observeBundleRecords(listBundleRecords))
 
       try {
-        await vi.waitFor(() => expect(namesOfLast(watcher.seen)).toEqual(['watched.zip']))
+        await expect.poll(() => namesOfLast(watcher.seen)).toEqual(['watched.zip'])
       } finally {
         watcher.stop()
       }
@@ -155,10 +144,10 @@ describe('supportBundleStore', () => {
       const watcher = watch(observeBundleRecords(listBundleRecords))
 
       try {
-        await vi.waitFor(() => expect(watcher.seen).toHaveLength(1))
+        await expect.poll(() => watcher.seen).toHaveLength(1)
         await putBundleRecord(undefined, linkedRecord('added.zip', 2))
 
-        await vi.waitFor(() => expect(namesOfLast(watcher.seen)).toEqual(['added.zip']))
+        await expect.poll(() => namesOfLast(watcher.seen)).toEqual(['added.zip'])
       } finally {
         watcher.stop()
       }
@@ -174,10 +163,10 @@ describe('supportBundleStore', () => {
       const watcher = watch(observeBundleRecords(listBundleRecords))
 
       try {
-        await vi.waitFor(() => expect(watcher.seen).toHaveLength(1))
+        await expect.poll(() => watcher.seen).toHaveLength(1)
         await otherTab.table('bundles').add(linkedRecord('other-tab.zip', 3))
 
-        await vi.waitFor(() => expect(namesOfLast(watcher.seen)).toEqual(['other-tab.zip']))
+        await expect.poll(() => namesOfLast(watcher.seen)).toEqual(['other-tab.zip'])
       } finally {
         watcher.stop()
         otherTab.close()
@@ -186,11 +175,17 @@ describe('supportBundleStore', () => {
 
     it('stops handing them over once the caller unsubscribes', async () => {
       const watcher = watch(observeBundleRecords(listBundleRecords))
-      await vi.waitFor(() => expect(watcher.seen).toHaveLength(1))
+      await expect.poll(() => watcher.seen).toHaveLength(1)
       watcher.stop()
 
-      await putBundleRecord(undefined, linkedRecord('after.zip', 4))
-      await settle()
+      // A second watcher shows when the write has reached the watchers.
+      const laterWatcher = watch(observeBundleRecords(listBundleRecords))
+      try {
+        await putBundleRecord(undefined, linkedRecord('after.zip', 4))
+        await expect.poll(() => namesOfLast(laterWatcher.seen)).toEqual(['after.zip'])
+      } finally {
+        laterWatcher.stop()
+      }
 
       expect(watcher.seen).toHaveLength(1)
     })

@@ -37,26 +37,32 @@ def pipeline_with_stats(state, total_input, total_processed, buffered, http=0):
     return pipeline
 
 
-def wait(pipeline):
-    pipeline.wait_for_idle(idle_interval_s=0.05, timeout_s=0.5, poll_interval_s=0.01)
+@pytest.fixture(name="wait")
+def wait_fixture(monkeypatch, fake_clock):
+    monkeypatch.setattr("feldera.pipeline.time", fake_clock)
+    return lambda pipeline: pipeline.wait_for_idle(
+        idle_interval_s=5, timeout_s=50, poll_interval_s=1
+    )
 
 
-def test_paused_pipeline_with_held_input_is_idle():
+def test_paused_pipeline_with_held_input_is_idle(wait, fake_clock):
     wait(pipeline_with_stats(PipelineStatus.PAUSED, 10, 7, 3))
+    # The second poll finds the counts unchanged, and the idle interval follows.
+    assert fake_clock.now_s == 1 + 5
 
 
-def test_running_pipeline_with_buffered_input_is_not_idle():
-    with pytest.raises(RuntimeError):
+def test_running_pipeline_with_buffered_input_is_not_idle(wait):
+    with pytest.raises(RuntimeError, match="reached timeout"):
         wait(pipeline_with_stats(PipelineStatus.RUNNING, 10, 7, 3))
 
 
-def test_paused_pipeline_with_input_in_flight_is_not_idle():
+def test_paused_pipeline_with_input_in_flight_is_not_idle(wait):
     # 10 received = 7 processed + 2 buffered + 1 in the circuit.
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="reached timeout"):
         wait(pipeline_with_stats(PipelineStatus.PAUSED, 10, 7, 2))
 
 
-def test_paused_pipeline_with_buffered_http_input_is_not_idle():
+def test_paused_pipeline_with_buffered_http_input_is_not_idle(wait):
     # A paused pipeline still processes forced HTTP input, so wait for it.
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="reached timeout"):
         wait(pipeline_with_stats(PipelineStatus.PAUSED, 10, 7, 2, http=1))

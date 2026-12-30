@@ -2840,10 +2840,10 @@ mod test {
     };
     use crate::compiler::rust_compiler::{RustCompilationError, perform_rust_compilation};
     use crate::compiler::rust_compiler::{
-        STALE_TEMP_UPLOAD_MAX_AGE, calculate_source_checksum, decide_cleanup,
-        decide_pipeline_binary_cleanup, is_permanent_upload_rejection, pipeline_binary_filename,
-        pipeline_cargo_features, program_info_filename, runtime_has_fips_feature, sccache_env_vars,
-        sccache_message, valid_pipeline_binary_filenames, valid_program_info_filenames,
+        calculate_source_checksum, decide_cleanup, decide_pipeline_binary_cleanup,
+        is_permanent_upload_rejection, pipeline_binary_filename, pipeline_cargo_features,
+        program_info_filename, runtime_has_fips_feature, sccache_env_vars, sccache_message,
+        valid_pipeline_binary_filenames, valid_program_info_filenames,
     };
     use crate::compiler::test::{CompilerTest, list_content_as_sorted_names};
     use crate::compiler::util::{
@@ -3543,9 +3543,7 @@ mod test {
     /// those of a crate in use, in the target layout of Cargo before 1.100 and since.
     #[tokio::test]
     async fn cleanup_sweeps_both_target_layouts() {
-        use crate::compiler::rust_compiler::{
-            CLEANUP_RETENTION, cargo_profile_dir, cleanup_rust_compilation,
-        };
+        use crate::compiler::rust_compiler::{cargo_profile_dir, cleanup_rust_compilation};
         use std::collections::BTreeMap;
         use std::path::PathBuf;
         use std::time::SystemTime;
@@ -3566,7 +3564,7 @@ mod test {
         )
         .unwrap();
         // The retention of both crates ended; only the one in use must survive that.
-        let long_ago = SystemTime::now() - 2 * CLEANUP_RETENTION;
+        let long_ago = SystemTime::UNIX_EPOCH;
         let cleanup_state = BTreeMap::from([
             (expired.clone(), long_ago),
             (in_use.clone(), long_ago),
@@ -3887,10 +3885,8 @@ mod test {
         let temp_dir = tempfile::tempdir().unwrap();
         let stale_file_path = temp_dir.path().join("stale");
         let stale_file = std::fs::File::create(&stale_file_path).unwrap();
-        let stale_mtime = std::time::SystemTime::now()
-            - (STALE_TEMP_UPLOAD_MAX_AGE + std::time::Duration::from_secs(60));
         stale_file
-            .set_times(std::fs::FileTimes::new().set_modified(stale_mtime))
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
             .unwrap();
         let stale_metadata = std::fs::metadata(&stale_file_path).unwrap();
 

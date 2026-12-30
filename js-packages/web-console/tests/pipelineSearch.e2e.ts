@@ -3,10 +3,11 @@ import { putPipeline } from '#lib/services/pipelineManager.ts'
 import {
   cleanupPipeline,
   TEST_COMPILATION_PROFILE,
+  uniquePipelineName,
   waitForPipeline
 } from '#lib/services/testPipelineHelpers.ts'
 
-const PREFIX = `test-search-${Date.now()}`
+const PREFIX = uniquePipelineName('test-search')
 const PIPELINES = [`${PREFIX}-alpha`, `${PREFIX}-beta`, `${PREFIX}-gamma`] as const
 
 async function cleanupPipelines() {
@@ -24,10 +25,7 @@ async function gotoAndWaitForPipelines(page: import('@playwright/test').Page) {
 }
 
 test.describe('Pipeline search', () => {
-  test.setTimeout(300_000)
-
-  test.beforeAll(async ({}, testInfo) => {
-    testInfo.setTimeout(240_000)
+  test.beforeAll(async () => {
     await cleanupPipelines()
     for (const name of PIPELINES) {
       await putPipeline(name, {
@@ -40,12 +38,11 @@ test.describe('Pipeline search', () => {
     // Wait for all pipelines to finish compiling via API polling,
     // so individual tests don't need to wait on DOM status changes.
     for (const name of PIPELINES) {
-      await waitForPipeline(name, ({ status }) => status === 'Stopped', 240_000)
+      await waitForPipeline(name, ({ status }) => status === 'Stopped')
     }
   })
 
-  test.afterAll(async ({}, testInfo) => {
-    testInfo.setTimeout(60_000)
+  test.afterAll(async () => {
     await cleanupPipelines()
   })
 

@@ -4,7 +4,8 @@
 // `reported` in `test-support/mountDiagram.ts` records what reached the application.
 
 import { describe, expect, it } from 'vitest'
-import { colorDistance, mountDiagram, settle, WITH_SOURCE } from '../test-support/mountDiagram.js'
+import { colorDistance, mountDiagram, WITH_SOURCE } from '../test-support/mountDiagram.js'
+import { settle } from '../test-support/settle.js'
 
 /** A region `outer` that holds an operator and a region `sub`, which holds one operator. `outer`
  *  opens collapsed, and `sub` shows expanded once `outer` is. */

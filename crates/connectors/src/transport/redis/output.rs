@@ -3,6 +3,7 @@ use crate::tls::{
     resolve_client_key_pem,
 };
 use anyhow::{Result as AnyResult, anyhow, bail};
+use async_trait::async_trait;
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::transport::{OutputBatchType, OutputEndpoint, OutputEndpointCallbacks};
 use feldera_adapterlib::utils::backoff::calculate_backoff_delay;
@@ -21,8 +22,9 @@ use std::io;
 use std::mem::take;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, info_span, span::EnteredSpan, warn};
 
@@ -64,6 +66,34 @@ const PART_BYTES: u64 = 8 * 1024 * 1024;
 /// argument: one pointer (`queueMultiCommand` in Redis's `multi.c`).
 const QUEUED_BYTES_PER_ARGUMENT: u64 = 8;
 
+/// Opens connections to a Redis server.
+#[async_trait]
+pub(super) trait Dial: Send + Sync {
+    /// Opens a connection and logs in, within `timeout`.
+    async fn connect(&self, timeout: Duration) -> Result<MultiplexedConnection, RedisError>;
+
+    /// Checks that the host of Redis accepts a connection.
+    async fn check_host(&self) -> io::Result<()>;
+}
+
+#[async_trait]
+impl Dial for Client {
+    async fn connect(&self, timeout: Duration) -> Result<MultiplexedConnection, RedisError> {
+        let config = AsyncConnectionConfig::new().set_connection_timeout(timeout);
+        self.get_multiplexed_async_connection_with_config(&config)
+            .await
+    }
+
+    async fn check_host(&self) -> io::Result<()> {
+        let (ConnectionAddr::Tcp(host, port) | ConnectionAddr::TcpTls { host, port, .. }) =
+            &self.get_connection_info().addr
+        else {
+            return Ok(());
+        };
+        TcpStream::connect((host.as_str(), *port)).await.map(drop)
+    }
+}
+
 /// Handles output to Redis.
 ///
 /// The endpoint writes each batch as one transaction on one long-lived
@@ -73,6 +103,8 @@ pub struct RedisOutputEndpoint {
     /// Redacts secrets in the errors that the endpoint reports.
     redactor: Arc<SecretRedactor>,
     client: Client,
+    /// `client`, or a fake server in tests.
+    dialer: Arc<dyn Dial>,
     max_retries: Option<u32>,
     timeout: Duration,
     /// [`IDLE_RECONNECT`], or shorter in tests.
@@ -290,6 +322,7 @@ impl RedisOutputEndpoint {
         }
         Ok(Self {
             redactor,
+            dialer: Arc::new(client.clone()),
             client,
             max_retries: config.max_retries,
             timeout,
@@ -304,6 +337,12 @@ impl RedisOutputEndpoint {
             unhealthy: false,
             last_health_check: None,
         })
+    }
+
+    /// Opens each connection with `dialer`.
+    #[cfg(test)]
+    pub(super) fn set_dialer(&mut self, dialer: Arc<dyn Dial>) {
+        self.dialer = dialer;
     }
 
     /// Replaces a connection that was idle for longer than `idle_reconnect`.
@@ -343,11 +382,7 @@ impl RedisOutputEndpoint {
     /// response timeout: Redis replies to a transaction only after it runs it,
     /// which can take longer.
     async fn open(&self) -> Result<Connection, RedisError> {
-        let config = AsyncConnectionConfig::new().set_connection_timeout(self.timeout);
-        let mut connection = self
-            .client
-            .get_multiplexed_async_connection_with_config(&config)
-            .await?;
+        let mut connection = self.dialer.connect(self.timeout).await?;
         // A server older than Redis 6.2 does not know `CLIENT INFO`, and a
         // user may not be permitted to run it.
         let mut client_info = redis::cmd("CLIENT");
@@ -487,23 +522,18 @@ impl RedisOutputEndpoint {
         }
     }
 
-    /// Checks that the host of Redis accepts a TCP connection within
+    /// Checks that the host of Redis accepts a connection within
     /// `timeout`.
     async fn check_host(&self) -> io::Result<()> {
-        let (ConnectionAddr::Tcp(host, port) | ConnectionAddr::TcpTls { host, port, .. }) =
-            &self.client.get_connection_info().addr
-        else {
-            return Ok(());
-        };
-        tokio::time::timeout(self.timeout, TcpStream::connect((host.as_str(), *port)))
+        tokio::time::timeout(self.timeout, self.dialer.check_host())
             .await
-            .map_err(|_| {
-                io::Error::new(
+            .unwrap_or_else(|_| {
+                let addr = &self.client.get_connection_info().addr;
+                Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!("cannot connect to {host}:{port} in {:?}", self.timeout),
-                )
-            })??;
-        Ok(())
+                    format!("cannot connect to {addr} in {:?}", self.timeout),
+                ))
+            })
     }
 
     /// Waits for `reply`, the reply to a part of a transaction of `count`
@@ -714,6 +744,48 @@ impl RedisOutputEndpoint {
                 ". The transaction needs {total_bytes} bytes of the Redis query buffer. Redis 7.4 and later close the connection of a transaction that is larger than the server's `{QUERY_BUFFER_LIMIT}` (1 GiB by default), and then each retry fails the same way. If this is the cause, raise `{QUERY_BUFFER_LIMIT}` on the Redis server"
             )),
         }
+    }
+
+    /// Connects to Redis, and sends the health reports of the endpoint to
+    /// `callbacks`.
+    pub(super) async fn open_first_connection(
+        &mut self,
+        callbacks: Arc<dyn OutputEndpointCallbacks>,
+    ) -> AnyResult<()> {
+        self.callbacks = Some(callbacks);
+        // Redis can start at the same time as the pipeline, so the first
+        // connection is retried too.
+        self.with_retries(Operation::Connect)
+            .await
+            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
+    }
+
+    /// Executes the transaction of the current batch, and retries it after an
+    /// error that a retry can fix.
+    pub(super) async fn write_current_batch(&mut self) -> AnyResult<()> {
+        let mut batch = self.batch.take().ok_or_else(|| {
+            ConnectorDiagnostic::fixed("redis: batch_end called before batch_start")
+        })?;
+
+        for key in take(&mut batch.deletes) {
+            batch.append(&key, None, self.part_bytes);
+        }
+
+        match batch.parts.as_mut_slice() {
+            [] => {
+                self.check_health().await;
+                return Ok(());
+            }
+            // Send a small batch with its `MULTI` and `EXEC` in one message.
+            [part] => {
+                part.atomic();
+            }
+            _ => {}
+        }
+
+        self.with_retries(Operation::Write(&batch))
+            .await
+            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
     }
 
     /// Runs `operation` until it succeeds. Retries an error that a retry can
@@ -983,12 +1055,7 @@ fn is_tls_error(error: &RedisError) -> bool {
 impl OutputEndpoint for RedisOutputEndpoint {
     fn connect(&mut self, callbacks: Arc<dyn OutputEndpointCallbacks>) -> anyhow::Result<()> {
         let _guard = self.span();
-        self.callbacks = Some(callbacks);
-        // Redis can start at the same time as the pipeline, so the first
-        // connection is retried too.
-        TOKIO
-            .block_on(self.with_retries(Operation::Connect))
-            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
+        TOKIO.block_on(self.open_first_connection(callbacks))
     }
 
     fn max_buffer_size_bytes(&self) -> usize {
@@ -1040,34 +1107,9 @@ impl OutputEndpoint for RedisOutputEndpoint {
         Ok(())
     }
 
-    // Executes the transaction, and retries it after an error that a retry
-    // can fix.
     fn batch_end(&mut self) -> AnyResult<()> {
         let _guard = self.span();
-
-        let mut batch = self.batch.take().ok_or_else(|| {
-            ConnectorDiagnostic::fixed("redis: batch_end called before batch_start")
-        })?;
-
-        for key in take(&mut batch.deletes) {
-            batch.append(&key, None, self.part_bytes);
-        }
-
-        match batch.parts.as_mut_slice() {
-            [] => {
-                TOKIO.block_on(self.check_health());
-                return Ok(());
-            }
-            // Send a small batch with its `MULTI` and `EXEC` in one message.
-            [part] => {
-                part.atomic();
-            }
-            _ => {}
-        }
-
-        TOKIO
-            .block_on(self.with_retries(Operation::Write(&batch)))
-            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
+        TOKIO.block_on(self.write_current_batch())
     }
 
     fn is_fault_tolerant(&self) -> bool {
@@ -1121,20 +1163,25 @@ fn tls_certificates(tls: &TlsConfig, endpoint_name: &str) -> AnyResult<Option<Tl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test::default_timeout_ms;
     use crate::test::tls::TestPki;
     use crate::transport::redis::test::{Backend, TlsServer};
     use serde_json::{Value, json};
     use std::io::Write;
-    use std::time::Duration;
     use tempfile::NamedTempFile;
 
-    fn endpoint(config: Value) -> AnyResult<RedisOutputEndpoint> {
-        RedisOutputEndpoint::new(
+    /// Returns an endpoint that waits as long as the test for the server, and
+    /// panics if it retries.
+    fn endpoint(mut config: Value) -> AnyResult<RedisOutputEndpoint> {
+        config["timeout"] = json!(format!("{}ms", default_timeout_ms()));
+        let mut endpoint = RedisOutputEndpoint::new(
             serde_json::from_value(config).unwrap(),
             "redis-test",
             CancellationToken::new(),
             Arc::new(SecretRedactor::new()),
-        )
+        )?;
+        endpoint.set_retry_delay(|retry| panic!("retry {retry}"));
+        Ok(endpoint)
     }
 
     /// Returns a temporary file that holds `contents`.
@@ -1146,9 +1193,7 @@ mod tests {
 
     /// Connects with `config`, as the connector does, and runs `PING`.
     fn ping(config: Value) -> AnyResult<String> {
-        let mut conn = endpoint(config)?
-            .client()
-            .get_connection_with_timeout(Duration::from_secs(10))?;
+        let mut conn = endpoint(config)?.client().get_connection()?;
         Ok(redis::cmd("PING").query(&mut conn)?)
     }
 
@@ -1285,16 +1330,10 @@ mod tests {
         let pki = TestPki::generate();
         let server = server(&pki, false);
         let mut endpoint = endpoint(json!({"connection_string": server.url()})).unwrap();
-        let start = Instant::now();
         let err = endpoint.connect(Arc::new(NoCallbacks)).unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("invalid peer certificate"), "{message}");
         assert!(message.contains("a retry cannot fix"), "{message}");
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "{:?}",
-            start.elapsed()
-        );
     }
 
     /// The server refuses a client without a certificate. A retry cannot fix
@@ -1305,15 +1344,9 @@ mod tests {
         let server = server(&pki, true);
         let mut endpoint =
             endpoint(json!({"connection_string": server.url(), "ssl_ca_pem": pki.ca_pem})).unwrap();
-        let start = Instant::now();
         let err = endpoint.connect(Arc::new(NoCallbacks)).unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("a retry cannot fix"), "{message}");
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "{:?}",
-            start.elapsed()
-        );
     }
 
     /// The connector rejects `#insecure` when the endpoint is made, before it

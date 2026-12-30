@@ -253,116 +253,119 @@ impl<I, O> Drop for JobQueue<I, O> {
 
 #[cfg(test)]
 mod tests {
+    use super::JobQueue;
+    use crate::test::{async_wait, completes, recv};
+    use futures::{FutureExt, channel::oneshot};
     use std::{
-        sync::{Arc, Mutex},
-        time::{Duration, Instant},
+        pin::pin,
+        sync::{Arc, Mutex, mpsc},
     };
+    use tokio::{
+        sync::Semaphore,
+        task::{AbortHandle, JoinHandle},
+    };
+
+    /// A job, or the work of a consumer, that runs until the test releases it.
+    struct Held {
+        started: oneshot::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl Held {
+        fn new() -> (Self, oneshot::Receiver<()>, mpsc::Sender<()>) {
+            let (started_sender, started) = oneshot::channel();
+            let (release_sender, release) = mpsc::channel();
+            let held = Self {
+                started: started_sender,
+                release,
+            };
+            (held, started, release_sender)
+        }
+
+        /// Reports the start, then blocks the thread until the test releases it.
+        fn run(self) {
+            self.started.send(()).unwrap();
+            recv("the release", &self.release);
+        }
+    }
 
     /// A long job does not stop the other tasks of the runtime, even on a
     /// runtime with one thread.
     #[tokio::test(flavor = "current_thread")]
     async fn long_job_does_not_block_runtime() {
-        let job_queue = super::JobQueue::new(
-            1,
-            || {
-                Box::new(|ms: u64| {
-                    std::thread::sleep(Duration::from_millis(ms));
-                    ms
-                })
-            },
-            |_| (),
-        );
-        job_queue.push_job(2000).await;
+        let job_queue = JobQueue::new(1, || Box::new(Held::run), |()| ());
+        let (job, started, release) = Held::new();
+        job_queue.push_job(job).await;
+        completes("the start of the job", started).await.unwrap();
 
-        let start = Instant::now();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(
-            start.elapsed() < Duration::from_millis(1000),
-            "a timer waited {:?} for the job",
-            start.elapsed()
-        );
-
+        // This task runs while the job does. A job on the runtime thread waits for the release
+        // in vain, and drops its receiver.
+        release.send(()).expect("the job blocked the runtime");
         job_queue.flush().await;
     }
 
-    /// Two queues that share a limit of 2 never have more than 2 jobs between
-    /// `push_job` and the consumer.
+    /// Two queues share a limit of 2, and a job counts from `push_job` until its consumer has run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn in_flight_limit_is_shared() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        let limit = Arc::new(Semaphore::new(2));
+        let held_in_job =
+            JobQueue::with_in_flight_limit(4, limit.clone(), || Box::new(Held::run), |()| ());
+        let held_in_consumer =
+            JobQueue::with_in_flight_limit(4, limit.clone(), || Box::new(|held| held), Held::run);
 
-        let limit = Arc::new(tokio::sync::Semaphore::new(2));
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let max = Arc::new(AtomicUsize::new(0));
+        // The consumer first: a held job keeps a thread of the pool, which has only one on a
+        // machine with one core, and the job of the consumer needs one too.
+        let (first, first_started, release_first) = Held::new();
+        held_in_consumer.push_job(first).await;
+        completes("the start of the consumer", first_started)
+            .await
+            .unwrap();
+        let (second, second_started, release_second) = Held::new();
+        held_in_job.push_job(second).await;
+        completes("the start of the job", second_started)
+            .await
+            .unwrap();
 
-        let queue = || {
-            let (started, consumed, max) = (in_flight.clone(), in_flight.clone(), max.clone());
-            super::JobQueue::with_in_flight_limit(
-                4,
-                limit.clone(),
-                move || {
-                    let (started, max) = (started.clone(), max.clone());
-                    Box::new(move |_: u32| {
-                        let now = started.fetch_add(1, Ordering::SeqCst) + 1;
-                        max.fetch_max(now, Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(2));
-                    })
-                },
-                move |()| {
-                    consumed.fetch_sub(1, Ordering::SeqCst);
-                },
-            )
-        };
-        let queues = [Arc::new(queue()), Arc::new(queue())];
+        let (third, _third_started, release_third) = Held::new();
+        let mut third_push = pin!(held_in_job.push_job(third));
+        assert!(third_push.as_mut().now_or_never().is_none());
+        release_first.send(()).unwrap();
+        completes("the push of the third job", third_push).await;
 
-        let producers = queues.clone().map(|queue| {
-            tokio::spawn(async move {
-                for i in 0..50 {
-                    queue.push_job(i).await;
-                }
-                queue.flush().await;
-            })
-        });
-        for producer in producers {
-            producer.await.unwrap();
-        }
-
-        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
-        assert!(max.load(Ordering::SeqCst) <= 2, "{max:?} jobs in flight");
+        release_second.send(()).unwrap();
+        release_third.send(()).unwrap();
+        held_in_job.flush().await;
+        held_in_consumer.flush().await;
+        assert_eq!(limit.available_permits(), 2);
     }
 
     /// A job that runs when its queue is dropped keeps its permit until it ends.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropped_queue_keeps_the_permit_of_a_running_job() {
-        let limit = Arc::new(tokio::sync::Semaphore::new(1));
-        let (started_sender, started) = std::sync::mpsc::channel();
-        let (end, end_receiver) = std::sync::mpsc::channel::<()>();
-        let end_receiver = Arc::new(Mutex::new(end_receiver));
+        let limit = Arc::new(Semaphore::new(1));
+        let queue =
+            JobQueue::with_in_flight_limit(1, limit.clone(), || Box::new(Held::run), |()| ());
+        let (job, started, release) = Held::new();
+        queue.push_job(job).await;
+        completes("the start of the job", started).await.unwrap();
 
-        let queue = super::JobQueue::with_in_flight_limit(
-            1,
-            limit.clone(),
-            move || {
-                let (started_sender, end_receiver) = (started_sender.clone(), end_receiver.clone());
-                Box::new(move |()| {
-                    started_sender.send(()).unwrap();
-                    let _ = end_receiver.lock().unwrap().recv();
-                })
-            },
-            |()| (),
-        );
-        queue.push_job(()).await;
-        tokio::task::spawn_blocking(move || started.recv().unwrap())
-            .await
-            .unwrap();
-
+        let tasks: Vec<AbortHandle> = queue
+            .workers
+            .iter()
+            .chain([&queue.consumer])
+            .map(JoinHandle::abort_handle)
+            .collect();
         drop(queue);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        async_wait("the tasks of the queue to end", || async {
+            tasks.iter().all(AbortHandle::is_finished)
+        })
+        .await
+        .unwrap();
         assert_eq!(limit.available_permits(), 0);
 
-        drop(end);
-        let permit = tokio::time::timeout(Duration::from_secs(10), limit.acquire()).await;
-        assert!(permit.is_ok(), "the job did not release its permit");
+        release.send(()).unwrap();
+        let permit = completes("the permit of the job", limit.acquire()).await;
+        assert!(permit.is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -370,7 +373,7 @@ mod tests {
         let result = Arc::new(Mutex::new(Vec::new()));
         let result_clone = result.clone();
 
-        let job_queue = super::JobQueue::new(
+        let job_queue = JobQueue::new(
             6,
             || Box::new(|i: u32| i),
             move |i| result_clone.lock().unwrap().push(i),

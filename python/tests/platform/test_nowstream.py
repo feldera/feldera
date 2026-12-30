@@ -8,11 +8,9 @@ from feldera.testutils import (
 )
 from tests import TEST_CLIENT
 from tests.platform.helper import PipelineTestCase
-from tests.utils import wait_for_condition
+from tests.utils import settled_status
+from tests.wait import wait_for_condition
 from feldera.enums import PipelineStatus
-
-# How long the test waits for each new value of the view.
-WAIT_TIMEOUT_S = 60.0
 
 
 def get_result(pipeline) -> str | None:
@@ -36,24 +34,16 @@ def wait_for_value(pipeline, later_than: str | None = None) -> str:
     longer than the clock resolution, for example on slow storage, so the test
     waits for each change rather than for a fixed time.
     """
-    found = []
 
-    def has_value() -> bool:
+    def new_value() -> str | None:
         value = get_result(pipeline)
         # Later times are greater strings too, due to the standard format, which
         # looks like `2025-10-20T20:55:16.350`.
-        if value is None or (later_than is not None and value <= later_than):
-            return False
-        found.append(value)
-        return True
+        if later_than is not None and value is not None and value <= later_than:
+            return None
+        return value
 
-    description = "v has a value"
-    if later_than is not None:
-        description += f" later than {later_than}"
-    wait_for_condition(
-        description, has_value, timeout_s=WAIT_TIMEOUT_S, poll_interval_s=0.1
-    )
-    return found[-1]
+    return wait_for_condition(f"v has a value later than {later_than}", new_value)
 
 
 class TestNowStream(PipelineTestCase):
@@ -82,7 +72,7 @@ class TestNowStream(PipelineTestCase):
         ).create_or_replace()
 
         pipeline.start()
-        assert pipeline.status() == PipelineStatus.RUNNING
+        assert settled_status(pipeline) == PipelineStatus.RUNNING
         time0 = wait_for_value(pipeline)
         time1 = wait_for_value(pipeline, later_than=time0)
         # Time has increased, with no input to the pipeline.

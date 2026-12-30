@@ -9,6 +9,7 @@ import { page } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
 import { useDarkMode } from '#lib/compositions/useDarkMode.svelte.ts'
 import { useSkeletonTheme } from '#lib/compositions/useSkeletonTheme.svelte.ts'
+import { nextFrames } from '#lib/functions/vitest/eventLoop.ts'
 import CodeEditorFixture from './CodeEditorFixture.svelte'
 
 const SQL = `-- Ingest orders, then roll them up
@@ -90,28 +91,21 @@ const renderEditor = async (theme: 'light' | 'dark') => {
   const { container } = render(CodeEditorFixture, { code: SQL, class: 'h-200 w-200' })
   const colors = palette[theme]
 
-  await expect
-    .poll(() => container.querySelector('.view-lines')?.textContent, { timeout: 15_000 })
-    .toContain('CREATE')
-  await document.fonts.ready
-  await expect.poll(() => document.fonts.check('13px "Geist Mono Variable"')).toBe(true)
+  await expect.poll(() => container.querySelector('.view-lines')?.textContent).toContain('CREATE')
+  await document.fonts.load('13px "Geist Mono Variable"')
   // The embedded JSON is tokenized after the SQL, so wait for its first key to get its color.
-  await expect
-    .poll(() => colorOf(container, '"transport"'), { timeout: 8_000 })
-    .toBe(toRgb(colors.jsonKey))
+  await expect.poll(() => colorOf(container, '"transport"')).toBe(toRgb(colors.jsonKey))
   // Monaco colorizes bracket pairs after tokenization, and the braces of the embedded JSON last.
   await expect
-    .poll(
-      () =>
-        [...container.querySelectorAll<HTMLElement>('.view-line span span')]
-          .filter((span) => /^[{}]$/.test(span.textContent ?? ''))
-          .filter((span) => !span.className.includes('bracket-highlighting-'))
-          .map((span) => span.parentElement?.textContent),
-      { timeout: 8_000 }
+    .poll(() =>
+      [...container.querySelectorAll<HTMLElement>('.view-line span span')]
+        .filter((span) => /^[{}]$/.test(span.textContent ?? ''))
+        .filter((span) => !span.className.includes('bracket-highlighting-'))
+        .map((span) => span.parentElement?.textContent)
     )
     .toEqual([])
   // Monaco remeasures after the font loads; wait until two frames pass without change.
-  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  await nextFrames(2)
 
   // A focused editor shows a blinking cursor. Hide it in case the editor has focus.
   const style = document.createElement('style')
@@ -132,10 +126,7 @@ afterEach(() => {
 
 describe.each(['light', 'dark'] as const)('SQL editor colors, %s theme', (theme) => {
   // Any change of a pixel color fails. The default threshold accepts a one-step color change.
-  const screenshotOptions = {
-    comparatorOptions: { threshold: 0, allowedMismatchedPixels: 0 },
-    timeout: 15_000
-  }
+  const screenshotOptions = { comparatorOptions: { threshold: 0, allowedMismatchedPixels: 0 } }
 
   it('uses the palette colors for every kind of token', async () => {
     const { container, colors } = await renderEditor(theme)

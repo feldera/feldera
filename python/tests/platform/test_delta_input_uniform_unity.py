@@ -209,7 +209,7 @@ def _ingest(pipeline_name: str, mode: str, extra: dict[str, Any] | None) -> dict
         # A connector that cannot read a file retries it forever rather than
         # failing, so a stall arrives here as the timeout rather than as an
         # error on the endpoint.
-        pipeline.wait_for_completion(force_stop=False, timeout_s=900)
+        pipeline.wait_for_completion()
         rows = list(pipeline.query(f"SELECT * FROM {SUMMARY_VIEW}"))
     finally:
         pipeline.stop(force=True)

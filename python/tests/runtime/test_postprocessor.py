@@ -1,11 +1,10 @@
 import json
-import uuid
 import unittest
 
-from confluent_kafka import Consumer, KafkaError
 from feldera import PipelineBuilder
 from tests import KAFKA_BOOTSTRAP, TEST_CLIENT, runs_on_gen2
 from tests.kafka import (
+    consume_all,
     create_topic,
     delete_topic_best_effort,
     kafka_admin,
@@ -18,34 +17,6 @@ from feldera.testutils import FELDERA_TEST_NUM_WORKERS, FELDERA_TEST_NUM_HOSTS
 LIMIT = 100
 # Uncomment the following for local testing
 # KAFKA_BOOTSTRAP = "ci-kafka-bootstrap.korat-vibes.ts.net:9094"
-
-
-def _consume_all(topic: str, timeout_s: float = 30.0) -> list[dict]:
-    """Read all messages from a topic (pipeline has already stopped)."""
-    consumer = Consumer(
-        {
-            "bootstrap.servers": KAFKA_BOOTSTRAP,
-            "group.id": f"test-{uuid.uuid4().hex}",
-            "auto.offset.reset": "earliest",
-            # Necessary to detect end-of-partition in the loop below
-            "enable.partition.eof": True,
-            "enable.auto.commit": False,
-        }
-    )
-    consumer.subscribe([topic])
-    messages = []
-    while True:
-        msg = consumer.poll(timeout=10.0)
-        if msg is None:
-            continue
-        if msg.error():
-            if msg.error().code() == KafkaError._PARTITION_EOF:
-                break
-            raise RuntimeError(f"Kafka consumer error: {msg.error()}")
-        for line in msg.value().splitlines():
-            messages.append(json.loads(line))
-    consumer.close()
-    return messages
 
 
 # Test user-defined postprocessor that modifies output data.
@@ -207,7 +178,11 @@ impl Postprocessor for Scale {
 
             # The last insert message written by the postprocessor holds the
             # scaled final aggregate.
-            messages = _consume_all(output_topic)
+            messages = [
+                json.loads(line)
+                for _key, value in consume_all(output_topic)
+                for line in value.splitlines()
+            ]
             assert messages, "No messages received from Kafka topic"
             last_insert = next(
                 (m["insert"] for m in reversed(messages) if "insert" in m), None

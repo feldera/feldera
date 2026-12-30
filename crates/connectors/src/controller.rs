@@ -272,10 +272,7 @@ static COMMIT_DISPLAY_INTERVAL: Duration = Duration::from_secs(10);
 /// commands again. An engine may ignore the bound.
 const STEP_MAX_WAIT: Duration = Duration::from_secs(1);
 
-/// How long a step that `stop` interrupts waits for the input that its endpoints
-/// still owe it.  An endpoint answers a `Queue` before it acts on the
-/// `Disconnect` that `stop` sends, so this limit applies only to an endpoint
-/// that breaks that contract.
+/// See [ControllerInner::stop_input_timeout].
 const STOP_INPUT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Creates a [Controller].
@@ -4274,6 +4271,7 @@ impl CircuitThread {
                 }
             }
             let action = trigger.trigger(
+                Instant::now(),
                 self.last_checkpoint(),
                 self.last_checkpoint_sync(),
                 // `replay_finalize` keeps forcing steps after the journal is
@@ -5759,7 +5757,7 @@ impl CircuitThread {
         let mut total_consumed = BufferSize::empty();
 
         let mut long_op_warning = LongOperationWarning::new(Duration::from_secs(10));
-        let mut stop_deadline = None;
+        let mut stopping_since = None;
         loop {
             // Process input and check for failed input adapters.
             let statuses = self.controller.status.input_status();
@@ -5877,14 +5875,14 @@ impl CircuitThread {
                 // Finish the step with the input that the stopped endpoints
                 // still owe, so that it journals all the input that it
                 // processes.  Replay, which journals nothing, can stop at once.
-                let deadline =
-                    *stop_deadline.get_or_insert_with(|| Instant::now() + STOP_INPUT_TIMEOUT);
-                if self.replaying() || Instant::now() >= deadline {
+                let timeout = self.controller.stop_input_timeout();
+                let waited = stopping_since.get_or_insert_with(Instant::now).elapsed();
+                if self.replaying() || waited >= timeout {
                     if !self.replaying() {
                         warn!(
                             "stopping without the input of {:?}, which did not answer within {} seconds",
                             waiting.values().collect::<Vec<_>>(),
-                            STOP_INPUT_TIMEOUT.as_secs()
+                            timeout.as_secs()
                         );
                     }
                     return Ok(None);
@@ -7098,6 +7096,7 @@ impl StepTrigger {
 
     /// Determines when to trigger the next step, given:
     ///
+    /// - The current time.
     /// - The metadata about the last checkpoint.
     /// - The metadata about the last sync checkpoint.
     /// - Whether we're currently `replaying`.
@@ -7109,6 +7108,7 @@ impl StepTrigger {
     #[allow(clippy::too_many_arguments)]
     fn trigger(
         &mut self,
+        now: Instant,
         last_checkpoint: LastCheckpoint,
         last_sync: LastCheckpoint,
         replaying: bool,
@@ -7141,8 +7141,6 @@ impl StepTrigger {
             sync_checkpoint_requested,
             coordination_request.is_some(),
         );
-
-        let now = Instant::now();
 
         fn timer_expired(timer: Option<Instant>, now: Instant) -> bool {
             timer.is_some_and(|timer| now >= timer)
@@ -8032,7 +8030,8 @@ const IDLE_STEP_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Timer for a step of an idle circuit.
 struct IdleStepTimer {
-    /// `total_initiated_steps` at the last check.
+    /// `total_initiated_steps` at the last check of an idle circuit under
+    /// memory pressure.
     steps: Step,
 
     /// When `steps` changed or the timer expired.
@@ -8047,11 +8046,23 @@ impl IdleStepTimer {
         }
     }
 
-    /// True if `steps` did not change for [IDLE_STEP_INTERVAL]. Then restarts,
-    /// so at most once in each interval.
-    fn due(&mut self, now: Instant, steps: Step) -> bool {
-        if steps != self.steps {
-            self.steps = steps;
+    /// True if the memory `pressure` is high, no step runs and no transaction
+    /// is open (`committed_steps` is `initiated_steps`), and no step started
+    /// for [IDLE_STEP_INTERVAL]. Then restarts, so at most once in each
+    /// interval.
+    fn due(
+        &mut self,
+        now: Instant,
+        pressure: Option<MemoryPressure>,
+        committed_steps: Step,
+        initiated_steps: Step,
+    ) -> bool {
+        if pressure.is_none_or(|pressure| pressure < MemoryPressure::High)
+            || committed_steps != initiated_steps
+        {
+            false
+        } else if initiated_steps != self.steps {
+            self.steps = initiated_steps;
             self.since = now;
             false
         } else if now.duration_since(self.since) >= IDLE_STEP_INTERVAL {
@@ -8112,15 +8123,16 @@ impl StatisticsThread {
 
                 // The ad-hoc snapshot keeps the last step's batches in memory,
                 // even after a merge or a spill replaces them. Under memory
-                // pressure, step an idle circuit to update the snapshot. Idle
-                // means that no step runs and no transaction is open.
+                // pressure, step an idle circuit to update the snapshot.
                 let metrics = &controller.status.global_metrics;
                 let initiated_steps = metrics.total_initiated_steps();
-                if let Some((pressure, _)) = controller.runtime.memory_pressure()
-                    && pressure >= MemoryPressure::High
-                    && metrics.total_committed_steps() == initiated_steps
-                    && idle_step_timer.due(Instant::now(), initiated_steps)
-                {
+                let pressure = controller.runtime.memory_pressure();
+                if idle_step_timer.due(
+                    controller.idle_clock(),
+                    pressure.map(|(pressure, _)| pressure),
+                    metrics.total_committed_steps(),
+                    initiated_steps,
+                ) {
                     controller.request_step();
                 }
             }
@@ -9865,6 +9877,14 @@ pub struct ControllerInner {
     /// Worker completion, including readers removed before controller shutdown.
     input_completions: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 
+    /// For testing purposes, what [Self::stop_input_timeout] returns.
+    #[cfg(any(test, feature = "testing"))]
+    stop_input_timeout: Mutex<Duration>,
+
+    /// For testing purposes, what [Self::idle_clock] adds to the time.
+    #[cfg(any(test, feature = "testing"))]
+    idle_clock_offset: Mutex<Duration>,
+
     /// Runs after capturing the checkpoint's input snapshot.
     #[cfg(any(test, feature = "testing"))]
     checkpoint_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -10175,6 +10195,10 @@ impl ControllerInner {
                 modified_output_endpoints,
                 bootstrapped_output_endpoints,
                 input_completions: Mutex::new(Vec::new()),
+                #[cfg(any(test, feature = "testing"))]
+                stop_input_timeout: Mutex::new(STOP_INPUT_TIMEOUT),
+                #[cfg(any(test, feature = "testing"))]
+                idle_clock_offset: Mutex::new(Duration::ZERO),
                 #[cfg(any(test, feature = "testing"))]
                 checkpoint_snapshot_hook: Mutex::new(None),
                 #[cfg(any(test, feature = "testing"))]
@@ -10935,6 +10959,25 @@ impl ControllerInner {
 
     pub fn request_step(&self) {
         self.status.request_step(&self.circuit_thread_unparker);
+    }
+
+    /// How long a step that `stop` interrupts waits for the input that its
+    /// endpoints still owe it.  An endpoint answers a `Queue` before it acts on
+    /// the `Disconnect` that `stop` sends, so this limit applies only to an
+    /// endpoint that breaks that contract.
+    fn stop_input_timeout(&self) -> Duration {
+        #[cfg(any(test, feature = "testing"))]
+        return *self.stop_input_timeout.lock().unwrap();
+        #[cfg(not(any(test, feature = "testing")))]
+        STOP_INPUT_TIMEOUT
+    }
+
+    /// The time that [IdleStepTimer] reads.
+    fn idle_clock(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(any(test, feature = "testing"))]
+        let now = now + *self.idle_clock_offset.lock().unwrap();
+        now
     }
 
     /// Unpark the circuit thread.
@@ -13528,6 +13571,11 @@ impl CheckpointThread {
                 );
                 return Err(ControllerError::ControllerExit);
             }
+            #[cfg(any(test, feature = "testing"))]
+            if let Some(hook) = status.output_wait_hook.lock().unwrap().take() {
+                hook();
+            }
+
             let processed = status.num_total_processed_records();
             sleep(Duration::from_millis(100));
             long_wait.check(|elapsed| {
@@ -14121,15 +14169,11 @@ mod all_hosts_transaction_tests {
 mod wait_for_circuit_stop_tests {
     use super::wait_for_circuit_stop;
     use std::thread;
-    use std::time::Duration;
 
     /// The wait returns the thread's result, also when the thread panics.
     #[test]
     fn returns_thread_result() {
-        let handle = thread::spawn(|| {
-            thread::sleep(Duration::from_millis(50));
-            7
-        });
+        let handle = thread::spawn(|| 7);
         assert_eq!(wait_for_circuit_stop(handle).unwrap(), 7);
 
         let handle = thread::spawn(|| -> u32 { panic!("circuit thread panic") });
@@ -14252,8 +14296,8 @@ mod commit_transaction_id_tests {
     use super::{
         ControllerError, TransactionCoordination, TransactionInfo, TransactionState,
         TransactionToCommit::{Id, Open},
+        test::some_instant,
     };
-    use std::time::Instant;
 
     fn single_host() -> TransactionInfo {
         let (sender, _receiver) = tokio::sync::watch::channel(TransactionCoordination::default());
@@ -14273,7 +14317,7 @@ mod commit_transaction_id_tests {
 
         info.transaction_state = TransactionState::Committing {
             tid: first,
-            start: Instant::now(),
+            start: some_instant(),
             processed_records: 0,
         };
         info.clear_initiators();
@@ -14342,7 +14386,7 @@ mod commit_transaction_id_tests {
         let connector = info.initiators.transaction_id.unwrap();
         info.transaction_state = TransactionState::Started {
             tid: connector,
-            start: Instant::now(),
+            start: some_instant(),
             processed_records: 0,
         };
         assert!(!info.start_commit_transaction_from_api(Id(api)).unwrap());
@@ -14370,7 +14414,7 @@ mod commit_transaction_id_tests {
         let connector = info.initiators.transaction_id.unwrap();
         info.transaction_state = TransactionState::Committing {
             tid: connector,
-            start: Instant::now(),
+            start: some_instant(),
             processed_records: 0,
         };
         info.clear_initiators();

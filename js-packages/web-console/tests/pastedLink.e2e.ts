@@ -2,17 +2,17 @@
  * A `/create/` link that carries code opens a new empty pipeline with the code as
  * unsaved edits. The console saves and compiles the code only after the user confirms.
  */
-import { expect, type Page, test } from '@playwright/test'
+import { expect, type Page } from '@playwright/test'
 import {
-  deletePipeline,
   getDemos,
   getExtendedPipeline,
   getPipelines,
-  postPipelineAction,
   putPipeline
 } from '#lib/services/pipelineManager.ts'
+import { cleanupPipeline, uniquePipelineName } from '#lib/services/testPipelineHelpers.ts'
+import { patchResponses, test } from './routes'
 
-const PREFIX = `test-link-${Date.now()}`
+const PREFIX = uniquePipelineName('test-link')
 const createdPipelines: string[] = []
 
 const SQL = 'create view v as select 1'
@@ -48,21 +48,31 @@ const fileTab = (page: Page, fileName: string) =>
 const expectUnsaved = (page: Page, fileName: string) =>
   expect(fileTab(page, fileName).getByTitle('Unsaved changes')).toBeVisible()
 
+type PipelineBody = { name: string }
+
+/** Tells the page that the pipeline is stopped and still compiles, however fast the compiler is. */
+const showAsCompiling = (page: Page, name: string) => {
+  const patch = (pipeline: PipelineBody) =>
+    pipeline.name === name
+      ? { ...pipeline, program_status: 'CompilingRust', deployment_status: 'Stopped' }
+      : pipeline
+  return patchResponses(
+    page,
+    new RegExp(`/v0/pipelines(/${name})?/?(\\?|$)`),
+    (body: PipelineBody | PipelineBody[]) => (Array.isArray(body) ? body.map(patch) : patch(body))
+  )
+}
+
 const pressCtrlS = async (page: Page) => {
   await page.locator('.monaco-editor .view-lines').first().click()
   await page.keyboard.press('ControlOrMeta+s')
 }
 
 test.describe('Pasted /create/ link', () => {
-  test.setTimeout(120_000)
-
   test.afterAll(async () => {
-    // The pipelines never ran, so they have no storage to clear. A failed test may
-    // leave a start scheduled, which the kill cancels. `createdPipelines` also lists
-    // names that no test created, so the cleanup ignores errors.
+    // `createdPipelines` also lists names that no test created. The cleanup ignores errors.
     for (const name of createdPipelines) {
-      await postPipelineAction(name, 'kill').catch(() => {})
-      await deletePipeline(name).catch(() => {})
+      await cleanupPipeline(name)
     }
   })
 
@@ -106,6 +116,7 @@ test.describe('Pasted /create/ link', () => {
     await expectUnsaved(page, 'program.sql')
 
     // Start saves every file, then schedules the start after the compilation.
+    await showAsCompiling(page, name)
     await startButton(page).click()
     await page.getByTestId('btn-dialog-save-pasted-link').click()
     await expect

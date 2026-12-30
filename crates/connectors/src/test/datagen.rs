@@ -2,7 +2,7 @@
 //! `transport::datagen_tests` cover what the connector generates.
 
 use crate::test::{InputPipeline, engine_test, input_pipeline, relations, render};
-use feldera_adapterlib::test::{ConnectorTestEngine, InputOptions, default_timeout_ms, wait};
+use feldera_adapterlib::test::{ConnectorTestEngine, InputOptions, wait};
 use feldera_types::{
     config::InputEndpointConfig,
     program_schema::{ColumnType, Field, Relation},
@@ -14,8 +14,6 @@ use std::{
     collections::BTreeMap,
     env,
     sync::{Arc, Mutex},
-    thread::sleep,
-    time::Duration,
 };
 
 /// A table of assorted types.
@@ -76,12 +74,11 @@ fn generate(engine: &dyn ConnectorTestEngine, relation: &Relation, plan: Value) 
 /// Waits for the generator of `pipeline` to finish, flushes what it generated, and returns
 /// the rows, in order, as JSON objects in the default JSON flavor.
 fn generated(pipeline: &InputPipeline, relation: &Relation) -> Vec<Value> {
-    wait(|| pipeline.consumer.state().eoi, default_timeout_ms()).unwrap();
+    wait("the end of input", || pipeline.consumer.state().eoi).unwrap();
     pipeline.reader.queue(false);
-    wait(
-        || pipeline.consumer.state().n_extended > 0,
-        default_timeout_ms(),
-    )
+    wait("the first step", || {
+        pipeline.consumer.state().n_extended > 0
+    })
     .unwrap();
     let updates = pipeline.collection.updates().unwrap();
     assert!(
@@ -109,40 +106,39 @@ fn bytes(value: &Value) -> Vec<u64> {
 }
 
 /// A generator with a transaction size starts a transaction with its first step and commits
-/// it once the transaction is full.
+/// it with the step that fills the transaction.
 #[engine_test]
 pub fn transaction(engine: &dyn ConnectorTestEngine) {
+    // The generator makes batches of at most 10,000 rows, so the transaction spans steps.
+    const TRANSACTION_SIZE: usize = 15_000;
     let pipeline = generator(
         engine,
         &assorted_relation(),
         json!({
-            "plan": [{ "limit": 1000, "rate": 100, "fields": {} }],
-            "transaction_size": 2000
+            "plan": [{ "limit": 30_000, "fields": {} }],
+            "transaction_size": TRANSACTION_SIZE
         }),
     );
+    // The end of input commits as well, so it comes before the first step.
+    wait("the end of input", || pipeline.consumer.state().eoi).unwrap();
+    // Each step takes one batch.
+    pipeline.consumer.set_max_batch_size(1);
 
-    // Two seconds in, a step finds a transaction in progress.
-    sleep(Duration::from_secs(2));
-    pipeline.reader.queue(false);
-    wait(
-        || pipeline.consumer.state().n_extended > 0,
-        default_timeout_ms(),
-    )
-    .unwrap();
-    assert!(pipeline.consumer.state().transaction_in_progress);
-
-    // Ten seconds later, the next step finds it still open.
-    sleep(Duration::from_secs(10));
-    assert_eq!(pipeline.consumer.state().n_extended, 1);
-    pipeline.reader.queue(false);
-    wait(
-        || pipeline.consumer.state().n_extended > 1,
-        default_timeout_ms(),
-    )
-    .unwrap();
-    assert!(pipeline.consumer.state().transaction_in_progress);
-
-    generated(&pipeline, &assorted_relation());
+    let mut steps = 0;
+    while pipeline.collection.len() < TRANSACTION_SIZE {
+        steps += 1;
+        pipeline.reader.queue(false);
+        wait("the last step", || {
+            pipeline.consumer.state().n_extended == steps
+        })
+        .unwrap();
+        assert_eq!(
+            pipeline.consumer.state().transaction_in_progress,
+            pipeline.collection.len() < TRANSACTION_SIZE,
+            "after step {steps}"
+        );
+    }
+    assert!(steps > 1);
 }
 
 /// At the end of input, a generator answers a `Queue` that comes right after an `Extend`.
@@ -159,16 +155,21 @@ pub fn extend_and_queue_at_end_of_input(engine: &dyn ConnectorTestEngine) {
         json!({ "plan": [{ "limit": 10, "fields": {} }] }),
     );
     generated(&pipeline, &relation);
-    assert!(pipeline.consumer.state().eoi);
-    // Let the worker park.
-    sleep(Duration::from_millis(200));
-    let baseline = pipeline.consumer.state().n_extended;
 
+    // The worker cannot answer the first `Queue` while the test holds the state, so the
+    // wake-ups of the commands after it coalesce.
+    let state = pipeline.consumer.state();
+    assert!(state.eoi);
+    let answers = state.n_extended;
+    pipeline.reader.queue(false);
     pipeline.reader.extend();
     pipeline.reader.queue(false);
+    drop(state);
 
-    wait(|| pipeline.consumer.state().n_extended > baseline, 10_000)
-        .expect("the generator answers a Queue right after an Extend at the end of input");
+    wait("two more answers of the generator", || {
+        pipeline.consumer.state().n_extended == answers + 2
+    })
+    .unwrap();
 }
 
 /// By default, an integer column counts up from 0, and a boolean column alternates.
@@ -379,7 +380,7 @@ fn check_invalid_values(
                 errors_clone.lock().unwrap().push(error.to_string())
             })));
         pipeline.reader.extend();
-        wait(|| !errors.lock().unwrap().is_empty(), default_timeout_ms()).unwrap();
+        wait("an error", || !errors.lock().unwrap().is_empty()).unwrap();
         let error = errors.lock().unwrap()[0].clone();
         assert!(
             error.contains("Invalid type found in `values`"),
@@ -806,12 +807,11 @@ pub fn throughput(engine: &dyn ConnectorTestEngine) {
     );
     // The rate covers generating the rows and flushing them into the table.
     let start = std::time::Instant::now();
-    wait(|| pipeline.consumer.state().eoi, default_timeout_ms()).unwrap();
+    wait("the end of input", || pipeline.consumer.state().eoi).unwrap();
     pipeline.reader.queue(false);
-    wait(
-        || pipeline.consumer.state().n_extended > 0,
-        default_timeout_ms(),
-    )
+    wait("the first step", || {
+        pipeline.consumer.state().n_extended > 0
+    })
     .unwrap();
     let rate = records as f64 / start.elapsed().as_secs_f64();
     println!("Throughput({workers}, {records}): {rate:.2} records/s");

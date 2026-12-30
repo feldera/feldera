@@ -102,11 +102,11 @@ describe('Deleted pipeline state', () => {
     })
     pipeline = await getExtendedPipeline(PIPELINE_NAME)
     pipelines = await getPipelines()
-  }, 60_000)
+  })
 
   afterAll(async () => {
     await cleanupPipeline(PIPELINE_NAME)
-  }, 60_000)
+  })
 
   describe('PipelineEditLayout', () => {
     it('shows deleted chip and banner when deleted', async () => {

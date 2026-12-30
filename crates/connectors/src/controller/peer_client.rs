@@ -154,6 +154,8 @@ pub(crate) mod tests {
         time::Duration,
     };
 
+    use feldera_adapterlib::test::completes;
+
     /// Starts a server that answers its `n`th request with `statuses[n]`, or
     /// 200 OK after them, and returns its URL and the number of requests it
     /// got.
@@ -225,9 +227,7 @@ pub(crate) mod tests {
     async fn report(url: &str) -> anyhow::Result<()> {
         let mut client = super::PeerClient::new(&[url.to_string()], None, None).unwrap();
         client.first_retry_delay = Duration::from_millis(1);
-        tokio::time::timeout(Duration::from_secs(10), client.report_output(0, &step_4()))
-            .await
-            .expect("the report should finish")
+        completes("the report", client.report_output(0, &step_4())).await
     }
 
     /// A part retries its report while the leader is not ready, and stops at
@@ -320,20 +320,15 @@ pub(crate) mod tests {
         let handle = server.handle();
         actix_web::rt::spawn(server);
 
-        // With the public roots alone, the host's certificate is refused, so the report is retried
-        // until the timeout.
+        // The public roots alone do not admit the host's certificate.
         let client = super::PeerClient::new(std::slice::from_ref(&url), None, None).unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_secs(2), client.report_output(0, &step_4()))
-                .await
-                .is_err()
-        );
+        let error = client.client.post(&url).send().await.unwrap_err();
+        assert!(format!("{error:?}").contains("UnknownIssuer"), "{error:?}");
 
         let root = reqwest::Certificate::from_pem(ca_pem.as_bytes()).unwrap();
         let client = super::PeerClient::new(std::slice::from_ref(&url), None, Some(root)).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), client.report_output(0, &step_4()))
+        completes("the report", client.report_output(0, &step_4()))
             .await
-            .expect("the report should finish")
             .unwrap();
 
         handle.stop(false).await;

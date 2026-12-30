@@ -164,18 +164,23 @@ pub(crate) fn check<T>(
 /// files it asked about.
 fn drop_until(dir: &Path, cgroup: &Cgroup, until: u64, budget: Duration) -> usize {
     let start = Instant::now();
-    drop_page_cache(dir, &mut || {
+    let mut done = || {
         start.elapsed() >= budget
             || Runtime::kill_in_progress()
             || cgroup
                 .memory_current()
                 .is_none_or(|current| current <= until)
-    })
+    };
+    drop_page_cache(dir, &mut done, &mut drop_file)
 }
 
-/// Asks the kernel to drop the page cache of each file under `dir`, and stops
-/// once `done` returns true. Returns the number of files it asked about.
-fn drop_page_cache(dir: &Path, done: &mut dyn FnMut() -> bool) -> usize {
+/// Calls `drop_file` for each file under `dir`, and stops once `done` returns
+/// true. Returns the number of files for which `drop_file` returned true.
+fn drop_page_cache(
+    dir: &Path,
+    done: &mut dyn FnMut() -> bool,
+    drop_file: &mut dyn FnMut(&Path) -> bool,
+) -> usize {
     let mut files = 0;
     let mut dirs = vec![dir.to_path_buf()];
     while let Some(dir) = dirs.pop() {
@@ -202,6 +207,8 @@ fn drop_page_cache(dir: &Path, done: &mut dyn FnMut() -> bool) -> usize {
     files
 }
 
+/// Asks the kernel to drop the page cache of the file at `path`. Returns true if
+/// it could ask.
 #[cfg(target_os = "linux")]
 fn drop_file(path: &Path) -> bool {
     use std::os::fd::AsRawFd;
@@ -388,81 +395,72 @@ pub(crate) mod tests {
         assert_eq!(drop_until(storage.path(), &cgroup, GIB, DEADLINE), 2);
     }
 
+    /// A pass drops every file, in subdirectories and still being written too,
+    /// and checks before each one whether it is done.
+    #[test]
+    fn drops_every_file_until_done() {
+        use super::drop_page_cache;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("checkpoint")).unwrap();
+        let mut files = ["a.feldera", "c.feldera.mut", "checkpoint/b.feldera"]
+            .map(|name| dir.path().join(name))
+            .to_vec();
+        files.sort();
+        for file in &files {
+            std::fs::write(file, b"data").unwrap();
+        }
+
+        for max_files in 0..=files.len() {
+            let mut checks = 0;
+            let mut dropped = Vec::new();
+            let count = drop_page_cache(
+                dir.path(),
+                &mut || {
+                    checks += 1;
+                    checks > max_files
+                },
+                &mut |path| {
+                    dropped.push(path.to_path_buf());
+                    true
+                },
+            );
+            assert_eq!((count, dropped.len()), (max_files, max_files));
+            dropped.sort();
+            dropped.dedup();
+            assert_eq!(dropped.len(), max_files, "a file was dropped twice");
+            assert!(dropped.iter().all(|path| files.contains(path)));
+        }
+    }
+
+    /// The kernel evicts the pages of a dropped file.
     #[cfg(target_os = "linux")]
     #[test]
-    fn drops_page_cache() {
-        use super::{drop_file, drop_page_cache};
+    fn a_dropped_file_leaves_the_page_cache() {
+        use super::drop_file;
+        use feldera_test::wait;
         use std::io::Write;
 
         // `/tmp` may be `tmpfs`, which cannot drop its pages, so use the
         // directory that holds the test binary.
         let exe = std::env::current_exe().unwrap();
-        let dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
-        std::fs::create_dir(dir.path().join("checkpoint")).unwrap();
-        let names = ["a.feldera", "checkpoint/b.feldera", "c.feldera.mut"];
-        for name in names {
-            let mut file = std::fs::File::create(dir.path().join(name)).unwrap();
-            file.write_all(&vec![1u8; 1 << 20]).unwrap();
-            file.sync_all().unwrap();
-            std::fs::read(dir.path().join(name)).unwrap();
-        }
-        let pages = (1 << 20) / page_size();
-        let cached = || -> Vec<usize> {
-            names
-                .iter()
-                .map(|name| cached_pages(&dir.path().join(name)))
-                .collect()
-        };
-        // Memory pressure on the host can evict some pages at any time, so
-        // "cached" means more than half of the file's pages.
-        let is_cached = |n: usize| n > pages / 2;
-        assert!(
-            cached().into_iter().all(is_cached),
-            "the files must start in the page cache: {:?}",
-            cached()
-        );
+        let mut file = tempfile::NamedTempFile::new_in(exe.parent().unwrap()).unwrap();
+        file.write_all(&vec![1u8; 1 << 20]).unwrap();
+        file.as_file().sync_all().unwrap();
 
-        assert_eq!(drop_page_cache(dir.path(), &mut || true), 0);
-        assert!(cached().into_iter().all(is_cached), "{:?}", cached());
+        // Memory pressure on the host can evict pages at any time.
+        wait("a file that was just read to be in the page cache", || {
+            std::fs::read(file.path()).unwrap();
+            cached_pages(file.path()) > 0
+        })
+        .unwrap();
 
         // `POSIX_FADV_DONTNEED` skips pages that the kernel holds at that
-        // moment, so drop again (as `check` does) until `done`.
-        let retry = |done: &dyn Fn(&[usize]) -> bool, again: &mut dyn FnMut()| {
-            for _ in 0..50 {
-                if done(&cached()) {
-                    break;
-                }
-                again();
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            cached()
-        };
-
-        // A drop that stops after one check drops exactly one file.
-        let mut checks = 0;
-        let one = drop_page_cache(dir.path(), &mut || {
-            checks += 1;
-            checks > 1
-        });
-        assert_eq!(one, 1);
-        // The dropped file has the fewest cached pages. Drop it again by name,
-        // because `read_dir` order can change between calls.
-        let counts = cached();
-        let dropped = (0..names.len()).min_by_key(|&i| counts[i]).unwrap();
-        let one_dropped = |counts: &[usize]| {
-            counts.iter().filter(|&&n| n == 0).count() == 1
-                && counts.iter().filter(|&&n| is_cached(n)).count() == 2
-        };
-        let counts = retry(&one_dropped, &mut || {
-            assert!(drop_file(&dir.path().join(names[dropped])))
-        });
-        assert!(one_dropped(&counts), "{counts:?}");
-
-        // Files still being written are dropped too.
-        let drop_all = || drop_page_cache(dir.path(), &mut || false);
-        assert_eq!(drop_all(), 3);
-        let all_dropped = |counts: &[usize]| counts.iter().all(|&n| n == 0);
-        let counts = retry(&all_dropped, &mut || assert_eq!(drop_all(), 3));
-        assert!(all_dropped(&counts), "{counts:?}");
+        // moment, so drop again, as `check` does.
+        wait("the kernel to evict the file", || {
+            assert!(drop_file(file.path()));
+            cached_pages(file.path()) == 0
+        })
+        .unwrap();
     }
 }

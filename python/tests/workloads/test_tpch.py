@@ -1,5 +1,4 @@
 import sys
-import time
 import unittest
 from feldera.enums import BootstrapPolicy
 from feldera.pipeline import Pipeline
@@ -21,6 +20,7 @@ from feldera.testutils import (
     wait_end_of_input,
 )
 from feldera.runtime_config import Resources
+from tests.wait import log_duration, wait_for_condition
 
 # The connector settings below keep the older `max_output_buffer_time_millis`
 # spelling: the runtime integration platform may predate the rename, and a
@@ -1410,13 +1410,12 @@ def tpch_test_segment(
     """
 
     # Start pipeline.
-    start_time = time.monotonic()
     log(f"Starting pipeline to process {segment_size} records")
-    pipeline.start(
-        bootstrap_policy=BootstrapPolicy.ALLOW,
-        concurrent_bootstrap=concurrent_bootstrap,
-    )
-    log(f"Pipeline started in {time.monotonic() - start_time} seconds")
+    with log_duration("Pipeline start"):
+        pipeline.start(
+            bootstrap_policy=BootstrapPolicy.ALLOW,
+            concurrent_bootstrap=concurrent_bootstrap,
+        )
 
     for view_name in previously_non_empty_views:
         count = view_row_count(pipeline, view_name)
@@ -1448,8 +1447,8 @@ def tpch_test_segment(
     checkpoint_pipeline(pipeline)
 
     # Streaming ingest (no transaction)
-    log("Running streaming ingest for 10 seconds")
-    time.sleep(10)
+    log("Running streaming ingest")
+    wait_for_input_records(pipeline, segment_size // 10)
     check_for_endpoint_errors(pipeline)
 
     pipeline.pause()
@@ -1463,6 +1462,18 @@ def tpch_test_segment(
     pipeline.stop(force=True)
 
     return (complete, processed_before_checkpoint, non_empty_views)
+
+
+def wait_for_input_records(pipeline: Pipeline, num_records: int):
+    """Wait until the pipeline has read `num_records` more records, or all its input."""
+    target = number_of_input_records(pipeline) + num_records
+    wait_for_condition(
+        f"the pipeline reads {target} records or reaches the end of its input",
+        lambda: (
+            number_of_input_records(pipeline) >= target or check_end_of_input(pipeline)
+        ),
+        progress=lambda: number_of_input_records(pipeline),
+    )
 
 
 def view_row_count(pipeline: Pipeline, view_name: str) -> int:
@@ -1567,38 +1578,25 @@ def tpch_test(config: TPCHTestConfig):
             bootstrap_policy=BootstrapPolicy.ALLOW,
             concurrent_bootstrap=concurrent,
         )
-        start_time = time.monotonic()
 
         try:
             pipeline.start_transaction()
         except Exception as e:
             log(f"Error starting transaction: {e}")
 
-        if config.segment_size is not None:
-            expected_inputs = number_of_input_records(pipeline) + config.segment_size
-            while number_of_input_records(
-                pipeline
-            ) < expected_inputs and not check_end_of_input(pipeline):
-                time.sleep(3)
-        else:
-            wait_end_of_input(pipeline, timeout_s=3600)
+        with log_duration("Ingest of the remaining data"):
+            if config.segment_size is not None:
+                wait_for_input_records(pipeline, config.segment_size)
+            else:
+                wait_end_of_input(pipeline)
 
-        elapsed = time.monotonic() - start_time
-        log(f"Remaining data ingested in {elapsed}")
-
-        start_time = time.monotonic()
         try:
-            pipeline.commit_transaction(transaction_id=None, wait=True, timeout_s=None)
-            log(f"Commit took {time.monotonic() - start_time}")
+            with log_duration("Commit"):
+                pipeline.commit_transaction(transaction_id=None, wait=True)
         except Exception as e:
             log(f"Error committing transaction: {e}")
 
         pipeline.pause()
-
-        # log("Waiting for outputs to flush")
-        # start_time = time.monotonic()
-        # pipeline.wait_for_completion(force_stop=False, timeout_s=3600)
-        # log(f"Flushing outputs took {time.monotonic() - start_time}")
 
         validate_outputs(pipeline, tables, modified_views)
 

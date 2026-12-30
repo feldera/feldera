@@ -1172,7 +1172,6 @@ mod json_round_trip {
             path.display()
         );
 
-        let started = std::time::Instant::now();
         let (mut records, mut bytes, mut rendered) = (0usize, 0usize, 0usize);
 
         for file in &files {
@@ -1215,15 +1214,11 @@ mod json_round_trip {
             }
         }
 
-        let elapsed = started.elapsed();
         eprintln!(
-            "{records} records from {} file(s): {:.1} MiB in, {:.1} MiB re-rendered, \
-             {:.1}s ({:.1} MiB/s)",
+            "{records} records from {} file(s): {:.1} MiB in, {:.1} MiB re-rendered",
             files.len(),
             bytes as f64 / (1 << 20) as f64,
             rendered as f64 / (1 << 20) as f64,
-            elapsed.as_secs_f64(),
-            bytes as f64 / (1 << 20) as f64 / elapsed.as_secs_f64().max(f64::EPSILON),
         );
         assert!(records > 0, "corpus produced no records");
     }

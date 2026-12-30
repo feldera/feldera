@@ -23,7 +23,10 @@
 //! current thread.  To instead run the circuit in a collection of worker
 //! threads, use [`Runtime::init_circuit`].
 use crate::circuit::operator_traits::{FileOperatorCheckpoint, OperatorCheckpoint};
-use crate::profile::RuntimeIdle;
+use crate::profile::{
+    RuntimeIdle,
+    clock::{SystemClock, ThreadClock},
+};
 use crate::{
     Error as DbspError, Position, Runtime, RuntimeError,
     circuit::{
@@ -88,7 +91,7 @@ use std::{
     rc::Rc,
     task::{Context, Poll},
     thread::panicking,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{runtime::Runtime as TokioRuntime, task::LocalSet};
 use tracing::debug;
@@ -3145,7 +3148,7 @@ impl RootCircuit {
         // is what the circuit's wait time reports. The runtime parks only while
         // it is driving a step, so all of it belongs to some step; the profiler
         // reads the accumulator at step boundaries to say which.
-        let runtime_idle = RuntimeIdle::new();
+        let runtime_idle = RuntimeIdle::with_clock(Runtime::thread_clock());
         // The worker's own storage system calls are charged to the same
         // accumulator, and only this thread's: the mergers have their own.
         runtime_idle.install_on_this_thread();
@@ -7811,12 +7814,20 @@ impl ElapsedTime {
     where
         F: FnOnce() -> R,
     {
-        let start = Instant::now();
-        let start_cpu = ThreadCpuTime::now();
+        self.record_with(&SystemClock, f)
+    }
+
+    /// Like [Self::record], with the times of `clock`.
+    fn record_with<F, R>(&mut self, clock: &impl ThreadClock, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        let start = clock.wall();
+        let start_cpu = clock.cpu();
         let result = f();
         *self += ElapsedTime {
-            real: start.elapsed(),
-            cpu: start_cpu.elapsed(),
+            real: clock.wall().saturating_sub(start),
+            cpu: clock.cpu().saturating_sub(start_cpu),
         };
         result
     }
@@ -7909,11 +7920,10 @@ mod tests {
         },
         monitor::TraceMonitor,
         operator::{Generator, Z1},
+        profile::clock::ScriptedClock,
     };
     use anyhow::anyhow;
-    use std::{
-        cell::RefCell, collections::HashMap, ops::Deref, rc::Rc, thread, time::Duration, vec::Vec,
-    };
+    use std::{cell::RefCell, collections::HashMap, ops::Deref, rc::Rc, time::Duration, vec::Vec};
 
     #[test]
     fn elapsed_time_record_returns_closure_result() {
@@ -7922,27 +7932,19 @@ mod tests {
         assert_eq!(result, 2);
     }
 
+    /// Each call adds its real time and its CPU time.  A call that blocks the
+    /// thread adds only real time, which is what flags a stall in the merge
+    /// stats.
     #[test]
     fn elapsed_time_record_accumulates_across_calls() {
+        const MS: Duration = Duration::from_millis(1);
+
+        let clock = ScriptedClock::default();
         let mut elapsed = ElapsedTime::default();
-        elapsed.record(|| thread::sleep(Duration::from_millis(20)));
-        elapsed.record(|| thread::sleep(Duration::from_millis(20)));
-
-        // Each call's real time adds to the total instead of overwriting it.
-        assert!(elapsed.real >= Duration::from_millis(35));
-    }
-
-    #[test]
-    fn elapsed_time_record_detects_blocking() {
-        // A closure that only sleeps blocks the thread without spending any
-        // CPU time, which is the same signature a stalled synchronous I/O
-        // call (e.g. a slow `fsync`) leaves behind. This is what lets
-        // `real` much greater than `cpu` flag a stall in the merge stats.
-        let mut elapsed = ElapsedTime::default();
-        elapsed.record(|| thread::sleep(Duration::from_millis(50)));
-
-        assert!(elapsed.real >= Duration::from_millis(45));
-        assert!(elapsed.cpu < elapsed.real / 4);
+        elapsed.record_with(&clock, || clock.run(2 * MS));
+        assert_eq!((elapsed.real, elapsed.cpu), (2 * MS, 2 * MS));
+        elapsed.record_with(&clock, || clock.block(50 * MS));
+        assert_eq!((elapsed.real, elapsed.cpu), (52 * MS, 2 * MS));
     }
 
     #[test]

@@ -166,6 +166,7 @@ actix-http = { workspace = true }
 actix-test = { workspace = true }
 serial_test = { workspace = true }
 wiremock = { workspace = true }
+feldera-test = { workspace = true }
 feldera-types = { workspace = true, features = ["testing"] }
 itertools = { workspace = true }
 tokio = { workspace = true, features = ["sync", "test-util"] }

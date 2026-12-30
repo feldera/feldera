@@ -4,7 +4,8 @@ from feldera.enums import FaultToleranceModel, PipelineStatus
 from feldera.pipeline_builder import PipelineBuilder
 from feldera.runtime_config import RuntimeConfig
 from tests import KAFKA_BOOTSTRAP, TEST_CLIENT, enterprise_only, runs_on_gen2
-from tests.kafka import kafka_producer, kafka_topics
+from tests.kafka import flush, kafka_producer, kafka_topics
+from tests.utils import settled_status
 from .helper import gen_pipeline_name, wait_for_condition
 from feldera.testutils import FELDERA_TEST_NUM_WORKERS, FELDERA_TEST_NUM_HOSTS
 
@@ -67,9 +68,9 @@ CREATE MATERIALIZED VIEW Count AS SELECT COUNT(*) from input1;
     ).create_or_replace()
 
     pipeline.start()
-    assert pipeline.status() == PipelineStatus.RUNNING
+    assert settled_status(pipeline) == PipelineStatus.RUNNING
 
-    pipeline.wait_for_completion(timeout_s=300)
+    pipeline.wait_for_completion()
     result = list(pipeline.query("SELECT * FROM Count;"))
     assert result == [{"EXPR$0": 2500}]
 
@@ -176,7 +177,7 @@ impl Preprocessor for Example {
     ).create_or_replace()
 
     pipeline.start()
-    assert pipeline.status() == PipelineStatus.RUNNING
+    assert settled_status(pipeline) == PipelineStatus.RUNNING
     pipeline.stop(force=True)
 
 
@@ -276,7 +277,7 @@ impl Postprocessor for Example {
     ).create_or_replace()
 
     pipeline.start()
-    assert pipeline.status() == PipelineStatus.RUNNING
+    assert settled_status(pipeline) == PipelineStatus.RUNNING
     pipeline.stop(force=True)
 
 
@@ -349,8 +350,6 @@ CREATE VIEW l2 AS SELECT * FROM t;
         wait_for_condition(
             f"{view}.{connector} transmits {n_records} records",
             lambda: transmitted_records(view, connector) >= n_records,
-            timeout_s=120.0,
-            poll_interval_s=1.0,
         )
         assert transmitted_records(view, connector) == n_records
 
@@ -364,8 +363,6 @@ CREATE VIEW l2 AS SELECT * FROM t;
         wait_for_condition(
             f"listener on {view} receives {n_records} records",
             received_all,
-            timeout_s=120.0,
-            poll_interval_s=1.0,
         )
         assert sorted(received) == list(range(n_records))
 
@@ -398,7 +395,7 @@ def test_distributed_kafka_input(pipeline_name):
                 value=json.dumps({"id": record_id}).encode("utf-8"),
                 partition=record_id % n_partitions,
             )
-        assert producer.flush(timeout=30) == 0
+        flush(producer)
 
         connector = {
             "name": "kafka_in",
@@ -458,8 +455,6 @@ CREATE MATERIALIZED VIEW counts AS
                 wait_for_condition(
                     f"{n_records} records ingested",
                     ingested,
-                    timeout_s=120.0,
-                    poll_interval_s=1.0,
                 )
             except TimeoutError as e:
                 totals = {
@@ -514,7 +509,7 @@ def test_distributed_kafka_input_resume(pipeline_name):
                     value=json.dumps({"id": record_id}).encode("utf-8"),
                     partition=record_id % n_partitions,
                 )
-            assert producer.flush(timeout=30) == 0
+            flush(producer)
 
         produce(range(n_before))
         connector = {
@@ -559,8 +554,6 @@ CREATE MATERIALIZED VIEW counts AS
             wait_for_condition(
                 f"{n} records ingested",
                 lambda: counts() == [{"n": n, "n_distinct": n}],
-                timeout_s=120.0,
-                poll_interval_s=1.0,
             )
 
         pipeline.start()

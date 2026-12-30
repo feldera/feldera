@@ -273,8 +273,40 @@ where
     /// Previously observed storage status details.
     prev_storage_status_details: Option<StorageStatusDetails>,
 
-    /// A cycle that takes at least this long is logged. Tests set it.
-    slow_cycle_threshold: Duration,
+    time_limits: TimeLimits,
+}
+
+/// The time limits of a [`PipelineAutomaton`]. Tests set other ones.
+struct TimeLimits {
+    /// Timeout for an HTTP request to the pipeline `/status` endpoint.
+    status_request: Duration,
+
+    /// Timeout for an HTTP request to the pipeline `/dynamic_config` endpoint. It is
+    /// short because the request runs inside the poll of the pipeline status.
+    dynamic_config_request: Duration,
+
+    /// When the pipeline becomes `Provisioned`, it will provide the first runtime status in
+    /// advance (`Initializing`). It will take some time before the pipeline HTTP server actually
+    /// becomes responsive and is able to provide its own runtime status. This is the grace period
+    /// during which even if the status check comes back `Unavailable`, the runtime status remains
+    /// `Initializing`. If it comes back one time something different, the grace period ends.
+    provisioned_grace_period: Duration,
+
+    /// A cycle that takes at least this long is logged, because the automaton cannot act on
+    /// a new desired status, such as a stop, until the cycle finishes. It is above
+    /// `status_request`, which an unreachable pipeline uses up in every cycle.
+    slow_cycle: Duration,
+}
+
+impl Default for TimeLimits {
+    fn default() -> Self {
+        Self {
+            status_request: Duration::from_secs(5),
+            dynamic_config_request: Duration::from_secs(2),
+            provisioned_grace_period: Duration::from_secs(20),
+            slow_cycle: Duration::from_secs(10),
+        }
+    }
 }
 
 impl<T: PipelineExecutor> PipelineAutomaton<T> {
@@ -297,20 +329,6 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
     /// period is for how long to wait to retry if it failed.
     const POLL_PERIOD_STOPPING: Duration = Duration::from_millis(1_000);
 
-    /// Timeout for an HTTP request to the pipeline `/status` endpoint.
-    const PIPELINE_STATUS_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-
-    /// Timeout for an HTTP request to the pipeline `/dynamic_config` endpoint. It is
-    /// short because the request runs inside the poll of the pipeline status.
-    const PIPELINE_DYNAMIC_CONFIG_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
-
-    /// When the pipeline becomes `Provisioned`, it will provide the first runtime status in
-    /// advance (`Initializing`). It will take some time before the pipeline HTTP server actually
-    /// becomes responsive and is able to provide its own runtime status. This is the grace period
-    /// during which even if the status check comes back `Unavailable`, the runtime status remains
-    /// `Initializing`. If it comes back one time something different, the grace period ends.
-    const PROVISIONED_GRACE_PERIOD: Duration = Duration::from_secs(20);
-
     /// The details can potentially change very frequently (especially if some counters or
     /// a timestamp is part of it). This is the minimum bound for them getting updated in the
     /// database, unless the status itself changed.
@@ -322,12 +340,6 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
     /// Minimum time between two logged failures of `PATCH /dynamic_config`, which is retried on
     /// every poll.
     const DYNAMIC_CONFIG_WARNING_INTERVAL: Duration = Duration::from_secs(60);
-
-    /// A cycle slower than this is logged, because the automaton cannot act on
-    /// a new desired status, such as a stop, until the cycle finishes. It is
-    /// above [Self::PIPELINE_STATUS_HTTP_REQUEST_TIMEOUT], which an unreachable
-    /// pipeline uses up in every cycle.
-    const SLOW_CYCLE_THRESHOLD: Duration = Duration::from_secs(10);
 
     /// Creates a new automaton for a given pipeline.
     #[allow(clippy::too_many_arguments)]
@@ -378,7 +390,7 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
             prev_resources_status_details: None,
             prev_runtime_status_details: None,
             prev_storage_status_details: None,
-            slow_cycle_threshold: Self::SLOW_CYCLE_THRESHOLD,
+            time_limits: TimeLimits::default(),
         }
     }
 
@@ -903,7 +915,7 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
         }
 
         let cycle_time = cycle_start.elapsed();
-        if cycle_time >= self.slow_cycle_threshold {
+        if cycle_time >= self.time_limits.slow_cycle {
             let parts = format!(
                 "database read {:.1}s, pipeline operations {:.1}s, database write {:.1}s",
                 read_time.as_secs_f64(),
@@ -1029,7 +1041,7 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
             .client
             .patch(&url)
             .json(&update)
-            .timeout(Self::PIPELINE_DYNAMIC_CONFIG_HTTP_REQUEST_TIMEOUT)
+            .timeout(self.time_limits.dynamic_config_request)
             .send()
             .await
         {
@@ -1315,7 +1327,7 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
         match self
             .client
             .get(&binary_check_url)
-            .timeout(Self::PIPELINE_STATUS_HTTP_REQUEST_TIMEOUT)
+            .timeout(self.time_limits.status_request)
             .send()
             .await
         {
@@ -1861,7 +1873,7 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
             Err(e) => {
                 if self
                     .provisioned_grace_period_start
-                    .is_some_and(|t| t.elapsed() <= Self::PROVISIONED_GRACE_PERIOD)
+                    .is_some_and(|t| t.elapsed() <= self.time_limits.provisioned_grace_period)
                 {
                     Ok(ExtendedRuntimeStatus {
                         runtime_status: RuntimeStatus::Initializing,
@@ -1943,7 +1955,7 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                 Method::GET,
                 deployment_location,
                 "status",
-                Self::PIPELINE_STATUS_HTTP_REQUEST_TIMEOUT,
+                self.time_limits.status_request,
             )
             .await,
         ) {
@@ -2219,12 +2231,14 @@ mod test {
     use crate::error::ManagerError;
     use crate::logging;
     use crate::runner::main::MAXIMUM_OUTSTANDING_LOG_FOLLOW_REQUESTS;
-    use crate::runner::pipeline_automata::PipelineAutomaton;
+    use crate::runner::pipeline_automata::{PipelineAutomaton, TimeLimits};
     use crate::runner::pipeline_executor::{PipelineExecutor, ProvisionStatus};
     use crate::runner::pipeline_logs::{
         FollowMode, FollowRequest, FollowerMessage, LogMessage, LogsSender,
     };
+    use crate::test_server::test_timeout;
     use async_trait::async_trait;
+    use feldera_test::completes;
     use feldera_types::config::LegacySpelling;
     use feldera_types::config::{PipelineConfig, StorageConfig};
     use feldera_types::error::ErrorResponse;
@@ -2236,7 +2250,7 @@ mod test {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::Notify;
-    use tokio::sync::mpsc::{Receiver, Sender, channel};
+    use tokio::sync::mpsc::{Sender, channel};
     use uuid::Uuid;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate, http};
@@ -2362,7 +2376,7 @@ mod test {
         use super::elapsed_exceeds;
         use jiff::{SignedDuration, Timestamp};
         use std::time::Duration;
-        let since = Timestamp::now();
+        let since = Timestamp::UNIX_EPOCH;
         let later = since + SignedDuration::from_secs(2);
         assert!(elapsed_exceeds(since, later, Duration::from_secs(1)));
         assert!(!elapsed_exceeds(since, later, Duration::from_secs(3)));
@@ -2560,9 +2574,10 @@ mod test {
             self.automaton.do_run().await.unwrap();
         }
 
-        /// Follows the pipeline log, starting with the lines it already has.
-        async fn follow_log(&self) -> Receiver<FollowerMessage> {
-            let (sender, receiver) = channel(1000);
+        /// The lines that the pipeline log gets during a tick, after the ones it already has.
+        async fn log_of_tick(&mut self) -> Vec<String> {
+            const LAST_LINE: &str = "the tick is over";
+            let (sender, mut receiver) = channel(1000);
             self._follow_request_sender
                 .send(FollowRequest {
                     sender,
@@ -2570,7 +2585,20 @@ mod test {
                 })
                 .await
                 .unwrap();
-            receiver
+            self.tick().await;
+            self.automaton
+                .logs_sender
+                .send(LogMessage::new_from_pipeline(LAST_LINE))
+                .await;
+
+            let mut lines = Vec::new();
+            loop {
+                match completes("a log line", receiver.recv()).await.unwrap() {
+                    FollowerMessage::Line(line) if line == LAST_LINE => return lines,
+                    FollowerMessage::Line(line) => lines.push(line),
+                    FollowerMessage::Resume { .. } => {}
+                }
+            }
         }
 
         async fn pipeline(&self) -> ExtendedPipelineDescr {
@@ -2716,30 +2744,11 @@ mod test {
 
         let received = Arc::new(std::sync::Mutex::new(vec![]));
         let provisioned_runtimes = Arc::new(std::sync::Mutex::new(vec![]));
-        let automaton = PipelineAutomaton::new(
+        let mut automaton = PipelineAutomaton::new(
             CommonConfig {
-                platform_version: "v0".to_string(),
-                bind_address: "127.0.0.1".to_string(),
-                api_host: "127.0.0.1".to_string(),
-                api_port: 8080,
                 compiler_host,
                 compiler_port,
-                sql_compilation_timeout_secs: 120,
-                runner_host: "127.0.0.1".to_string(),
-                runner_port: 8089,
-                http_workers: 1,
-                unstable_features: None,
-                fips: false,
-                enable_https: false,
-                https_tls_cert_path: None,
-                https_tls_key_path: None,
-                private_ca_cert_path: None,
-                https_client_cert_path: None,
-                https_client_key_path: None,
-                require_client_certificates: false,
-                pipeline_monitor_events_retention: 720,
-                disable_cluster_monitor_resources: false,
-                allow_rust_udfs: true,
+                ..CommonConfig::test_config()
             },
             pipeline_id,
             Some("test-pipeline".to_string()),
@@ -2757,6 +2766,12 @@ mod test {
             logs_sender,
             logs_receiver,
         );
+        automaton.time_limits = TimeLimits {
+            status_request: test_timeout(),
+            dynamic_config_request: test_timeout(),
+            provisioned_grace_period: Duration::MAX,
+            slow_cycle: Duration::MAX,
+        };
         AutomatonTest {
             db: db.clone(),
             automaton,
@@ -2807,7 +2822,7 @@ mod test {
     }
 
     #[cfg(feature = "postgresql_embedded")]
-    type SetupResult = (MockServer, tempfile::TempDir, AutomatonTest);
+    type SetupResult = (MockServer, crate::db::test::PgServer, AutomatonTest);
     #[cfg(not(feature = "postgresql_embedded"))]
     type SetupResult = (MockServer, tokio_postgres::Config, AutomatonTest);
 
@@ -3429,29 +3444,13 @@ mod test {
 
     }
 
-    /// Returns the lines that arrive on `follower` until it is quiet for 500 ms.
-    async fn read_log_until_quiet(follower: &mut Receiver<FollowerMessage>) -> Vec<String> {
-        let mut lines = Vec::new();
-        while let Ok(Some(message)) =
-            tokio::time::timeout(Duration::from_millis(500), follower.recv()).await
-        {
-            if let FollowerMessage::Line(line) = message {
-                lines.push(line);
-            }
-        }
-        lines
-    }
-
     /// A cycle that takes at least the threshold tells the pipeline log why a
     /// status change can be delayed, with the time of each part of the cycle.
     #[tokio::test]
     async fn slow_cycle_is_logged() {
         let (_server, _temp, mut test) = setup_complete().await;
-        test.automaton.slow_cycle_threshold = Duration::ZERO;
-        let mut follower = test.follow_log().await;
-        test.tick().await;
-
-        let lines = read_log_until_quiet(&mut follower).await;
+        test.automaton.time_limits.slow_cycle = Duration::ZERO;
+        let lines = test.log_of_tick().await;
         let warning = lines
             .iter()
             .find(|line| line.contains("The control plane took"))
@@ -3469,10 +3468,7 @@ mod test {
     #[tokio::test]
     async fn fast_cycle_is_not_logged() {
         let (_server, _temp, mut test) = setup_complete().await;
-        let mut follower = test.follow_log().await;
-        test.tick().await;
-
-        let lines = read_log_until_quiet(&mut follower).await;
+        let lines = test.log_of_tick().await;
         assert!(
             !lines
                 .iter()

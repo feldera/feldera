@@ -1,18 +1,12 @@
 """
-Regression test for issue #6100: a pipeline with enable_output_buffer=true and
-max_output_buffer_time="60s" stalls processing for ~60 seconds on every
-checkpoint when checkpoint_interval="5s".
+A checkpoint must not stop the pipeline while an output buffer holds records.
 
-The root cause: while a checkpoint is in progress, the circuit skips non-barrier
-inputs (datagen, ad-hoc queries, etc.), so no records are processed until the
-checkpoint completes.  The checkpoint waits for output connectors to finish
-transmitting records up to the checkpoint threshold, but with output buffering
-enabled the connector holds records in memory until the buffer timeout expires.
-The fix lets the pipeline continue processing inputs while the checkpoint runs
-in the background.
+A checkpoint waits for the output connectors to transmit the records up to the
+checkpoint, but a connector with an output buffer holds them until the buffer is due.
+The circuit skips non-barrier inputs (datagen, ad-hoc queries, etc.) for a checkpoint
+that is requested, so it must take them again once a checkpoint runs.
 """
 
-import time
 import uuid
 
 from feldera import PipelineBuilder
@@ -24,25 +18,28 @@ from feldera.testutils import (
     enterprise_only,
     single_host_only,
 )
-from tests import TEST_CLIENT
+from tests import TEST_CLIENT, runs_on_gen2
+from tests.wait import wait_for_condition
 
-from .helper import gen_pipeline_name
+from .helper import gen_pipeline_name, pipeline_stats
 
 
 @enterprise_only
 @single_host_only
 @gen_pipeline_name
 def test_output_buffer_does_not_stall_checkpoint(pipeline_name):
-    """Throughput must not drop to zero while automated checkpointing is active."""
+    """The pipeline processes input while one checkpoint waits for the output buffer and
+    another checkpoint is requested."""
     output_path = f"/tmp/feldera_ob_{uuid.uuid4().hex}.jsonl"
 
+    # The buffer is due long after the test, so the first checkpoint cannot end.
     sql = f"""
 CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY)
 WITH (
     'connectors' = '[{{
         "transport": {{
             "name": "datagen",
-            "config": {{"plan": [{{"rate": 10000}}]}}
+            "config": {{"plan": [{{"rate": 1000}}]}}
         }}
     }}]'
 );
@@ -56,7 +53,7 @@ WITH (
         }},
         "format": {{"name": "json"}},
         "enable_output_buffer": true,
-        "max_output_buffer_time": "60s"
+        "max_output_buffer_time": "1h"
     }}]'
 ) AS SELECT * FROM t;
 """.strip()
@@ -68,47 +65,37 @@ WITH (
         runtime_config=RuntimeConfig(
             workers=FELDERA_TEST_NUM_WORKERS,
             hosts=FELDERA_TEST_NUM_HOSTS,
+            # Without an interval: the test requests the checkpoints.
             fault_tolerance_model=FaultToleranceModel.AtLeastOnce,
-            checkpoint_interval="5s",
         ),
     ).create_or_replace()
 
     pipeline.start()
 
-    interval_s = 5.0
-    num_intervals = 3
-    total_s = interval_s * num_intervals
-
-    try:
-        # Wait for the pipeline to start processing.
-        deadline = time.monotonic() + total_s
-        while time.monotonic() < deadline:
-            if (pipeline.stats().global_metrics.total_processed_records or 0) > 0:
-                break
-            time.sleep(0.5)
-
-        # Sample total_processed_records once per checkpoint interval.
-        # Checkpoints fire at ~5 s intervals, so at least 2 checkpoints occur.
-        # Without the fix, each checkpoint stalls the circuit for ~60 s, and
-        # some windows show zero new records.
-        samples = [pipeline.stats().global_metrics.total_processed_records or 0]
-        for _ in range(num_intervals):
-            time.sleep(interval_s)
-            samples.append(pipeline.stats().global_metrics.total_processed_records or 0)
-
-        import sys
-
-        print(
-            f"\nprocessed_records samples (one per {interval_s}s): {samples}",
-            file=sys.stderr,
+    def wait_for_more_input():
+        before = pipeline.stats().global_metrics.total_processed_records or 0
+        wait_for_condition(
+            f"the pipeline processes more than {before} records",
+            lambda: (
+                (pipeline.stats().global_metrics.total_processed_records or 0) > before
+            ),
         )
 
-        for i in range(1, len(samples)):
-            delta = samples[i] - samples[i - 1]
-            assert delta > 0, (
-                f"Throughput dropped to zero in window {i - 1}→{i} "
-                f"(processed_records: {samples[i - 1]} → {samples[i]}). "
-                f"The output buffer likely stalled the checkpoint (issue #6100)."
+    try:
+        wait_for_more_input()
+        pipeline.checkpoint()
+        # Gen-2 does not report the activity.
+        if not runs_on_gen2():
+            wait_for_condition(
+                "the checkpoint waits for the output buffer",
+                lambda: (
+                    pipeline_stats(pipeline_name)["checkpoint_activity"]["status"]
+                    == "in_progress"
+                ),
             )
+        pipeline.checkpoint()
+        # Steps that started before the request can still add records.
+        for _ in range(5):
+            wait_for_more_input()
     finally:
         pipeline.stop(force=True)

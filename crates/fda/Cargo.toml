@@ -46,3 +46,6 @@ anyhow = { workspace = true }
 ordered-float.workspace = true
 itertools.workspace = true
 zip.workspace = true
+
+[dev-dependencies]
+feldera-test = { workspace = true }

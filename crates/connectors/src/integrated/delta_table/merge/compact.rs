@@ -48,6 +48,9 @@ pub struct Compactor {
     step_limit: Duration,
     /// The step the last commit started; yields when it failed, if it did.
     running: Option<JoinHandle<Option<Instant>>>,
+    /// Whether a flush has waited for a step, for tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub step_awaited: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Compactor {
@@ -68,6 +71,8 @@ impl Compactor {
             packed_last: false,
             step_limit: STEP_LIMIT,
             running: None,
+            #[cfg(any(test, feature = "testing"))]
+            step_awaited: Default::default(),
         })
     }
 
@@ -155,6 +160,9 @@ impl Compactor {
             return false;
         };
         let started = Instant::now();
+        #[cfg(any(test, feature = "testing"))]
+        self.step_awaited
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         // Ends at shutdown too: the step stops itself then.
         match TOKIO.block_on(step) {
             Ok(failed_at) => self.failed_at = failed_at.or(self.failed_at),
@@ -324,8 +332,10 @@ pub(super) async fn pack_small_files(table: DeltaTable) -> AnyResult<Outcome> {
 #[cfg(test)]
 mod test {
     use std::collections::HashMap;
+    use std::sync::mpsc::channel;
 
     use deltalake::TableProperty;
+    use feldera_adapterlib::test::{recv, wait};
     use feldera_types::transport::delta_table::{
         DeltaTableUpdateMode, DeltaTableWriteMode, DeltaTableWriterConfig, DeltaVariantEncoding,
     };
@@ -386,15 +396,6 @@ mod test {
     fn step(compactor: &mut Compactor, table: &DeltaTable) -> bool {
         compactor.after_commit(table, &CancellationToken::new());
         compactor.wait_for_step()
-    }
-
-    /// Polls `done`, failing after a minute rather than hanging the test.
-    fn wait_until(what: &str, done: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !done() {
-            assert!(Instant::now() < deadline, "timed out waiting until {what}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
     }
 
     /// Three packable small files over a store whose data reads can be held.
@@ -1015,7 +1016,7 @@ mod test {
                 .3
         };
         compactor.start(&CancellationToken::new(), async { panic!("injected") });
-        wait_until("the panic is reported", || failures(&compactor) == 1.0);
+        wait("the panic to be reported", || failures(&compactor) == 1.0).unwrap();
 
         assert!(compactor.wait_for_step());
         assert!(
@@ -1033,14 +1034,12 @@ mod test {
         let shutdown = CancellationToken::new();
         let mut compactor = compactor();
         compactor.after_commit(&table, &shutdown);
-        wait_until("the step reads", || store.hung_reads() > 0);
+        wait("the step to read", || store.hung_reads() > 0).unwrap();
 
         shutdown.cancel();
-        let (done, finished) = std::sync::mpsc::channel();
+        let (done, finished) = channel();
         std::thread::spawn(move || done.send(compactor.wait_for_step()).unwrap());
-        finished
-            .recv_timeout(Duration::from_secs(60))
-            .expect("the shutdown did not stop the running pack");
+        recv("the end of the running pack", &finished);
         assert_eq!(sizes(&reopen(&dir)).len(), 3, "a stopped pack committed");
     }
 
@@ -1053,19 +1052,20 @@ mod test {
         compactor.step_limit = Duration::from_millis(100);
         compactor.after_commit(&table, &CancellationToken::new());
 
-        let (done, finished) = std::sync::mpsc::channel();
+        let (done, finished) = channel();
         std::thread::spawn(move || {
             compactor.wait_for_step();
             done.send(compactor).unwrap();
         });
-        let compactor = finished
-            .recv_timeout(Duration::from_secs(60))
-            .expect("the hung step held up the flush");
+        let compactor = recv("the end of the hung step", &finished);
         assert!(
             compactor.failed_at.is_some(),
             "the stopped step did not pause compaction"
         );
-        wait_until("the stopped step stops reading", || store.hung_reads() == 0);
+        wait("the stopped step to stop reading", || {
+            store.hung_reads() == 0
+        })
+        .unwrap();
         assert_eq!(sizes(&reopen(&dir)).len(), 3, "a stopped step committed");
     }
 
@@ -1076,10 +1076,13 @@ mod test {
         let (store, table) = hung_pack(&dir);
         let mut compactor = compactor();
         compactor.after_commit(&table, &CancellationToken::new());
-        wait_until("the step reads", || store.hung_reads() > 0);
+        wait("the step to read", || store.hung_reads() > 0).unwrap();
 
         drop(compactor);
-        wait_until("the dropped step stops reading", || store.hung_reads() == 0);
+        wait("the dropped step to stop reading", || {
+            store.hung_reads() == 0
+        })
+        .unwrap();
         assert_eq!(sizes(&reopen(&dir)).len(), 3, "a dropped step committed");
     }
 

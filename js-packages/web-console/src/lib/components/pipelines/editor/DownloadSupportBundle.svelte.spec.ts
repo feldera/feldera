@@ -7,6 +7,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { render } from 'vitest-browser-svelte'
+import { nextTask } from '#lib/functions/vitest/eventLoop.ts'
 
 type AddToBundleHistory = typeof import('#lib/services/supportBundleHistory.ts').addToBundleHistory
 
@@ -286,7 +287,7 @@ describe('DownloadSupportBundle.svelte', () => {
 
     await expect.poll(() => showOpenFilePicker.mock.calls.length).toBe(1)
     // Let the dismissed pick settle before checking that nothing moved.
-    await new Promise((resolve) => setTimeout(resolve))
+    await nextTask()
     expect(find(container, 'btn-upload-support-bundle')).toBeTruthy()
     expect(find(container, 'btn-confirm-view-profile')).toBe(null)
     expect(openStoredBundleTab).not.toHaveBeenCalled()

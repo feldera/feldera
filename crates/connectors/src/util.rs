@@ -588,7 +588,7 @@ impl TokenBucket {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RateLimitCheckResult {
     Allowed,
     AllowedAfterSuppression {
@@ -636,31 +636,33 @@ impl<K: Eq + Hash> TokenBucketRateLimiter<K> {
     }
 
     pub fn check(&self, key: K) -> RateLimitCheckResult {
-        let now = self.now_ms();
+        self.check_at(key, self.now_ms())
+    }
 
+    /// Like [`Self::check`], at `now_ms` on the clock of [`Self::now_ms`].
+    fn check_at(&self, key: K, now_ms: u64) -> RateLimitCheckResult {
         // fast path: get read lock if key already exits
         if let Some(bucket) = self.buckets.get(&key) {
-            return bucket.check(now);
+            return bucket.check(now_ms);
         }
 
         // slower path: create entry of new bucket for key
         let bucket = self
             .buckets
             .entry(key)
-            .or_insert_with(|| TokenBucket::new(self.max_tokens, self.refill_window, now));
-        bucket.check(now)
+            .or_insert_with(|| TokenBucket::new(self.max_tokens, self.refill_window, now_ms));
+        bucket.check(now_ms)
     }
 }
 
 #[cfg(test)]
 mod test {
-    use std::{
-        sync::{Arc, Barrier},
-        thread,
-        time::Duration,
-    };
+    use std::{sync::Barrier, thread, time::Duration};
 
-    use crate::util::{RateLimitCheckResult, TokenBucketRateLimiter, truncate_ellipse_middle};
+    use crate::util::{
+        RateLimitCheckResult::{Allowed, AllowedAfterSuppression, Suppressed},
+        TokenBucketRateLimiter, truncate_ellipse_middle,
+    };
 
     #[test]
     fn index_error_keeps_only_the_redacted_record() {
@@ -729,249 +731,94 @@ mod test {
         assert_eq!(retained + elided, s.len());
     }
 
-    // -------- Basic single-thread tests -------- //
+    // -------- Rate limiter tests -------- //
 
+    /// A bucket allows `max_tokens` checks, and suppresses the next one. Each key has its own
+    /// bucket.
     #[test]
-    fn test_basic_allowance_and_suppression() {
+    fn a_key_uses_up_its_own_tokens() {
         let limiter = TokenBucketRateLimiter::new(3, Duration::from_millis(300));
-        let key = "user1";
-
-        // First 3 allowed
-        for _ in 0..3 {
-            assert!(matches!(limiter.check(key), RateLimitCheckResult::Allowed));
+        for key in ["alice", "bob"] {
+            let checks = [(); 4].map(|()| limiter.check_at(key, 0));
+            assert_eq!(checks, [Allowed, Allowed, Allowed, Suppressed], "{key}");
         }
-        // 4th suppressed
-        assert!(matches!(
-            limiter.check(key),
-            RateLimitCheckResult::Suppressed
-        ));
     }
 
+    /// Each `window / max_tokens` gives one token back, and the check that takes it reports the
+    /// suppressed checks before it.
     #[test]
-    fn test_suppression_and_refill_with_timing() {
+    fn a_refill_reports_the_suppressed_checks() {
         let limiter = TokenBucketRateLimiter::new(2, Duration::from_millis(200));
-        let key = "user2";
-
-        // Burn tokens
-        assert!(matches!(limiter.check(key), RateLimitCheckResult::Allowed));
-        assert!(matches!(limiter.check(key), RateLimitCheckResult::Allowed));
-
-        // Now suppressed a few times
-        let _ = limiter.check(key); // suppressed
-        thread::sleep(Duration::from_millis(50));
-        let _ = limiter.check(key); // suppressed again
-
-        // window duration is of 200ms, and 2 tokens are allowed within it,
-        // that means time taken to refill 1 token would be 100ms
-        // ie. token_refill_interval = window_duration / max_tokens
-        // = 200ms / 2 = 100ms
-        //
-        // we sleep for 120ms ( 20ms extra ) just to make sure we are past it.
-        thread::sleep(Duration::from_millis(120));
-
-        // This call should be allowed WITH suppression info
-        match limiter.check(key) {
-            RateLimitCheckResult::AllowedAfterSuppression {
-                suppressed,
-                first_suppression,
-                last_suppression,
-            } => {
-                assert!(
-                    suppressed >= 2,
-                    "Expected >=2 suppressed, got {}",
-                    suppressed
-                );
-                assert!(last_suppression >= first_suppression);
-                let now = limiter.now_ms();
-                let first_suppressed_elapsed = (now - first_suppression) as f64 / 1000.0;
-                let last_suppressed_elapsed = (now - last_suppression) as f64 / 1000.0;
-                println!(
-                    "Suppressed {suppressed} errors in last {first_suppressed_elapsed:.2}s (most recently {last_suppressed_elapsed:.2}s ago, tag={key}) due to excessive rate"
-                );
+        let check_at = |now_ms| limiter.check_at("user", now_ms);
+        assert_eq!([0, 0].map(check_at), [Allowed, Allowed]);
+        assert_eq!([10, 60, 99].map(check_at), [(); 3].map(|()| Suppressed));
+        assert_eq!(
+            check_at(100),
+            AllowedAfterSuppression {
+                suppressed: 3,
+                first_suppression: 10,
+                last_suppression: 99,
             }
-            other => panic!("Expected AllowedWithSuppression, got {:?}", other),
-        }
+        );
+        assert_eq!(check_at(100), Suppressed);
     }
 
+    /// A long pause fills the bucket, but not beyond `max_tokens`.
     #[test]
-    fn test_multiple_refills() {
+    fn a_long_pause_refills_all_tokens() {
         let limiter = TokenBucketRateLimiter::new(2, Duration::from_millis(200));
-        let key = "user3";
-
-        limiter.check(key);
-        limiter.check(key);
-
-        // refill both tokens
-        thread::sleep(Duration::from_millis(250));
-
-        let mut allowed_count = 0;
-        for _ in 0..2 {
-            match limiter.check(key) {
-                RateLimitCheckResult::Allowed
-                | RateLimitCheckResult::AllowedAfterSuppression { .. } => {
-                    allowed_count += 1;
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(allowed_count, 2);
+        let check_at = |now_ms| limiter.check_at("user", now_ms);
+        assert_eq!([0, 0].map(check_at), [Allowed, Allowed]);
+        assert_eq!(
+            [1000, 1000, 1000].map(check_at),
+            [Allowed, Allowed, Suppressed]
+        );
     }
 
+    /// Threads that check one key together share its tokens, and none of their suppressed checks
+    /// is lost.
     #[test]
-    fn test_independent_keys() {
+    fn concurrent_checks_share_the_tokens() {
+        const THREADS: usize = 10;
+        let limiter = TokenBucketRateLimiter::new(5, Duration::from_millis(500));
+        let barrier = Barrier::new(THREADS);
+        let checks: Vec<_> = thread::scope(|scope| {
+            let threads = [(); THREADS].map(|()| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    limiter.check_at("shared", 7)
+                })
+            });
+            threads.map(|thread| thread.join().unwrap()).into()
+        });
+        let count = |result| checks.iter().filter(|check| **check == result).count();
+        assert_eq!((count(Allowed), count(Suppressed)), (5, 5));
+
+        assert_eq!(
+            limiter.check_at("shared", 107),
+            AllowedAfterSuppression {
+                suppressed: 5,
+                first_suppression: 7,
+                last_suppression: 7,
+            }
+        );
+    }
+
+    /// Threads that make the buckets of different keys at the same time do not disturb each
+    /// other.
+    #[test]
+    fn concurrent_checks_of_independent_keys() {
         let limiter = TokenBucketRateLimiter::new(1, Duration::from_millis(300));
-        let key1 = "alice";
-        let key2 = "bob";
-
-        assert!(matches!(limiter.check(key1), RateLimitCheckResult::Allowed));
-        assert!(matches!(limiter.check(key2), RateLimitCheckResult::Allowed));
-
-        assert!(matches!(
-            limiter.check(key1),
-            RateLimitCheckResult::Suppressed
-        ));
-        assert!(matches!(
-            limiter.check(key2),
-            RateLimitCheckResult::Suppressed
-        ));
-    }
-
-    // -------- Concurrency tests -------- //
-
-    // These tests verify that the TokenBucketRateLimiter correctly tracks and reports
-    // the number and timing of suppressed attempts across multiple threads.
-    //
-    // Steps:
-    // 1. Burn all available tokens for a key.
-    // 2. Spawn multiple threads, synchronizing their start so all attempt to consume a token
-    //    while the bucket is empty, ensuring all are suppressed.
-    // 3. After all threads have attempted and been suppressed, sleep to allow a token to refill.
-    // 4. The next check should succeed and return AllowedAfterSuppression, reporting the total
-    //    number of suppressed attempts and their timing.
-    //
-    // The use of a barrier ensures all threads hit the suppressed state before any refill occurs,
-    // making the test robust against timing and scheduling variations.
-    #[test]
-    fn test_concurrent_token_consumption() {
-        let limiter = Arc::new(TokenBucketRateLimiter::new(5, Duration::from_secs(60)));
-        let key = "concurrent";
-
-        let num_threads = 10;
-
-        // create a barrier that can block a given number of threads.
-        // A barrier will block n-1 threads which call wait()
-        // and then wake up all threads at once when the nth thread calls wait().
-        let barrier = Arc::new(Barrier::new(num_threads + 1));
-
-        let mut handles = vec![];
-        for _ in 0..num_threads {
-            let limiter = limiter.clone();
-            let barrier = barrier.clone();
-            handles.push(thread::spawn(move || {
-                // Synchronize thread start so all hit suppressed state before refill
-                barrier.wait();
-                limiter.check(key)
-            }));
-        }
-
-        // Wait for all threads to be ready, then release them
-        barrier.wait();
-
-        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-
-        let allowed = results
-            .iter()
-            .filter(|r| {
-                matches!(
-                    r,
-                    RateLimitCheckResult::Allowed
-                        | RateLimitCheckResult::AllowedAfterSuppression { .. }
-                )
-            })
-            .count();
-        let suppressed = results
-            .iter()
-            .filter(|r| matches!(r, RateLimitCheckResult::Suppressed))
-            .count();
-
-        assert_eq!(allowed, 5);
-        assert_eq!(suppressed, 5);
-    }
-
-    #[test]
-    fn test_suppressed_count_and_timing_across_threads() {
-        let limiter = Arc::new(TokenBucketRateLimiter::new(2, Duration::from_millis(600)));
-        let key = "threaded_suppress";
-
-        let num_threads = 5;
-        let barrier = Arc::new(Barrier::new(num_threads + 1));
-        let ready_barrier = Arc::new(Barrier::new(num_threads + 1));
-
-        let mut handles = vec![];
-        for _ in 0..num_threads {
-            let limiter = limiter.clone();
-            let barrier = barrier.clone();
-            let ready_barrier = ready_barrier.clone();
-            handles.push(thread::spawn(move || {
-                // Signal ready
-                ready_barrier.wait();
-                // Wait for main thread to burn tokens
-                barrier.wait();
-                limiter.check(key)
-            }));
-        }
-
-        // Wait for all threads to be ready
-        ready_barrier.wait();
-        // Burn 2 tokens immediately before releasing threads
-        assert!(matches!(limiter.check(key), RateLimitCheckResult::Allowed));
-        assert!(matches!(limiter.check(key), RateLimitCheckResult::Allowed));
-        // Release all threads
-        barrier.wait();
-
-        for res in handles {
-            assert!(matches!(
-                res.join().unwrap(),
-                RateLimitCheckResult::Suppressed
-            ));
-        }
-
-        thread::sleep(Duration::from_millis(320)); // refill 1
-
-        // This call should flush suppressed info
-        match limiter.check(key) {
-            RateLimitCheckResult::AllowedAfterSuppression {
-                suppressed,
-                first_suppression,
-                last_suppression,
-            } => {
-                assert!(suppressed >= num_threads as u64);
-                assert!(last_suppression >= first_suppression);
-                let now = limiter.now_ms();
-                let first_suppressed_elapsed = (now - first_suppression) as f64 / 1000.0;
-                let last_suppressed_elapsed = (now - last_suppression) as f64 / 1000.0;
-                println!(
-                    "Suppressed {suppressed} errors in last {first_suppressed_elapsed:.2}s (most recently {last_suppressed_elapsed:.2}s ago, tag={key}) due to excessive rate"
-                );
-            }
-            _ => panic!("Expected AllowedWithSuppression"),
-        }
-    }
-
-    #[test]
-    fn test_concurrent_independent_keys() {
-        let limiter = Arc::new(TokenBucketRateLimiter::new(1, Duration::from_millis(300)));
-
-        let mut handles = vec![];
-        for user in &["alice", "bob", "carol", "dave"] {
-            let limiter = limiter.clone();
-            let key = user.to_string();
-            handles.push(thread::spawn(move || limiter.check(key)));
-        }
-
-        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        for r in results {
-            assert!(matches!(r, RateLimitCheckResult::Allowed));
-        }
+        let checks = thread::scope(|scope| {
+            ["alice", "bob", "carol", "dave"]
+                .map(|key| {
+                    scope.spawn({
+                        let limiter = &limiter;
+                        move || limiter.check_at(key, 0)
+                    })
+                })
+                .map(|thread| thread.join().unwrap())
+        });
+        assert_eq!(checks, [(); 4].map(|()| Allowed));
     }
 }

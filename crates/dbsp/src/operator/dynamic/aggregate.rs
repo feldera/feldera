@@ -1200,6 +1200,7 @@ where
 #[cfg(test)]
 pub mod test {
     use anyhow::Result as AnyResult;
+    use feldera_test::wait;
 
     use std::{cell::RefCell, rc::Rc};
 
@@ -1730,8 +1731,10 @@ pub mod test {
         /// The records in the traces of the circuit after compaction.
         fn state(dbsp: &mut crate::DBSPHandle) -> usize {
             dbsp.start_compaction().unwrap();
-            dbsp.wait_for_compaction(std::time::Duration::from_secs(60))
-                .unwrap();
+            wait("the compaction to complete", || {
+                dbsp.is_compaction_complete().unwrap()
+            })
+            .unwrap();
             let profile = dbsp.retrieve_profile().unwrap();
             profile
                 .attribute_total_as_count(&crate::circuit::metadata::STATE_RECORDS_COUNT)

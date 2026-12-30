@@ -1,7 +1,6 @@
 import gzip
 import io
 import json
-import time
 import zipfile
 from http import HTTPStatus
 
@@ -62,30 +61,32 @@ pub fn slow(x: i64) -> i64 {{
     ).create_or_replace()
     pipeline.start()
 
-    # Start a slow step.
-    pipeline.input_json("t", {"x": 1}, wait=False)
-    wait_for_condition(
-        "the pipeline receives the record",
-        lambda: (pipeline.stats().global_metrics.total_input_records or 0) >= 1,
-        timeout_s=60,
-        poll_interval_s=0.5,
-    )
-    # The record is received, but the step that processes it may not have
-    # started yet. A bundle requested before that step does not wait for it,
-    # so the test would check nothing. This sleep makes that case unlikely.
-    time.sleep(2)
+    def bundle_that_starts_during_a_step() -> bytes | None:
+        """Start a slow step and collect a bundle. None if the step ended before the
+        first bytes arrived: always so with the bug, and else only after a stall."""
+        completed_before = pipeline.stats().global_metrics.total_completed_records
+        pipeline.input_json("t", {"x": 1}, wait=False)
+        wait_for_condition("a step takes the record", record_is_in_a_step)
+        response = TEST_CLIENT.http.get(
+            path=f"/pipelines/{pipeline_name}/support_bundle",
+            stream=True,
+        )
+        chunks = response.iter_content(chunk_size=None)
+        first = next(chunks)
+        completed = pipeline.stats().global_metrics.total_completed_records
+        bundle = first + b"".join(chunks)
+        return bundle if completed == completed_before else None
 
-    response = TEST_CLIENT.http.get(
-        path=f"/pipelines/{pipeline_name}/support_bundle",
-        stream=True,
-    )
-    chunks = response.iter_content(chunk_size=None)
-    first = next(chunks)
-    assert (pipeline.stats().global_metrics.total_completed_records or 0) == 0, (
-        "the step completed before the first byte of the bundle arrived"
-    )
+    def record_is_in_a_step() -> bool:
+        metrics = pipeline.stats().global_metrics
+        return (
+            metrics.total_input_records > metrics.total_completed_records
+            and metrics.buffered_input_records == 0
+        )
 
-    bundle = first + b"".join(chunks)
+    bundle = wait_for_condition(
+        "a bundle starts during a slow step", bundle_that_starts_during_a_step
+    )
     with zipfile.ZipFile(io.BytesIO(bundle)) as zip_file:
         names = zip_file.namelist()
         profiles = [n for n in names if n.endswith("/circuit_profile.json.gz")]
@@ -133,8 +134,6 @@ def test_support_bundle_no_user_data(pipeline_name):
             lambda: (
                 sum(e.metrics.num_parse_errors for e in pipeline.stats().inputs) == 2
             ),
-            timeout_s=60.0,
-            poll_interval_s=1.0,
         )
 
         # A manager with `RUST_LOG` gives it to the pipeline, and `logging` then has no
@@ -153,8 +152,6 @@ def test_support_bundle_no_user_data(pipeline_name):
                     if text in line
                 }
             ),
-            timeout_s=60.0,
-            poll_interval_s=1.0,
         )
         with zipfile.ZipFile(io.BytesIO(pipeline.support_bundle(limit=1))) as archive:
             (logs_path,) = [

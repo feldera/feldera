@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect } from '@playwright/test'
 import JSONbig from 'true-json-bigint'
 import {
   getExtendedPipeline,
@@ -7,11 +7,14 @@ import {
 } from '#lib/services/pipelineManager.ts'
 import {
   cleanupPipeline,
+  PIPELINE_WAIT_TIMEOUT_MS,
   TEST_COMPILATION_PROFILE,
+  uniquePipelineName,
   waitForPipeline
 } from '#lib/services/testPipelineHelpers.ts'
+import { test } from './routes'
 
-const PIPELINE_NAME = `test-clear-storage-${Date.now()}`
+const PIPELINE_NAME = uniquePipelineName('test-clear-storage')
 
 async function createPipelineWithStorage() {
   await putPipeline(PIPELINE_NAME, {
@@ -24,7 +27,7 @@ async function createPipelineWithStorage() {
     },
     program_config: { profile: TEST_COMPILATION_PROFILE }
   })
-  await waitForPipeline(PIPELINE_NAME, (p) => p.status === 'Stopped', 180_000)
+  await waitForPipeline(PIPELINE_NAME, (p) => p.status === 'Stopped')
 }
 
 async function startAndStopToCreateStorage() {
@@ -32,7 +35,7 @@ async function startAndStopToCreateStorage() {
   await waitForPipeline(PIPELINE_NAME, (p) => p.status === 'Running')
   await postPipelineAction(PIPELINE_NAME, 'kill')
   await waitForPipeline(PIPELINE_NAME, (p) => p.status === 'Stopped')
-  await waitForPipeline(PIPELINE_NAME, (p) => p.storageStatus !== 'Cleared', 10_000)
+  await waitForPipeline(PIPELINE_NAME, (p) => p.storageStatus !== 'Cleared')
 }
 
 /** Intercept the next PATCH to return a storage-not-cleared error, then open
@@ -61,7 +64,7 @@ async function triggerClearStorageDialog(page: import('@playwright/test').Page) 
 
   // Open the configurations popup
   await page.locator('button[aria-label="Pipeline actions"]').click()
-  await expect(page.getByTestId('box-generic-dialog')).toBeVisible({ timeout: 5000 })
+  await expect(page.getByTestId('box-generic-dialog')).toBeVisible()
 
   // Save is disabled until the config changes.
   const { runtimeConfig } = await getExtendedPipeline(PIPELINE_NAME)
@@ -80,7 +83,7 @@ async function triggerClearStorageDialog(page: import('@playwright/test').Page) 
   await page.getByRole('button', { name: 'Save' }).click()
 
   // Wait for clear storage confirm dialog
-  await expect(page.getByTestId('box-clear-storage-confirm')).toBeVisible({ timeout: 10_000 })
+  await expect(page.getByTestId('box-clear-storage-confirm')).toBeVisible()
 
   // Remove the route interception so subsequent requests go to the real API
   await page.unrouteAll()
@@ -88,23 +91,18 @@ async function triggerClearStorageDialog(page: import('@playwright/test').Page) 
 }
 
 test.describe('Clear storage dialog', () => {
-  test.setTimeout(300_000)
-
-  test.beforeAll(async ({}, testInfo) => {
-    testInfo.setTimeout(180_000)
+  test.beforeAll(async () => {
     await cleanupPipeline(PIPELINE_NAME)
     await createPipelineWithStorage()
     await startAndStopToCreateStorage()
   })
 
-  test.afterAll(async ({}, testInfo) => {
-    testInfo.setTimeout(60_000)
+  test.afterAll(async () => {
     await cleanupPipeline(PIPELINE_NAME)
   })
 
   test('changing config triggers clear storage dialog and completes the flow', async ({ page }) => {
     await page.goto(`/pipelines/${PIPELINE_NAME}/`)
-    await page.waitForLoadState('networkidle')
 
     await triggerClearStorageDialog(page)
 
@@ -119,17 +117,25 @@ test.describe('Clear storage dialog', () => {
     // No X button (noclose mode)
     await expect(page.getByLabel('Close dialog')).not.toBeVisible()
 
+    // The clear request waits until the test has seen the progress phase
+    const progressSeen = Promise.withResolvers<void>()
+    await page.route(`**/v0/pipelines/${PIPELINE_NAME}/clear`, async (route) => {
+      await progressSeen.promise
+      await route.continue()
+    })
+
     // Click "Clear and apply" — this calls the real API to clear storage then apply
     await page.getByTestId('button-confirm-clear-storage').click()
 
     // === PROGRESS PHASE ===
-    await expect(page.getByTestId('box-clear-storage-progress')).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByTestId('box-clear-storage-progress')).toBeVisible()
     await expect(page.getByTestId('box-clear-storage-progress-message')).toBeVisible()
+    progressSeen.resolve()
 
     // === SUCCESS ===
     // Dialog should close after successful clear and apply
     await expect(page.getByTestId('box-clear-storage-progress')).not.toBeVisible({
-      timeout: 60_000
+      timeout: PIPELINE_WAIT_TIMEOUT_MS
     })
     await expect(page.getByTestId('box-clear-storage-confirm')).not.toBeVisible()
   })
@@ -139,7 +145,6 @@ test.describe('Clear storage dialog', () => {
     await startAndStopToCreateStorage()
 
     await page.goto(`/pipelines/${PIPELINE_NAME}/`)
-    await page.waitForLoadState('networkidle')
 
     const changedWorkers = await triggerClearStorageDialog(page)
 
@@ -147,7 +152,7 @@ test.describe('Clear storage dialog', () => {
     await page.getByTestId('btn-dialog-cancel').click()
 
     // The config dialog keeps the unsaved edit, so Save stays enabled.
-    await expect(page.getByRole('button', { name: 'Save' })).toBeEnabled({ timeout: 5000 })
+    await expect(page.getByRole('button', { name: 'Save' })).toBeEnabled()
     await expect(
       page.getByTestId('box-generic-dialog').locator('.monaco-editor .view-lines').first()
     ).toContainText(`"workers": ${changedWorkers}`)

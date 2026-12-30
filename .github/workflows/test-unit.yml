@@ -101,6 +101,10 @@ jobs:
           uv run pytest tests/unit -vv
         working-directory: python/dbt-feldera
 
+      - name: feldera-test
+        if: ${{ vars.CI_DRY_RUN != 'true' }}
+        run: ./build/feldera_test-*
+
       - name: feldera-types
         if: ${{ vars.CI_DRY_RUN != 'true' }}
         run: ./build/feldera_types-*
@@ -114,11 +118,10 @@ jobs:
         run: |
           for t in ./build/checkpoint_blocking_phase-* ./build/checkpoint_startup_usage-* \
             ./build/checkpoint_sync-* ./build/fsync_placement-* ./build/open_files-* \
-            ./build/panic_hook_chain-* ./build/runtime_version-*; do
+            ./build/panic_hook_chain-* ./build/runtime_version-* \
+            ./build/circuit_wait_time-*; do
             "$t"
           done
-          # Timing bounds; parallel tests in one binary can skew them.
-          ./build/circuit_wait_time-* --test-threads 1
 
       - name: feldera-datetime
         if: ${{ vars.CI_DRY_RUN != 'true' }}

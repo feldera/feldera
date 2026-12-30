@@ -105,27 +105,69 @@ pub fn indent(s: &str, indent: usize) -> String {
 
 /// Returns the current process RSS in bytes.
 pub fn process_rss_bytes() -> Option<u64> {
-    #[cfg(test)]
-    if let Ok(mock_rss_bytes) = std::env::var("MOCK_PROCESS_RSS_BYTES")
-        && let Ok(mock_rss_bytes) = mock_rss_bytes.parse::<u64>()
-    {
-        return Some(mock_rss_bytes);
-    }
-
     feldera_observability::system::process_rss_bytes()
 }
 
 /// Returns how much memory this process can use, in bytes. This is the host's
 /// memory, or the container's cgroup limit if that is lower.
 pub fn available_memory_bytes() -> Option<u64> {
-    // Tests read a mocked value so they don't depend on the machine running them.
-    #[cfg(test)]
-    return std::env::var("MOCK_AVAILABLE_MEMORY_BYTES")
-        .ok()
-        .and_then(|bytes| bytes.parse::<u64>().ok());
-
-    #[cfg(not(test))]
     feldera_observability::system::total_memory_bytes()
+}
+
+/// The memory sizes of this process, as one runtime reads them.
+#[derive(Clone, Default)]
+pub(crate) struct ProcessMemory {
+    /// Sizes that a test sets for its own runtime.
+    #[cfg(test)]
+    mock: std::sync::Arc<std::sync::Mutex<MockMemory>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct MockMemory {
+    rss_bytes: Option<u64>,
+    available_bytes: Option<u64>,
+}
+
+impl ProcessMemory {
+    /// See [process_rss_bytes].
+    pub(crate) fn rss_bytes(&self) -> Option<u64> {
+        #[cfg(test)]
+        if let Some(bytes) = self.mock.lock().unwrap().rss_bytes {
+            return Some(bytes);
+        }
+
+        process_rss_bytes()
+    }
+
+    /// See [available_memory_bytes].
+    pub(crate) fn available_bytes(&self) -> Option<u64> {
+        // A test sees only the size it sets, so that it does not depend on the
+        // machine that runs it.
+        #[cfg(test)]
+        return self.mock.lock().unwrap().available_bytes;
+
+        #[cfg(not(test))]
+        available_memory_bytes()
+    }
+}
+
+#[cfg(test)]
+impl ProcessMemory {
+    /// Returns a process whose RSS is `bytes`.
+    pub(crate) fn with_rss_bytes(bytes: u64) -> Self {
+        let memory = Self::default();
+        memory.set_rss_bytes(bytes);
+        memory
+    }
+
+    pub(crate) fn set_rss_bytes(&self, bytes: u64) {
+        self.mock.lock().unwrap().rss_bytes = Some(bytes);
+    }
+
+    pub(crate) fn set_available_bytes(&self, bytes: u64) {
+        self.mock.lock().unwrap().available_bytes = Some(bytes);
+    }
 }
 
 /// Results of capturing [tracing] output.

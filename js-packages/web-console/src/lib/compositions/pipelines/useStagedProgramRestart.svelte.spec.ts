@@ -5,6 +5,7 @@
  */
 import { flushSync } from 'svelte'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { nextTask } from '#lib/functions/vitest/eventLoop.ts'
 import type {
   PipelineStatus,
   PipelineThumb,
@@ -63,7 +64,7 @@ const entry = () => restarts.get('id-p')
 const reviewed = { isReviewed: true }
 /** Waits for pending promises, then for the effects they cause. */
 const settle = async () => {
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  await nextTask()
   flushSync()
 }
 

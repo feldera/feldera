@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
 import { usePipelineActionCallbacks } from '#lib/compositions/pipelines/usePipelineActionCallbacks.svelte.ts'
@@ -68,8 +68,13 @@ const followRelation = async () => {
 }
 
 describe('TabChangeStream.svelte', () => {
+  // The clock stands still, so that the offset of the server clock is exactly 0 after each test
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+  })
+
   afterEach(async () => {
-    ServerDate.sync(Date.now())
+    ServerDate.sync(vi.getMockedSystemTime()!)
     vi.useRealTimers()
     for (const name of renderedNames) {
       for (const callback of usePipelineActionCallbacks().getAll('', 'delete')) {
@@ -154,7 +159,6 @@ describe('TabChangeStream.svelte', () => {
   })
 
   it('shows the changes since the time when all relations were unticked', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] })
     const [first, second] = [new Date(2026, 11, 8, 13, 0, 0), new Date(2026, 11, 8, 14, 0, 0)]
     vi.setSystemTime(first)
     renderTab('p-changestream-since-untick', 'Running')
@@ -172,7 +176,6 @@ describe('TabChangeStream.svelte', () => {
   })
 
   it('shows the changes since the time when the streams restarted', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] })
     const [first, second] = [new Date(2026, 11, 8, 13, 0, 0), new Date(2026, 11, 8, 14, 0, 0)]
     vi.setSystemTime(first)
     const name = 'p-changestream-since-restart'
@@ -191,7 +194,6 @@ describe('TabChangeStream.svelte', () => {
   })
 
   it('shows the time of the changes on the server clock', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] })
     const [client, server] = [new Date(2026, 11, 8, 13, 0, 0), new Date(2026, 11, 8, 14, 0, 0)]
     vi.setSystemTime(client)
     ServerDate.sync(server)

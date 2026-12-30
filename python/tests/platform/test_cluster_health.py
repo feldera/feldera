@@ -1,5 +1,6 @@
 from http import HTTPStatus
-import time
+
+from tests.wait import wait_for_condition
 
 from .helper import get, API_PREFIX
 
@@ -11,16 +12,11 @@ def test_cluster_health_check():
     - Repeatedly query the cluster health endpoint.
     - If both runner and compiler report healthy=true, expect HTTP 200 and stop.
     - Otherwise expect HTTP 503 while waiting.
-    - Timeout after 300 seconds.
     """
     # Endpoint used by the Rust test client (mirrored here).
     endpoint = f"{API_PREFIX}/cluster_healthz"
 
-    interval_s = 2
-    timeout_s = 300
-    start = time.monotonic()
-
-    while True:
+    def is_healthy() -> bool:
         resp = get(endpoint)
         status_code = resp.status_code
 
@@ -31,25 +27,19 @@ def test_cluster_health_check():
                 f"Invalid JSON response from cluster health endpoint: status={status_code}, body={resp.text!r}"
             )
 
-        all_healthy = bool(body.get("all_healthy", False) is True)
-        if all_healthy:
+        if body.get("all_healthy") is True:
             # Both components healthy; must be HTTP 200.
             assert status_code == HTTPStatus.OK, (
                 f"Expected 200 when both runner and compiler are healthy; got {status_code}, body={body}"
             )
-            break
-        else:
-            # While either component unhealthy, the API should signal service unavailable.
-            assert status_code == HTTPStatus.SERVICE_UNAVAILABLE, (
-                f"Expected 503 while unhealthy; got {status_code}, body={body}"
-            )
+            return True
+        # While either component unhealthy, the API should signal service unavailable.
+        assert status_code == HTTPStatus.SERVICE_UNAVAILABLE, (
+            f"Expected 503 while unhealthy; got {status_code}, body={body}"
+        )
+        return False
 
-        if time.monotonic() - start > timeout_s:
-            raise TimeoutError(
-                f"Timed out waiting for runner and compiler to become healthy (last body={body})"
-            )
-
-        time.sleep(interval_s)
+    wait_for_condition("runner and compiler are healthy", is_healthy)
 
 
 def test_health_check():
@@ -65,10 +55,8 @@ def test_health_check():
       }
     """
     endpoint = "/healthz"  # Not versioned in the Rust tests.
-    max_attempts = 30
-    attempt = 0
 
-    while True:
+    def is_healthy() -> bool:
         resp = get(endpoint)
         status = resp.status_code
         try:
@@ -79,21 +67,10 @@ def test_health_check():
             )
 
         if status == HTTPStatus.OK and body == {"status": "healthy"}:
-            # Healthy
-            return
-        elif status == HTTPStatus.INTERNAL_SERVER_ERROR and body == {
+            return True
+        assert status == HTTPStatus.INTERNAL_SERVER_ERROR and body == {
             "status": "unhealthy: unable to reach database (see logs for further details)"
-        }:
-            # Still unhealthy; keep polling within limit.
-            if attempt >= max_attempts:
-                raise TimeoutError(
-                    f"Took too long for health check to return healthy "
-                    f"(last status={status}, body={body})"
-                )
-        else:
-            raise AssertionError(
-                f"Unexpected health check response: status={status}, body={body}"
-            )
+        }, f"Unexpected health check response: status={status}, body={body}"
+        return False
 
-        attempt += 1
-        time.sleep(1)
+    wait_for_condition("the manager is healthy", is_healthy)

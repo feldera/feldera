@@ -13,7 +13,7 @@ use serde_json::{Value as JsonValue, json};
 use feldera_adapterlib::test::wait_for_rows;
 
 use crate::test::data::TestStructMetadata;
-use crate::test::kafka::{KafkaResources, TestProducer};
+use crate::test::kafka::{KafkaResources, TestProducer, unique_topic};
 use crate::test::{
     KafkaRawMetadata, MockDeZSet, TypedCollection, init_test_logger, input_pipeline_into, suites,
 };
@@ -78,7 +78,7 @@ fn metadata_input_config(topic: &str, format: JsonValue) -> InputEndpointConfig 
 fn test_kafka_metadata_json() {
     init_test_logger();
 
-    let topic = "kafka_metadata_json_typed_test_topic";
+    let topic = &unique_topic("kafka_metadata_json_typed_test_topic");
     let _kafka_resources = KafkaResources::create_topics(&[(topic, 1)]);
     let config = metadata_input_config(
         topic,
@@ -116,7 +116,7 @@ fn test_kafka_metadata_json() {
 fn test_kafka_metadata_raw() {
     init_test_logger();
 
-    let topic = "kafka_metadata_raw_typed_test_topic";
+    let topic = &unique_topic("kafka_metadata_raw_typed_test_topic");
     let _kafka_resources = KafkaResources::create_topics(&[(topic, 1)]);
     let config = metadata_input_config(
         topic,

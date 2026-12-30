@@ -1,7 +1,6 @@
 import logging
 import os
 import sys
-import time
 import urllib.request
 from pathlib import Path
 
@@ -11,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from docker_duckdb import DockerDuckDB
 from docker_manager import DockerManager
+from wait import wait_for_condition
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +99,7 @@ def docker_feldera():
         logger.info("Starting Docker Compose...")
         manager.down(volumes=True)
         manager.up(detach=True, wait=True, timeout=300)
-        manager.wait_for_healthy(timeout=300)
+        manager.wait_for_healthy()
         resolved = _resolve_feldera_url(FELDERA_URL)
         logger.info("Feldera is ready at %s", resolved)
         yield resolved
@@ -125,21 +125,19 @@ def kafka_proxy_url(docker_feldera):
     """
     Session-scoped fixture that resolves and returns the Kafka proxy URL.
 
-    Waits until Kafka's HTTP proxy is reachable (up to 60s).
+    Waits until Kafka's HTTP proxy is reachable.
     """
     base = KAFKA_PROXY_URL
     resolved = _resolve_kafka_proxy_url(base)
 
-    for i in range(30):
+    def is_reachable() -> bool:
         try:
-            urllib.request.urlopen(f"{resolved}/topics", timeout=5)
-            logger.info("Kafka proxy ready at %s", resolved)
-            return resolved
-        except Exception:
-            logger.debug("Waiting for Kafka proxy... (%d/30)", i + 1)
-            time.sleep(2)
+            urllib.request.urlopen(f"{resolved}/topics", timeout=30)
+        except OSError:
+            return False
+        return True
 
-    logger.warning("Kafka proxy may not be fully ready; proceeding with %s", resolved)
+    wait_for_condition(f"Kafka proxy answers at {resolved}", is_reachable)
     return resolved
 
 

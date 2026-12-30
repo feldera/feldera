@@ -1,3 +1,4 @@
+# ruff: noqa: TID251  (a benchmark: its result is a duration)
 """Port of ClickHouse JSONBench (https://github.com/ClickHouse/JSONBench).
 
 The benchmark ingests 1M-row files of newline-delimited JSON Bluesky events
@@ -36,6 +37,7 @@ from feldera.testutils import (
     unique_pipeline_name,
     wait_end_of_input,
 )
+from tests.wait import wait_for_condition
 
 DATASET_BUCKET = "clickhouse-public-datasets"
 DATASET_REGION = "eu-central-1"
@@ -501,22 +503,20 @@ def jsonbench_test(config: JSONBenchConfig):
 
         # check_end_of_input() over an empty endpoint list is vacuously true;
         # wait for the connectors to register before waiting for their eoi.
-        deadline = time.monotonic() + 60
-        while not pipeline.stats().inputs:
-            if time.monotonic() > deadline:
-                raise TimeoutError("input endpoints did not register")
-            time.sleep(0.1)
+        wait_for_condition(
+            "the input endpoints register", lambda: pipeline.stats().inputs
+        )
 
         if config.mode == "transaction":
             pipeline.start_transaction()
-            wait_end_of_input(pipeline, timeout_s=3600)
+            wait_end_of_input(pipeline)
             ingest_elapsed = time.monotonic() - start_time
             commit_start = time.monotonic()
-            pipeline.commit_transaction(transaction_id=None, wait=True, timeout_s=None)
-            pipeline.wait_for_completion(force_stop=False, timeout_s=3600)
+            pipeline.commit_transaction(transaction_id=None, wait=True)
+            pipeline.wait_for_completion()
             commit_elapsed = time.monotonic() - commit_start
         else:
-            pipeline.wait_for_completion(force_stop=False, timeout_s=3600)
+            pipeline.wait_for_completion()
             ingest_elapsed = time.monotonic() - start_time
             commit_elapsed = 0.0
 

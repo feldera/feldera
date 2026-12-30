@@ -527,7 +527,7 @@ mod test {
         dynamic::{DowncastTrait, DynData, Erase},
         indexed_zset,
         operator::dynamic::trace::TraceBound,
-        trace::Trace as _,
+        trace::test::fully_merged,
         typed_batch::{
             BatchReader as _, IndexedZSetReader, OrdIndexedZSet, SpineSnapshot, TypedBox,
         },
@@ -905,13 +905,8 @@ mod test {
             input
                 .accumulate_integrate_trace_with_bound(bound, TraceBound::new())
                 .apply(|trace| {
-                    // Background merges enforce the bound lazily, so measure a fork merged
-                    // to completion: that is the trace with GC fully applied.
-                    let mut merged = trace.inner().fork();
-                    merged.complete_merges();
-
                     // The window spans 1000 keys, which is under 8KB per worker.
-                    let trace_size = merged.size_of().total_bytes();
+                    let trace_size = fully_merged(trace.inner()).size_of().total_bytes();
                     assert!(
                         trace_size < 16000,
                         "trace_size {trace_size} is larger than expected"

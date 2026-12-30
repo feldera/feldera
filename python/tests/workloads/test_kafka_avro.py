@@ -4,7 +4,7 @@ from feldera import PipelineBuilder
 from feldera.testutils import unique_pipeline_name
 from tests import TEST_CLIENT
 from tests.kafka import BROKER_DEFAULT_REPLICATION_FACTOR
-import time
+from tests.wait import wait_for_condition
 import os
 from confluent_kafka.admin import AdminClient, NewTopic
 import requests
@@ -112,6 +112,12 @@ def delete_kafka_topics(admin: AdminClient, topics: list[str]):
 _TOPIC_DATE = re.compile(r"_topic2?_(\d{8})_[0-9a-f]{4}$")
 
 
+def topic_date(days_ago: int) -> str:
+    """The date `days_ago`, as it is written into the topic names."""
+    now = datetime.now()  # noqa: TID251  the age of a topic counts in days
+    return (now - timedelta(days=days_ago)).strftime("%Y%m%d")
+
+
 def stale_topics(topics: Iterable[str], cutoff: str) -> list[str]:
     """Select the topics of this test that were created before a cutoff date.
 
@@ -186,7 +192,7 @@ class Variant:
         self.replication_factor = cfg.get("replication_factor")
 
         # Include date for age tracking
-        date_str = datetime.now().strftime("%Y%m%d")
+        date_str = topic_date(days_ago=0)
         suffix = uuid.uuid4().hex[:4]
 
         self.pipeline_name = pipeline_name
@@ -321,22 +327,18 @@ def build_sql(v: Variant) -> str:
     return "\n".join([sql_source_table(v), sql_view(v), sql_loopback_table(v)])
 
 
-def wait_for_rows(pipeline, expected_rows, timeout_s=600, poll_interval_s=5):
+def wait_for_rows(pipeline, expected_rows):
     """Since records aren't processed instantaneously, wait until all rows are processed to validate completion by
-    polling `total_completed_records` every `poll_interval_s` seconds until it reaches `expected_records`"""
-    start = time.perf_counter()
-    while True:
-        stats = TEST_CLIENT.get_pipeline_stats(pipeline.name)
-        completed = stats["global_metrics"]["total_completed_records"]
-        print(f"Processed {completed}/{expected_rows} rows so far...")
-        if completed >= expected_rows:
-            return completed
-        # Prevent infinite polling
-        if time.perf_counter() - start > timeout_s:
-            raise AssertionError(
-                f"Timeout: only {completed}/{expected_rows} rows processed"
-            )
-        time.sleep(poll_interval_s)
+    polling `total_completed_records` until it reaches `expected_rows`"""
+
+    def completed_rows() -> int:
+        return pipeline.stats().global_metrics.total_completed_records or 0
+
+    wait_for_condition(
+        f"{expected_rows} rows are processed",
+        lambda: completed_rows() >= expected_rows,
+        progress=completed_rows,
+    )
 
 
 def validate_loopback(pipeline, variant: Variant):
@@ -361,14 +363,12 @@ def validate_loopback(pipeline, variant: Variant):
     print(f"Loopback table validated successfully for variant {variant.id}")
 
 
-def poll_until_topic_exists(admin, topic_name, timeout=30):
-    """Poll until the Kafka topic is created by the connector"""
-    start = time.time()
-    while time.time() - start < timeout:
-        if topic_name in admin.list_topics().topics:
-            return
-        time.sleep(1)
-    raise TimeoutError(f"Topic {topic_name} not created within {timeout}s")
+def wait_for_topic(admin, topic_name):
+    """Wait until the connector has created the Kafka topic"""
+    wait_for_condition(
+        f"topic {topic_name} exists",
+        lambda: topic_name in admin.list_topics().topics,
+    )
 
 
 def create_and_run_pipeline_variant(cfg):
@@ -390,8 +390,8 @@ def create_and_run_pipeline_variant(cfg):
         # For variants without pre-created topics, wait for the output connector to create them
         if not v.create_topic:
             admin = get_kafka_admin()
-            poll_until_topic_exists(admin, v.topic1)
-            poll_until_topic_exists(admin, v.topic2)
+            wait_for_topic(admin, v.topic1)
+            wait_for_topic(admin, v.topic2)
 
         # NOTE => total_completed_records counts all rows that are processed through each output as follows:
         # 1. Written by the view<v> -> Kafka
@@ -418,7 +418,9 @@ class TestKafkaAvro(unittest.TestCase):
         },
         {
             "id": 1,
-            "limit": 1000000,
+            # Many output batches for each of the 3 partitions, yet little for the
+            # Kafka cluster that all CI jobs share.
+            "limit": 100_000,
             "partitions": [0, 1, 2],
             "sync": False,
             "create_topic": True,
@@ -433,7 +435,7 @@ class TestKafkaAvro(unittest.TestCase):
         """Clean up stale topics older than 3 days from previous test runs"""
 
         admin = get_kafka_admin()
-        cutoff = (datetime.now() - timedelta(days=3)).strftime("%Y%m%d")
+        cutoff = topic_date(days_ago=3)
         topics_to_delete = stale_topics(admin.list_topics().topics, cutoff)
         if topics_to_delete:
             print(f"Deleting {len(topics_to_delete)} stale topics: {topics_to_delete}")
@@ -462,7 +464,7 @@ def test_stale_topics_spares_recent_runs():
     recent = [variant.topic1, variant.topic2]
     old = [re.sub(r"_\d{8}_", "_20000101_", topic) for topic in recent]
     other_test = "connector-errors-input-0a34f7998e7a"
-    cutoff = (datetime.now() - timedelta(days=3)).strftime("%Y%m%d")
+    cutoff = topic_date(days_ago=3)
 
     assert stale_topics(recent + old + [other_test], cutoff) == old
 

@@ -806,9 +806,9 @@ mod test {
         FollowMode, FollowRequest, FollowerMessage, LOGS_BUFFER_LIMIT_BYTE, LogCursor, LogMessage,
         LogsBuffer, LogsQuery, Resume, start_thread_pipeline_logs,
     };
+    use feldera_test::completes;
     use std::collections::VecDeque;
     use std::str::FromStr;
-    use std::time::Duration;
     use tokio::sync::{mpsc, oneshot};
     use uuid::Uuid;
 
@@ -1101,9 +1101,8 @@ mod test {
 
     /// Reads one message from a follower, failing rather than hanging when none arrives.
     async fn recv_message(receiver: &mut mpsc::Receiver<FollowerMessage>) -> FollowerMessage {
-        tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+        completes("a follower message", receiver.recv())
             .await
-            .expect("timed out waiting for a follower message")
             .expect("follower channel was closed")
     }
 
@@ -1117,14 +1116,16 @@ mod test {
         }
     }
 
-    /// Asserts a follower has nothing further to deliver.
-    async fn assert_no_more_lines(receiver: &mut mpsc::Receiver<FollowerMessage>) {
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), receiver.recv())
-                .await
-                .is_err(),
-            "follower received more lines than expected"
-        );
+    /// Asserts that a follower has received every line so far: the next one it gets is a new one.
+    async fn assert_no_more_lines(
+        logs_sender: &mpsc::Sender<LogMessage>,
+        receiver: &mut mpsc::Receiver<FollowerMessage>,
+    ) {
+        logs_sender
+            .send(LogMessage::new_from_pipeline("a new line"))
+            .await
+            .unwrap_or_else(|_| panic!("unable to send log line"));
+        assert_eq!(recv_line(receiver).await, "a new line");
     }
 
     fn follow(
@@ -1199,7 +1200,7 @@ mod test {
     /// A cursor issued by this buffer replays only what the follower is missing.
     #[tokio::test]
     async fn follower_resumes_from_a_cursor() {
-        let (_terminate, follow_sender, _logs_sender, epoch, _live) =
+        let (_terminate, follow_sender, logs_sender, epoch, _live) =
             logs_thread_with_lines(100).await;
 
         // The opening line holds sequence 1, so "line i" holds sequence i + 1. A cursor at
@@ -1212,7 +1213,7 @@ mod test {
         for i in 61..=100 {
             assert_eq!(recv_line(&mut resumed).await, format!("line {i}"));
         }
-        assert_no_more_lines(&mut resumed).await;
+        assert_no_more_lines(&logs_sender, &mut resumed).await;
     }
 
     /// A follower that is already caught up receives its position and then waits, rather
@@ -1227,21 +1228,14 @@ mod test {
             FollowMode::Resume(Some(LogCursor { epoch, seq: 101 })),
         );
         assert_eq!(recv_resume(&mut resumed).await, (epoch, 101, 0));
-        assert_no_more_lines(&mut resumed).await;
-
-        // It still receives lines that arrive after it attached.
-        logs_sender
-            .send(LogMessage::new_from_pipeline("line 101"))
-            .await
-            .unwrap_or_else(|_| panic!("unable to send log line"));
-        assert_eq!(recv_line(&mut resumed).await, "line 101");
+        assert_no_more_lines(&logs_sender, &mut resumed).await;
     }
 
     /// A cursor from a previous instance of the buffer refers to lines this instance never
     /// held. Accepting it would silently skip history, so it degrades to a full catch-up.
     #[tokio::test]
     async fn cursor_from_another_epoch_replays_everything() {
-        let (_terminate, follow_sender, _logs_sender, epoch, _live) =
+        let (_terminate, follow_sender, logs_sender, epoch, _live) =
             logs_thread_with_lines(100).await;
 
         let mut resumed = follow(
@@ -1260,7 +1254,7 @@ mod test {
         for i in 1..=100 {
             assert_eq!(recv_line(&mut resumed).await, format!("line {i}"));
         }
-        assert_no_more_lines(&mut resumed).await;
+        assert_no_more_lines(&logs_sender, &mut resumed).await;
     }
 
     /// When the lines a cursor points at have been evicted, the follower is told how many
@@ -1286,7 +1280,7 @@ mod test {
             FollowMode::Resume(Some(LogCursor { epoch, seq: 61 })),
         );
         assert_eq!(recv_resume(&mut resumed).await, (epoch, 102, 41));
-        assert_no_more_lines(&mut resumed).await;
+        assert_no_more_lines(&logs_sender, &mut resumed).await;
     }
 
     /// Followers that do not ask to resume must see exactly what they saw before the
@@ -1294,7 +1288,7 @@ mod test {
     /// notice in-band.
     #[tokio::test]
     async fn full_mode_is_unchanged() {
-        let (_terminate, follow_sender, logs_sender, _epoch, mut live) =
+        let (_terminate, follow_sender, logs_sender, _epoch, _live) =
             logs_thread_with_lines(3).await;
 
         let mut full = follow(&follow_sender, FollowMode::Full);
@@ -1306,7 +1300,7 @@ mod test {
         for i in 1..=3 {
             assert_eq!(recv_line(&mut full).await, format!("line {i}"));
         }
-        assert_no_more_lines(&mut full).await;
+        assert_no_more_lines(&logs_sender, &mut full).await;
 
         // Once lines have been discarded, the notice leads the catch-up.
         let oversized = "x".repeat(LOGS_BUFFER_LIMIT_BYTE + 1);
@@ -1314,15 +1308,16 @@ mod test {
             .send(LogMessage::new_from_pipeline(&oversized))
             .await
             .unwrap_or_else(|_| panic!("unable to send log line"));
-        assert_eq!(recv_line(&mut live).await, oversized);
+        assert_eq!(recv_line(&mut full).await, oversized);
 
         let mut full = follow(&follow_sender, FollowMode::Full);
         let notice = recv_line(&mut full).await;
+        // The opening line, three lines, the new line of the check above and the oversized one.
         assert!(
-            notice.contains("5 prior log lines were discarded"),
+            notice.contains("6 prior log lines were discarded"),
             "unexpected notice: {notice}"
         );
-        assert_no_more_lines(&mut full).await;
+        assert_no_more_lines(&logs_sender, &mut full).await;
     }
 
     #[tokio::test]
@@ -1383,9 +1378,7 @@ mod test {
             assert_eq!(recv_line(&mut snapshot).await, format!("line {i}"));
         }
         // The thread stays alive, so only dropping the follower can close the channel.
-        let end = tokio::time::timeout(Duration::from_secs(10), snapshot.recv())
-            .await
-            .expect("snapshot follower was kept after its catch-up");
+        let end = completes("the end of the snapshot", snapshot.recv()).await;
         assert!(
             end.is_none(),
             "snapshot follower received more than the buffer"

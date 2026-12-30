@@ -12,7 +12,7 @@
  */
 
 import { BigNumber } from 'bignumber.js'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { ChangeStreamData, Row } from '#lib/components/pipelines/editor/ChangeStream.svelte'
 import {
   appendRowsForRelation,
@@ -102,7 +102,7 @@ const emptyChangeStream = (): ChangeStreamData => ({
   rows: [],
   headers: [],
   totalSkippedBytes: 0,
-  since: new Date()
+  since: new Date(2026, 11, 8, 13)
 })
 
 describe('parseStream', () => {
@@ -171,19 +171,31 @@ describe('parseStream', () => {
     // already parsed into the internal buffer but the flush timer hasn't emitted yet
     // must be discarded, not delivered on the next tick. Without this, scrolling up to
     // pause would still drip the already-buffered rows into the (frozen) view.
-    const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    onTestFinished(() => {
+      vi.useRealTimers()
+    })
     const values: BigNumber[] = []
     let endedReason: 'ended' | 'cancelled' | undefined
     const parser = createBigNumberStreamParser<{ a: BigNumber }>({ paths: ['$'], separator: '' })
 
-    // A stream that yields one chunk then stays open forever, so the decode loop parks on
-    // its next `read()` — the only thing that stops it is the cancel under test.
-    const encoder = new TextEncoder()
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(encoder.encode('{"a":1}\n{"a":2}\n{"a":3}\n'))
-      }
-    })
+    // The stream yields one chunk and then stays open. Without a queue, it gets a `pull` for each
+    // `read()`, and the decoder reads again only after it has parsed the chunk before.
+    const chunks = [new TextEncoder().encode('{"a":1}\n{"a":2}\n{"a":3}\n')]
+    const parsed = Promise.withResolvers<void>()
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          const chunk = chunks.shift()
+          if (chunk) {
+            controller.enqueue(chunk)
+          } else {
+            parsed.resolve()
+          }
+        }
+      },
+      { highWaterMark: 0 }
+    )
 
     const { cancel } = parseStream<{ a: BigNumber }>(
       { stream, cancel: () => {} },
@@ -194,20 +206,17 @@ describe('parseStream', () => {
           endedReason = reason
         }
       },
-      // Long flush interval: the three rows sit parsed-but-unflushed in the buffer when we cancel.
       { flushIntervalMs: 500 }
     )
 
-    // Let the decoder parse and admit all three rows into the internal buffer. The flush
-    // timer hasn't fired yet (500ms), so nothing has reached the consumer.
-    await sleep(100)
+    // The flush timer stands still, so the three rows sit parsed but unflushed in the buffer.
+    await parsed.promise
     expect(values).toEqual([])
 
     cancel()
 
-    // Wait past the flush interval: the post-cancel tick must emit nothing (buffer cleared)
-    // and then report the cancellation.
-    await sleep(600)
+    // The post-cancel tick must emit nothing (buffer cleared) and then report the cancellation.
+    await vi.advanceTimersByTimeAsync(500)
     expect(values).toEqual([])
     expect(endedReason).toBe('cancelled')
   })
@@ -335,7 +344,7 @@ describe('newlineTextDecoder', () => {
     const { values, skipped } = await runNewlineTextDecoder([runaway])
     expect(values).toEqual([])
     expect(skipped).toEqual([{ bytes: MAX_LINE_SIZE + 1, lines: 0 }])
-  }, 30_000)
+  })
 
   it("purging a runaway record still yields one line for the source's one line", async () => {
     // The purge drops bytes, not whole records. A caller counting lines to keep its place
@@ -345,7 +354,7 @@ describe('newlineTextDecoder', () => {
     const { values, skipped } = await runNewlineTextDecoder([runaway, 'tail\nafter\n'])
     expect(values).toEqual(['tail\n', 'after\n'])
     expect(skipped.reduce((n, s) => n + s.lines, 0)).toBe(0)
-  }, 30_000)
+  })
 
   // The log viewer's cursor depends on this. It counts the lines it receives and adds the
   // ones it is told were dropped, so between them they have to account for every line in

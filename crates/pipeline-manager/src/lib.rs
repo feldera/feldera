@@ -24,6 +24,8 @@ pub mod runner;
 mod test_alloc;
 #[cfg(test)]
 mod test_log_capture;
+#[cfg(test)]
+mod test_server;
 
 /// Edition reported by `/config` and the startup banner.
 pub fn edition() -> &'static str {

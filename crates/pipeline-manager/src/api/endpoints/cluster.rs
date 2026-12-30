@@ -461,7 +461,7 @@ mod tests {
     /// event itself rather than the cluster now.
     #[test]
     fn only_the_latest_event_reports_freshness() {
-        let now = Timestamp::now();
+        let now = Timestamp::UNIX_EPOCH;
         let healthy_but_old = ClusterMonitorEvent {
             id: ClusterMonitorEventId(Uuid::from_u128(1)),
             recorded_at: now - SignedDuration::from_secs(MONITOR_STALE_AFTER.as_secs() as i64 + 1),
@@ -528,7 +528,7 @@ mod tests {
     /// statuses were, so `cluster_healthz` answers 503.
     #[test]
     fn stale_health_status_answers_service_unavailable() {
-        let now = Timestamp::now();
+        let now = Timestamp::UNIX_EPOCH;
         let stale_after = MONITOR_STALE_AFTER.as_secs() as i64;
         let all_healthy_but_old = extended_event(now - SignedDuration::from_secs(stale_after + 1));
 

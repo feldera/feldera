@@ -15,6 +15,12 @@ import {
   type TestProjectInlineConfiguration,
   type ViteUserConfigExport
 } from 'vitest/config'
+import {
+  PIPELINE_TEST_TIMEOUT_MS,
+  vitestBrowser,
+  vitestTimeouts,
+  WAIT_TIMEOUT_MS
+} from '../test-settings.mts'
 import { felderaApiJsonSchemas } from './src/lib/functions/felderaApiJsonSchemas'
 import { isMonacoDisposeRace } from './src/lib/functions/vitest/monacoDisposeRace'
 import { svelteCssVirtualModuleFallback } from './src/lib/vite-plugins/svelte-css-virtual-module-fallback'
@@ -90,18 +96,27 @@ const testOptimizeDepsInclude = [
   'worker-timers > fast-unique-numbers'
 ]
 
+/** Limits of the tests that need a Feldera instance. */
+const integrationTimeouts = {
+  testTimeout: PIPELINE_TEST_TIMEOUT_MS,
+  hookTimeout: PIPELINE_TEST_TIMEOUT_MS
+}
+
 const browserTestProject = ({
   name,
   include,
-  exclude
+  exclude,
+  timeouts = {}
 }: {
   name: string
   include: string[]
   exclude?: string[]
+  timeouts?: Partial<typeof integrationTimeouts>
 }): TestProjectInlineConfiguration => ({
   extends: './vite.config.ts',
   envPrefix: ['VITE_', 'CI', 'FELDERA_TEST_', 'PLAYWRIGHT_'],
   test: {
+    ...timeouts,
     name,
     browser: {
       enabled: true,
@@ -109,10 +124,14 @@ const browserTestProject = ({
       ui: false,
       // Without the UI, the tested page is scaled down only when its viewport
       // (`page.viewport()` in a test) is larger than this browser window.
-      provider: playwright({ contextOptions: { viewport: { width: 1920, height: 1080 } } }),
+      provider: playwright({
+        ...vitestBrowser,
+        contextOptions: { viewport: { width: 1920, height: 1080 } }
+      }),
       instances: [{ browser: 'chromium', headless: true }],
       expect: {
         toMatchScreenshot: {
+          timeout: WAIT_TIMEOUT_MS,
           resolveScreenshotPath({ testFileName, arg, ext }) {
             return path.join(snapshotsDir, 'component', testFileName, `${arg}${ext}`)
           }
@@ -267,7 +286,8 @@ export default defineConfig(async () => {
       }
     },
     test: {
-      expect: { requireAssertions: true },
+      ...vitestTimeouts,
+      expect: { ...vitestTimeouts.expect, requireAssertions: true },
       watch: false,
       maxWorkers: testMaxWorkers,
       onUnhandledError: (error) => !isMonacoDisposeRace(error),
@@ -302,6 +322,7 @@ export default defineConfig(async () => {
         {
           extends: './vite.config.ts',
           test: {
+            ...integrationTimeouts,
             name: 'integration',
             environment: 'node',
             // A setupFile, not globalSetup: globalSetup loads through a Vite
@@ -328,7 +349,8 @@ export default defineConfig(async () => {
 
         browserTestProject({
           name: 'integration-client',
-          include: ['src/**/*.svelte.test.{js,ts}']
+          include: ['src/**/*.svelte.test.{js,ts}'],
+          timeouts: integrationTimeouts
         })
       ]
     }

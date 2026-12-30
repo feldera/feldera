@@ -1,5 +1,6 @@
 import { playwright } from '@vitest/browser-playwright'
 import { defineConfig } from 'vitest/config'
+import { vitestBrowser, vitestTimeouts } from '../test-settings.mts'
 
 // Vitest configuration of common-ui. `bun run test` runs both projects below.
 //
@@ -12,12 +13,13 @@ export default defineConfig({
       {
         extends: './vite.config.ts',
         test: {
+          ...vitestTimeouts,
           name: 'browser',
           include: ['src/**/*.test.ts'],
           setupFiles: ['./test/setup.ts'],
           browser: {
             enabled: true,
-            provider: playwright({ contextOptions: {} }),
+            provider: playwright(vitestBrowser),
             headless: true,
             instances: [{ browser: 'chromium' as const }]
           }
@@ -25,6 +27,7 @@ export default defineConfig({
       },
       {
         test: {
+          ...vitestTimeouts,
           name: 'unit',
           environment: 'node',
           include: ['scripts/**/*.spec.ts', 'src/**/*.spec.ts']

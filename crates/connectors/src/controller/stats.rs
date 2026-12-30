@@ -684,6 +684,11 @@ pub struct ControllerStatus {
     /// [InputEndpointStatus::finished]), so that the labels that
     /// [Self::incomplete_labels] reports may have changed.
     pub(crate) input_completion_notify: Arc<Notify>,
+
+    /// Runs on the checkpoint thread once it finds that it must wait for the
+    /// output connectors.
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) output_wait_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Context needed by [`ControllerStatus::to_api_type`] to build the public
@@ -731,6 +736,8 @@ impl ControllerStatus {
             orphaned_input: Mutex::new(BufferSize::empty()),
             stopped_inputs: RwLock::new(None),
             input_completion_notify: Arc::new(Notify::new()),
+            #[cfg(any(test, feature = "testing"))]
+            output_wait_hook: Mutex::new(None),
         }
     }
 
@@ -1553,19 +1560,10 @@ impl ControllerStatus {
         // being removed. In this case, it's safe to ignore this operation.
         if !amt.is_empty() {
             let inputs = self.input_status();
-            if let Some(endpoint_stats) = inputs.get(&endpoint_id) {
-                let old = endpoint_stats.add_buffered(amt);
-                let threshold = endpoint_stats.max_queued();
-
-                fn crossed(old: usize, increment: usize, threshold: usize) -> bool {
-                    old < threshold && old + increment >= threshold
-                }
-
-                if crossed(old.records, amt.records, threshold.records)
-                    || crossed(old.bytes, amt.bytes, threshold.bytes)
-                {
-                    backpressure_thread_unparker.unpark();
-                }
+            if let Some(endpoint_stats) = inputs.get(&endpoint_id)
+                && endpoint_stats.buffer_input(amt)
+            {
+                backpressure_thread_unparker.unpark();
             }
         }
     }
@@ -2977,6 +2975,19 @@ impl InputEndpointStatus {
     /// Returns this host's backpressure thresholds.
     pub fn max_queued(&self) -> BufferSize {
         self.max_queued
+    }
+
+    /// Adds `amt` to the buffered input, and returns whether that takes its
+    /// records or its bytes across the endpoint's limit.
+    pub(super) fn buffer_input(&self, amt: BufferSize) -> bool {
+        fn crossed(old: usize, increment: usize, threshold: usize) -> bool {
+            old < threshold && old + increment >= threshold
+        }
+
+        let old = self.add_buffered(amt);
+        let threshold = self.max_queued();
+        crossed(old.records, amt.records, threshold.records)
+            || crossed(old.bytes, amt.bytes, threshold.bytes)
     }
 
     /// Adds `amt` to the number of buffered bytes and records, and returns the
@@ -4423,7 +4434,10 @@ mod test {
         // Watermark `i` covers the input up to record `i`.
         let newest = MAX_TRACKED_WATERMARKS as u64 + 5;
         for i in 1..=newest {
-            tracker.append(vec![Watermark::new(Timestamp::now(), Some(json!(i)))], i);
+            tracker.append(
+                vec![Watermark::new(Timestamp::UNIX_EPOCH, Some(json!(i)))],
+                i,
+            );
         }
         assert_eq!(
             tracker.0.lock().unwrap().watermark_with_metadata_list.len(),
@@ -4431,7 +4445,7 @@ mod test {
         );
 
         let complete = |records| {
-            tracker.update_completed(records, Timestamp::now(), &metrics);
+            tracker.update_completed(records, Timestamp::UNIX_EPOCH, &metrics);
             tracker
                 .completed_watermark()
                 .map(|watermark| watermark.metadata)
@@ -4662,7 +4676,7 @@ mod test {
 
         let restored = ConnectorErrorList::from_api_type(
             vec![ConnectorError {
-                timestamp: Timestamp::now(),
+                timestamp: Timestamp::UNIX_EPOCH,
                 index: 1,
                 tag: None,
                 message: "connect to stats-restore-secret-value refused".to_string(),
@@ -5140,7 +5154,7 @@ mod test {
     fn from_api_type_bounds_restored_messages() {
         let restored = ConnectorErrorList::from_api_type(
             vec![ConnectorError {
-                timestamp: Timestamp::now(),
+                timestamp: Timestamp::UNIX_EPOCH,
                 index: 1,
                 tag: Some("pg_exec".to_string()),
                 message: oversized_error(),

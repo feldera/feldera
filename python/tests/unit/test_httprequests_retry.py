@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import time
 from contextlib import contextmanager
+from datetime import datetime
 from typing import Iterable, List, Optional
 from unittest import mock
 
@@ -429,6 +429,11 @@ class TestRetryBehavior:
 
 
 class TestRetryDeadline:
+    @pytest.fixture(autouse=True)
+    def tenacity_clock(self, monkeypatch, fake_clock):
+        monkeypatch.setattr("tenacity.time", fake_clock)
+        monkeypatch.setattr("tenacity.nap.time", fake_clock)
+
     def test_deadline_lifts_attempt_cap(self):
         # max_retries=1 alone would stop after 2 calls; the deadline keeps
         # the client retrying until it succeeds.
@@ -441,19 +446,18 @@ class TestRetryDeadline:
     def test_deadline_expiry_stops_retrying(self):
         cfg = RetryConfig(
             max_retries=0,
-            initial_backoff=0.05,
-            max_backoff=0.05,
+            initial_backoff=5.0,
+            max_backoff=5.0,
             multiplier=1.0,
-            deadline_seconds=0.12,
+            deadline_seconds=12.0,
         )
         client = _make_client(cfg)
         with patch_requests("get", [_make_response(503)] * 100) as m:
             with pytest.raises(FelderaAPIError) as exc_info:
                 client.get("/foo")
         assert exc_info.value.status_code == 503
-        # Attempts run at ~0, 0.05, 0.10, 0.15 seconds; the budget expires
-        # after at most four. Bounds are loose to tolerate scheduling delay.
-        assert 2 <= m.call_count <= 5
+        # Attempts run at 0, 5, 10 and 15 seconds.
+        assert m.call_count == 4
 
 
 class TestRetryAfter:
@@ -489,21 +493,22 @@ class TestRetryAfter:
         sleeper.assert_called_once_with(2.5)
 
     def test_retry_after_http_date_is_parsed(self):
-        from datetime import datetime, timezone, timedelta
+        class FixedNow(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2030, 1, 1, tzinfo=tz)
 
-        future = datetime.now(timezone.utc) + timedelta(seconds=1)
-        header = {"Retry-After": future.strftime("%a, %d %b %Y %H:%M:%S GMT")}
+        header = {"Retry-After": "Tue, 01 Jan 2030 00:00:07 GMT"}
         client = _make_client(_fast_retry(max_backoff=10.0))
         with patch_requests(
             "get", [_make_response(503, headers=header), _make_response(200, b"{}")]
         ):
-            with mock.patch("tenacity.nap.time.sleep") as sleeper:
+            with (
+                mock.patch("feldera.rest.errors.datetime", FixedNow),
+                mock.patch("tenacity.nap.time.sleep") as sleeper,
+            ):
                 client.get("/foo")
-        # Should sleep ~1s (minus a few ms of test overhead). Just assert the
-        # call happened with a reasonable positive value capped at max_backoff.
-        sleeper.assert_called_once()
-        (slept,), _ = sleeper.call_args
-        assert 0.0 <= slept <= 10.0
+        sleeper.assert_called_once_with(7.0)
 
 
 class TestExponentialBackoff:
@@ -933,13 +938,15 @@ class TestExpiredBearerWaitsForItsRefresher:
         cost is bounded by the budget, so the caller still gets the instance's
         answer rather than a hang.
         """
-        credential = _TokenFile(_jwt(exp=time.time() - 1))  # expired by a hair
+        now_s = 1_000.0
+        credential = _TokenFile(_jwt(exp=now_s - 1))  # expired by a hair
         cfg = Config(
             url="http://example.test",
             api_key=credential,
             retry_config=_fast_retry(max_retries=0, expired_token_wait_seconds=30.0),
         )
-        with patch_requests("get", [_make_response(401)] * 2) as m:
+        wall_clock = mock.patch("feldera.rest._jwt.time.time", return_value=now_s)
+        with patch_requests("get", [_make_response(401)] * 2) as m, wall_clock:
             with _instant_sleep() as now:
                 with pytest.raises(FelderaAPIError) as exc_info:
                     HttpRequests(cfg).get("/foo")
@@ -1002,13 +1009,15 @@ class TestExpiredBearerWaitsForItsRefresher:
                 expired_token_wait_seconds=30.0,
             ),
         )
-        # 503 costs one real 0.2s tenacity backoff before the 401s arrive.
+        # 503 costs one 0.2s tenacity backoff before the 401s arrive.
         responses = [_make_response(503)] + [_make_response(401)] * 2
-        with patch_requests("get", responses) as m:
+        tenacity_sleep = mock.patch("tenacity.nap.time.sleep")
+        with patch_requests("get", responses) as m, tenacity_sleep as sleeper:
             with _instant_sleep() as now:
                 with pytest.raises(FelderaAPIError):
                     HttpRequests(cfg).get("/foo")
         assert m.call_count == 3
+        sleeper.assert_called_once_with(0.2)
         assert now[0] == 30.0, "tenacity's backoff leaked into the fake clock"
 
     def test_a_static_credential_still_fails_at_once(self):

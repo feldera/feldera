@@ -16,11 +16,12 @@ from tests import KAFKA_BOOTSTRAP, TEST_CLIENT
 from tests.kafka import (
     create_topic,
     delete_topic_best_effort,
+    flush,
     kafka_admin,
     kafka_producer,
     random_topic,
 )
-from tests.platform.helper import wait_for_condition
+from tests.wait import wait_for_condition
 
 SENTINEL_ID = 100
 
@@ -36,8 +37,7 @@ def _produce(
             value=json.dumps({"id": record_id}).encode("utf-8"),
             headers=headers,
         )
-    remaining = producer.flush(timeout=30)
-    assert remaining == 0, f"failed to flush Kafka messages, remaining={remaining}"
+    flush(producer)
 
 
 def _run_filter_test(
@@ -87,8 +87,6 @@ def _run_filter_test(
         wait_for_condition(
             "sentinel message ingested",
             lambda: SENTINEL_ID in ingested_ids(),
-            timeout_s=60.0,
-            poll_interval_s=1.0,
         )
 
         # The sentinel is last on a single-partition topic, so ingestion is now

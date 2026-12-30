@@ -121,26 +121,21 @@ impl HttpOutputEndpointInner {
     /// The chunk is queued either way, so abandoning the wait leaves it where
     /// a non-blocking push leaves one: delivered if the client reads again
     /// before the request ends, dropped with the request otherwise.
-    fn wait_for_ack(&self, ack_receiver: oneshot::Receiver<()>, seq_number: u64) {
-        // Panic safety: `block_on` panics inside a tokio async context.  This
-        // runs on the output thread (`output_thread_func`), which is not one.
-        //
+    async fn wait_for_ack(&self, ack_receiver: oneshot::Receiver<()>, seq_number: u64) {
         // Whichever of the two wins a tie is fine: an acked chunk reached the
         // client, and a shutdown means nothing waits on the chunk any more.
-        TOKIO.block_on(async {
-            if self
-                .shutdown
-                .run_until_cancelled(ack_receiver)
-                .await
-                .is_none()
-            {
-                debug!(
-                    "HTTP output endpoint '{}': abandoning the wait for chunk #{} because \
-                     the pipeline is shutting down",
-                    self.name, seq_number,
-                );
-            }
-        });
+        if self
+            .shutdown
+            .run_until_cancelled(ack_receiver)
+            .await
+            .is_none()
+        {
+            debug!(
+                "HTTP output endpoint '{}': abandoning the wait for chunk #{} because \
+                 the pipeline is shutting down",
+                self.name, seq_number,
+            );
+        }
     }
 
     /// Pushes one chunk: a payload, a step count that closes a step, or a keep-alive.
@@ -231,7 +226,9 @@ impl HttpOutputEndpointInner {
             sender.try_send((Buffer::new(seq_number, Bytes::from(json_buf)), ack_sender))
         }) && let Some(ack_receiver) = ack_receiver
         {
-            self.wait_for_ack(ack_receiver, seq_number);
+            // Panic safety: `block_on` panics inside a tokio async context.  This
+            // runs on the output thread (`output_thread_func`), which is not one.
+            TOKIO.block_on(self.wait_for_ack(ack_receiver, seq_number));
         }
 
         Ok(())
@@ -429,66 +426,61 @@ however the HTTP transport does not support this representation.",
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::mpsc as std_mpsc, thread};
+    use crate::test::wait;
+    use futures::FutureExt;
+    use std::{pin::pin, thread};
 
-    /// `backpressure` mode must stop waiting for the client once the pipeline
-    /// tears down.
-    ///
-    /// `push_buffer` runs on the controller's output thread, which is a DBSP
-    /// aux thread that `RuntimeHandle::kill` joins, and the ack arrives only
-    /// after the client reads the chunk.  Nothing drains the channel here,
-    /// which is what a client that stopped reading looks like from this side.
+    fn endpoint(backpressure: bool, shutdown: CancellationToken) -> HttpOutputEndpoint {
+        HttpOutputEndpoint::new(
+            "test_endpoint",
+            HttpOutputFormat::Json,
+            backpressure,
+            shutdown,
+            Arc::default(),
+        )
+    }
+
+    /// The wait for a client that does not read ends with the pipeline, and not before.
+    #[test]
+    fn only_a_shutdown_ends_the_wait_for_a_stalled_client() {
+        let shutdown = CancellationToken::new();
+        let endpoint = endpoint(true, shutdown.clone());
+        let (_ack, ack_receiver) = oneshot::channel();
+        let mut wait = pin!(endpoint.inner.wait_for_ack(ack_receiver, 0));
+        assert!(wait.as_mut().now_or_never().is_none());
+        shutdown.cancel();
+        assert!(wait.now_or_never().is_some());
+    }
+
+    /// In `backpressure` mode a push waits for the client to receive its chunk, and a shutdown
+    /// releases it without an error.
     #[test]
     fn a_shutdown_releases_a_backpressure_wait() {
         let shutdown = CancellationToken::new();
-        let endpoint = HttpOutputEndpoint::new(
-            "test_endpoint",
-            HttpOutputFormat::Json,
-            true,
-            shutdown.clone(),
-            Arc::default(),
-        );
-
-        // Held so that `try_send` succeeds, never read so that no chunk is
-        // ever acked.
-        let _receiver = HttpOutputEndpoint::connect(&endpoint);
-
-        // Push from a thread of its own, so that a regression fails this test
-        // rather than hanging the whole run.
-        let (pushed, push_returned) = std_mpsc::channel();
-        let mut pushing_endpoint = endpoint.clone();
-        let pusher = thread::spawn(move || {
-            let result = pushing_endpoint.push_buffer(br#"[{"insert": {"id": 1}}]"#);
-            let _ = pushed.send(result.is_ok());
+        let mut endpoint = endpoint(true, shutdown.clone());
+        let mut chunks = HttpOutputEndpoint::connect(&endpoint);
+        let pusher = thread::spawn({
+            let shutdown = shutdown.clone();
+            move || {
+                endpoint
+                    .push_buffer(br#"[{"insert": {"id": 1}}]"#)
+                    .expect("the chunk stays queued");
+                assert!(shutdown.is_cancelled(), "the push did not wait for the ack");
+            }
         });
 
-        assert!(
-            push_returned
-                .recv_timeout(Duration::from_millis(500))
-                .is_err(),
-            "`backpressure` mode must wait for the client to receive the chunk"
-        );
-
+        let (_chunk, ack) = chunks.blocking_recv().unwrap();
+        // Held, and never sent.
+        let _ack = ack.expect("a push in `backpressure` mode asks for an ack");
         shutdown.cancel();
-        assert!(
-            push_returned
-                .recv_timeout(Duration::from_secs(30))
-                .expect("a shutdown must release the wait for the client"),
-            "abandoning the wait must not report an error: the chunk stays queued"
-        );
+        wait("a shutdown to release the push", || pusher.is_finished()).unwrap();
         pusher.join().unwrap();
     }
 
     /// Output that is not JSON stays out of the log lines at `info` and above.
     #[test]
     fn invalid_json_is_logged_at_debug_only() {
-        let mut endpoint = HttpOutputEndpoint::new(
-            "test_endpoint",
-            HttpOutputFormat::Json,
-            false,
-            CancellationToken::new(),
-            Arc::default(),
-        );
+        let mut endpoint = endpoint(false, CancellationToken::new());
         let log = crate::test::log_capture::Log::default();
         let _guard = log.set_default();
         assert!(endpoint.push_buffer(b"[{\"secret\": 42").is_err());

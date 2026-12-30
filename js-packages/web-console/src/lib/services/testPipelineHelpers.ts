@@ -59,14 +59,23 @@ export function configureTestClient() {
 }
 
 /**
- * Poll `getPipelineThumb` until `predicate` returns true or `timeoutMs` elapses.
+ * A name that no other test run uses.
+ */
+export const uniquePipelineName = (prefix: string) => `${prefix}-${crypto.randomUUID().slice(0, 8)}`
+
+/**
+ * The limit of each wait for a pipeline. It covers the first compilation in a fresh image.
+ */
+export const PIPELINE_WAIT_TIMEOUT_MS = 600_000
+
+/**
+ * Poll `getPipelineThumb` until `predicate` returns true.
  */
 export async function waitForPipeline(
   pipelineName: string,
-  predicate: (pipeline: PipelineThumb) => boolean | Promise<boolean>,
-  timeoutMs = 120_000
+  predicate: (pipeline: PipelineThumb) => boolean | Promise<boolean>
 ) {
-  const deadline = Date.now() + timeoutMs
+  const deadline = Date.now() + PIPELINE_WAIT_TIMEOUT_MS
   while (Date.now() < deadline) {
     const thumb = await getPipelineThumb(pipelineName)
     if (await predicate(thumb)) {
@@ -76,7 +85,7 @@ export async function waitForPipeline(
   }
   const { status } = await getPipelineThumb(pipelineName)
   throw new Error(
-    `waitForPipelineStatus timed out for "${pipelineName}". status=${JSON.stringify(status)}`
+    `waitForPipeline timed out for "${pipelineName}". status=${JSON.stringify(status)}`
   )
 }
 
@@ -84,46 +93,40 @@ export async function waitForPipeline(
  * Wait for a pipeline's SQL/Rust compilation to finish successfully.
  * Throws on compilation errors.
  */
-export async function waitForCompilation(pipelineName: string, timeoutMs = 600_000) {
-  await waitForPipeline(
-    pipelineName,
-    ({ status }) => {
-      const programStatus = programStatusOf(status)
-      if (
-        programStatus === 'SqlError' ||
-        programStatus === 'RustError' ||
-        programStatus === 'SystemError'
-      ) {
-        throw new Error(`Compilation failed for "${pipelineName}": ${programStatus}`)
-      }
-      return programStatus === 'Success'
-    },
-    timeoutMs
-  )
+export async function waitForCompilation(pipelineName: string) {
+  await waitForPipeline(pipelineName, ({ status }) => {
+    const programStatus = programStatusOf(status)
+    if (
+      programStatus === 'SqlError' ||
+      programStatus === 'RustError' ||
+      programStatus === 'SystemError'
+    ) {
+      throw new Error(`Compilation failed for "${pipelineName}": ${programStatus}`)
+    }
+    return programStatus === 'Success'
+  })
 }
 
 /**
  * Start a pipeline and wait until it reaches the Running state.
  * Automatically handles the AwaitingApproval → approve_changes transition.
  */
-export async function startPipelineAndWaitForRunning(pipelineName: string, timeoutMs = 60_000) {
+export async function startPipelineAndWaitForRunning(pipelineName: string) {
   await postPipelineAction(pipelineName, 'start')
-  await waitForPipeline(
-    pipelineName,
-    async ({ status }) => {
-      if (status === 'AwaitingApproval') {
-        await postPipelineAction(pipelineName, 'approve_changes').catch(() => {})
-      }
-      return status === 'Running'
-    },
-    timeoutMs
-  )
+  await waitForPipeline(pipelineName, async ({ status, deploymentError }) => {
+    if (deploymentError) {
+      throw new Error(`"${pipelineName}" failed to start: ${deploymentError.message}`)
+    }
+    if (status === 'AwaitingApproval') {
+      await postPipelineAction(pipelineName, 'approve_changes').catch(() => {})
+    }
+    return status === 'Running'
+  })
 }
 
-const CLEANUP_STEP_TIMEOUT_MS = 20_000
-
 /**
- * Kill a pipeline and wait until it reaches the Stopped state.
+ * Kill a pipeline, or cancel its scheduled start, and wait until it is stopped. Its program may
+ * still compile then.
  */
 export async function killPipelineAndWaitForStopped(pipelineName: string) {
   try {
@@ -131,32 +134,30 @@ export async function killPipelineAndWaitForStopped(pipelineName: string) {
   } catch {
     // Ignore if already stopped
   }
-  await waitForPipeline(pipelineName, ({ status }) => status === 'Stopped', CLEANUP_STEP_TIMEOUT_MS)
+  await waitForPipeline(pipelineName, (p) => p.deploymentResourcesStatus === 'Stopped')
 }
 
 export const clearAndDeletePipeline = async (pipelineName: string) => {
   await postPipelineAction(pipelineName, 'clear')
-  await waitForPipeline(pipelineName, (p) => p.storageStatus === 'Cleared', CLEANUP_STEP_TIMEOUT_MS)
+  await waitForPipeline(pipelineName, (p) => p.storageStatus === 'Cleared')
   await deletePipeline(pipelineName)
 }
 
+/** `pipelineManager.ts` throws each API error as the `cause` of an `Error`. */
+const isUnknownPipeline = (e: unknown) =>
+  (e as { cause?: { error_code?: string } }).cause?.error_code === 'UnknownPipelineName'
+
 /**
  * Fully clean up a pipeline: kill → wait for stopped → clear → wait for cleared → delete.
- * Ignores errors at every step.
+ * Logs an error instead of throwing it, except that the pipeline is unknown.
  */
 export async function cleanupPipeline(pipelineName: string) {
   try {
     await killPipelineAndWaitForStopped(pipelineName)
-  } catch (e) {
-    if ((e as any).error_code !== 'UnknownPipelineName') {
-      console.warn(`cleanupPipeline: kill failed for "${pipelineName}":`, e)
-    }
-  }
-  try {
     await clearAndDeletePipeline(pipelineName)
   } catch (e) {
-    if ((e as any).error_code !== 'UnknownPipelineName') {
-      console.warn(`cleanupPipeline: clear/delete failed for "${pipelineName}":`, e)
+    if (!isUnknownPipeline(e)) {
+      console.warn(`cleanupPipeline failed for "${pipelineName}":`, e)
     }
   }
 }

@@ -1,6 +1,6 @@
 """Build a column-mapped Delta table with a nested struct column via PySpark.
 
-``tests.utils.ensure_delta_spark_fixture`` runs this as a subprocess
+``tests.delta_spark`` runs this as a subprocess
 (``uv run --with "delta-spark>=4.2,<5" python column_mapping_nested.py <dir>``).
 With ``delta.columnMapping.mode = 'name'`` every field is stored on disk under a
 physical name (``col-<uuid>``), including the nested ``after`` struct's children.

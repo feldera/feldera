@@ -4,35 +4,20 @@
  * edits the code.
  */
 import { expect, test } from '@playwright/test'
+import { getExtendedPipeline, putPipeline } from '#lib/services/pipelineManager.ts'
 import {
-  getExtendedPipeline,
-  postPipelineAction,
-  putPipeline
-} from '#lib/services/pipelineManager.ts'
-import {
-  clearAndDeletePipeline,
+  cleanupPipeline,
   TEST_COMPILATION_PROFILE,
+  uniquePipelineName,
   waitForPipeline
 } from '#lib/services/testPipelineHelpers.ts'
 
-const PIPELINE_NAME = `test-start-unsaved-${Date.now()}`
+const PIPELINE_NAME = uniquePipelineName('test-start-unsaved')
 const FIXED_SQL = 'create view v as select 1'
 
 test.describe('Start with unsaved changes', () => {
-  test.setTimeout(180_000)
-
   test.afterAll(async () => {
-    // `cleanupPipeline` waits for the status Stopped, which a compiling pipeline does not
-    // show. This hook waits for the deployment status instead.
-    await postPipelineAction(PIPELINE_NAME, 'kill').catch(() => {})
-    await expect
-      .poll(async () => {
-        const { deploymentStatus, deploymentDesiredStatus } =
-          await getExtendedPipeline(PIPELINE_NAME)
-        return [deploymentStatus, deploymentDesiredStatus]
-      })
-      .toEqual(['Stopped', 'Stopped'])
-    await clearAndDeletePipeline(PIPELINE_NAME)
+    await cleanupPipeline(PIPELINE_NAME)
   })
 
   test('a fix to a program with errors enables Start, and Start saves it', async ({ page }) => {

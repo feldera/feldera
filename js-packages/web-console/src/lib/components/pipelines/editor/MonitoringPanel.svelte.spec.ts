@@ -35,9 +35,7 @@ vi.mock('$app/state', () => ({
 }))
 
 // --- Mock the pipeline manager's log-stream fetch ----------------------------
-// Each call returns a fresh ReadableStream that emits all 1 000 lines as a single
-// chunk and closes — exactly the shape the production code expects (it consumes
-// the stream via `parseCancellable` and `SplitNewlineTransformStream`).
+// `serveLogs` sets the stream that each call returns.
 
 type FakeLogsStream = {
   response: Response
@@ -65,28 +63,49 @@ import MonitoringPanel from './MonitoringPanel.svelte'
 
 // --- Fixtures ----------------------------------------------------------------
 
-const LOG_TEXT = Array.from({ length: 1000 }, (_, i) => `${i + 1}\n`).join('')
-const encoder = new TextEncoder()
+const LOG_LINES = Array.from({ length: 1000 }, (_, i) => `${i + 1}`)
+const EPOCH = '0199c3f1-2d0a-7e84-b711-6f2c9a1d4e08'
 
-// The response headers report where the server picked us up, which is what TabLogs reads
-// to decide whether to keep or clear the rows already on screen. These describe a first
-// connection: the start of the stream, with nothing lost along the way.
-const buildFakeLogsStream = (): FakeLogsStream => ({
-  response: new Response(null, {
-    headers: {
-      'feldera-logs-epoch': '0199c3f1-2d0a-7e84-b711-6f2c9a1d4e08',
-      'feldera-logs-seq': '0',
-      'feldera-logs-gap': '0'
+const encoder = new TextEncoder()
+const encodeLines = (lines: string[]) => encoder.encode(lines.map((line) => `${line}\n`).join(''))
+
+/** Where the server picked up the log. The default is the start of the log, with nothing lost. */
+type LogPosition = { epoch?: string; seq?: number; gap?: number }
+
+/**
+ * A log stream that delivers `lines` and then stays open, because the viewer connects again some
+ * seconds after a stream closes. TabLogs reads the position from the headers to decide whether to
+ * keep or clear the rows already on screen. An older server reports no position.
+ */
+const openLogsStream = (lines: string[], position: LogPosition | 'no position' = {}) => {
+  let controller!: ReadableStreamDefaultController<Uint8Array>
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c
+      c.enqueue(encodeLines(lines))
     }
-  }),
-  stream: new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(encoder.encode(LOG_TEXT))
-      controller.close()
-    }
-  }),
-  cancel: () => {}
-})
+  })
+  const headers: Record<string, string> = {}
+  if (position !== 'no position') {
+    headers['feldera-logs-epoch'] = position.epoch ?? EPOCH
+    headers['feldera-logs-seq'] = String(position.seq ?? 0)
+    headers['feldera-logs-gap'] = String(position.gap ?? 0)
+  }
+  const handle: FakeLogsStream = {
+    response: new Response(null, { headers }),
+    stream,
+    cancel: () => {}
+  }
+  return {
+    handle,
+    push: (more: string[]) => controller.enqueue(encodeLines(more)),
+    close: () => controller.close()
+  }
+}
+
+/** Each connection from now on gets a new stream with these lines. */
+const serveLogs = (...args: Parameters<typeof openLogsStream>) =>
+  pipelineLogsStreamMock.mockImplementation(async () => openLogsStream(...args).handle)
 
 // `streams` inside TabLogs is module-level and keyed by pipeline name. A unique
 // name per test avoids state leaking from one render into the next.
@@ -117,14 +136,11 @@ const HIDDEN_TABS = [
   'Health'
 ]
 
-const ROW_MOUNT_TIMEOUT_MS = 2000
-
 let mounted: { unmount: () => Promise<void> } | undefined
 let mountTarget: HTMLDivElement | undefined
 
-async function mountLogsTab() {
-  pipelineLogsStreamMock.mockImplementation(async () => buildFakeLogsStream())
-
+/** Mounts the Logs tab. A second mount for the same pipeline reuses its stream state. */
+function mountLogsTabFor(pipelineName: string) {
   // MonitoringPanel's elements size themselves to their parent (TailwindCSS `h-full`, i.e.
   // height: 100%); without a sized ancestor the LogList's scroll container collapses to
   // clientHeight=0 and virtua never mounts any rows. A flex column of fixed height gives the
@@ -136,29 +152,33 @@ async function mountLogsTab() {
   mounted = render(MonitoringPanel, {
     target: mountTarget,
     props: {
-      pipeline: pipelineProp(nextPipelineName()),
+      pipeline: pipelineProp(pipelineName),
       metrics: metricsProp(),
       deleted: false,
       hiddenTabs: HIDDEN_TABS,
       currentTab: 'Logs'
     }
   } as any)
+}
 
-  // Wait until the first log row has been mounted by the virtualiser — proves the
-  // streaming pipeline parsed → pushed → rendered the lines we enqueued.
-  await expect
-    .poll(() => document.querySelector('[data-rowindex]'), { timeout: ROW_MOUNT_TIMEOUT_MS })
-    .toBeTruthy()
+async function unmountLogsTab() {
+  await mounted?.unmount()
+  mounted = undefined
+  mountTarget?.remove()
+  mountTarget = undefined
+}
+
+/** Mounts the Logs tab of a new pipeline with 1 000 log lines, and waits for the first row. */
+async function mountLogsTab() {
+  serveLogs(LOG_LINES)
+  mountLogsTabFor(nextPipelineName())
+  await expectRowMounted(0)
 }
 
 // data-rowindex on each line is its position in the rows array (zero-based).
 // Line "N" is at row-index N-1.
 async function expectRowMounted(rowIndex: number) {
-  await expect
-    .poll(() => document.querySelector(`[data-rowindex="${rowIndex}"]`), {
-      timeout: ROW_MOUNT_TIMEOUT_MS
-    })
-    .toBeTruthy()
+  await expect.poll(() => document.querySelector(`[data-rowindex="${rowIndex}"]`)).toBeTruthy()
 }
 
 // The search field is always shown above the logs; wait for it to appear.
@@ -170,10 +190,7 @@ async function openSearch() {
 
 describe('MonitoringPanel — log-search wiring', () => {
   afterEach(async () => {
-    await mounted?.unmount()
-    mounted = undefined
-    mountTarget?.remove()
-    mountTarget = undefined
+    await unmountLogsTab()
     vi.clearAllMocks()
   })
 
@@ -232,9 +249,7 @@ describe('MonitoringPanel — log-search wiring', () => {
     await userEvent.keyboard('{Enter}')
     await expectRowMounted(41)
     // The match is painted via the CSS Custom Highlight API under LogList's fixed name.
-    await expect
-      .poll(() => CSS.highlights.has('feldera-log-list-search'), { timeout: ROW_MOUNT_TIMEOUT_MS })
-      .toBe(true)
+    await expect.poll(() => CSS.highlights.has('feldera-log-list-search')).toBe(true)
 
     await userEvent.keyboard('{Escape}')
     await expect.element(page.getByPlaceholder('Search logs')).toHaveValue('')
@@ -346,7 +361,7 @@ async function mountGatingPanel(opts: {
   currentTab?: 'Ad-Hoc Queries'
 }) {
   roleState.current = opts.role
-  pipelineLogsStreamMock.mockImplementation(async () => buildFakeLogsStream())
+  serveLogs(LOG_LINES)
 
   const name = nextPipelineName()
 
@@ -380,10 +395,7 @@ const tabTexts = () =>
 
 describe('MonitoringPanel — exec:pipeline_data tab gating', () => {
   afterEach(async () => {
-    await mounted?.unmount()
-    mounted = undefined
-    mountTarget?.remove()
-    mountTarget = undefined
+    await unmountLogsTab()
     localStorage.clear()
     roleState.current = 'write'
     vi.clearAllMocks()
@@ -426,10 +438,7 @@ describe('MonitoringPanel — exec:pipeline_data tab gating', () => {
 
 describe('MonitoringPanel — tab opened with a pipeline', () => {
   afterEach(async () => {
-    await mounted?.unmount()
-    mounted = undefined
-    mountTarget?.remove()
-    mountTarget = undefined
+    await unmountLogsTab()
     localStorage.clear()
     roleState.current = 'write'
     vi.clearAllMocks()
@@ -491,101 +500,6 @@ describe('MonitoringPanel — tab opened with a pipeline', () => {
 
 // --- Log stream resume --------------------------------------------------------
 
-const EPOCH = '0199c3f1-2d0a-7e84-b711-6f2c9a1d4e08'
-
-/**
- * A log stream that supports resuming: the position in the headers, the lines in the body.
- * The body holds log lines and nothing else, which is what lets the viewer take its next
- * position by counting what it received.
- */
-const buildCursorLogsStream = (
-  position: { epoch: string; seq: number; gap: number },
-  lines: string[]
-): FakeLogsStream => ({
-  response: new Response(null, {
-    headers: {
-      'feldera-logs-epoch': position.epoch,
-      'feldera-logs-seq': String(position.seq),
-      'feldera-logs-gap': String(position.gap)
-    }
-  }),
-  stream: new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(encoder.encode(lines.map((l) => `${l}\n`).join('')))
-      controller.close()
-    }
-  }),
-  cancel: () => {}
-})
-
-/**
- * A log stream that stays open after its first lines, so a test can have two connections to
- * one pipeline at once. `push` sends more lines on the open stream.
- */
-const buildLiveLogsStream = (
-  position: { epoch: string; seq: number; gap: number },
-  lines: string[]
-): { handle: FakeLogsStream; push: (lines: string[]) => void } => {
-  const encodeLines = (ls: string[]) => encoder.encode(ls.map((l) => `${l}\n`).join(''))
-  let controller!: ReadableStreamDefaultController<Uint8Array>
-  return {
-    handle: {
-      response: new Response(null, {
-        headers: {
-          'feldera-logs-epoch': position.epoch,
-          'feldera-logs-seq': String(position.seq),
-          'feldera-logs-gap': String(position.gap)
-        }
-      }),
-      stream: new ReadableStream<Uint8Array>({
-        start(c) {
-          controller = c
-          c.enqueue(encodeLines(lines))
-        }
-      }),
-      cancel: () => {}
-    },
-    push: (more: string[]) => controller.enqueue(encodeLines(more))
-  }
-}
-
-/** A log stream from an older server: no position headers, just the lines. */
-const buildPlainLogsStream = (lines: string[]): FakeLogsStream => ({
-  response: new Response(null, { headers: { 'content-type': 'text/plain' } }),
-  stream: new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(encoder.encode(lines.map((l) => `${l}\n`).join('')))
-      controller.close()
-    }
-  }),
-  cancel: () => {}
-})
-
-/** Mounts the Logs tab for a specific pipeline, so a remount reuses its stream state. */
-async function mountLogsTabFor(name: string) {
-  mountTarget = document.createElement('div')
-  mountTarget.style.cssText = 'height: 800px; width: 1200px; display: flex; flex-direction: column;'
-  document.body.appendChild(mountTarget)
-
-  mounted = render(MonitoringPanel, {
-    target: mountTarget,
-    props: {
-      pipeline: pipelineProp(name),
-      metrics: metricsProp(),
-      deleted: false,
-      hiddenTabs: HIDDEN_TABS,
-      currentTab: 'Logs'
-    }
-  } as any)
-}
-
-async function unmountLogsTab() {
-  await mounted?.unmount()
-  mounted = undefined
-  mountTarget?.remove()
-  mountTarget = undefined
-}
-
 /** The `cursor` argument of the nth call to the log stream endpoint. */
 const cursorOfCall = (n: number) => pipelineLogsStreamMock.mock.calls[n]?.[1]
 
@@ -598,8 +512,7 @@ const rowText = (index: number) =>
  * connection delivers something. That delay is deliberate, so the view does not go blank
  * while a reconnect is in flight.
  */
-const expectRowText = (index: number, text: string) =>
-  expect.poll(() => rowText(index), { timeout: ROW_MOUNT_TIMEOUT_MS }).toBe(text)
+const expectRowText = (index: number, text: string) => expect.poll(() => rowText(index)).toBe(text)
 
 /**
  * TabLogs keeps its streams in module state keyed by pipeline name, so they outlive the
@@ -614,20 +527,16 @@ describe('MonitoringPanel — log stream resume', () => {
 
   it('asks to resume from where the previous connection stopped', async () => {
     const name = nextPipelineName()
-    pipelineLogsStreamMock.mockImplementation(async () =>
-      buildCursorLogsStream({ epoch: EPOCH, seq: 0, gap: 0 }, ['one', 'two', 'three'])
-    )
-    await mountLogsTabFor(name)
+    serveLogs(['one', 'two', 'three'])
+    mountLogsTabFor(name)
     await expectRowMounted(2)
     // Nothing has been read yet, so there is no position to send. The empty cursor is
     // still what asks the server to report where it picked us up.
     expect(cursorOfCall(0)).toBe('')
 
     await unmountLogsTab()
-    pipelineLogsStreamMock.mockImplementation(async () =>
-      buildCursorLogsStream({ epoch: EPOCH, seq: 3, gap: 0 }, ['four'])
-    )
-    await mountLogsTabFor(name)
+    serveLogs(['four'], { seq: 3 })
+    mountLogsTabFor(name)
     await expectRowMounted(3)
 
     // Three lines arrived, so we ask to carry on from three. Everything in the body is a
@@ -640,21 +549,15 @@ describe('MonitoringPanel — log stream resume', () => {
 
   it('starts over when the server restarted its log buffer', async () => {
     const name = nextPipelineName()
-    pipelineLogsStreamMock.mockImplementation(async () =>
-      buildCursorLogsStream({ epoch: EPOCH, seq: 0, gap: 0 }, ['one', 'two'])
-    )
-    await mountLogsTabFor(name)
+    serveLogs(['one', 'two'])
+    mountLogsTabFor(name)
     await expectRowMounted(1)
 
     await unmountLogsTab()
     // A new epoch means the counts refer to different lines. Keeping the old rows would
     // show two unrelated stretches of log as though they ran together.
-    pipelineLogsStreamMock.mockImplementation(async () =>
-      buildCursorLogsStream({ epoch: '0199d000-0000-7000-8000-000000000000', seq: 0, gap: 0 }, [
-        'fresh'
-      ])
-    )
-    await mountLogsTabFor(name)
+    serveLogs(['fresh'], { epoch: '0199d000-0000-7000-8000-000000000000' })
+    mountLogsTabFor(name)
     await expectRowText(0, 'fresh')
 
     expect(document.querySelector('[data-rowindex="1"]')).toBeNull()
@@ -662,34 +565,28 @@ describe('MonitoringPanel — log stream resume', () => {
 
   it('reports discarded lines and starts over when the resume point is gone', async () => {
     const name = nextPipelineName()
-    pipelineLogsStreamMock.mockImplementation(async () =>
-      buildCursorLogsStream({ epoch: EPOCH, seq: 0, gap: 0 }, ['one', 'two'])
-    )
-    await mountLogsTabFor(name)
+    serveLogs(['one', 'two'])
+    mountLogsTabFor(name)
     await expectRowMounted(1)
 
     await unmountLogsTab()
-    pipelineLogsStreamMock.mockImplementation(async () =>
-      buildCursorLogsStream({ epoch: EPOCH, seq: 900, gap: 898 }, ['late'])
-    )
-    await mountLogsTabFor(name)
+    serveLogs(['late'], { seq: 900, gap: 898 })
+    mountLogsTabFor(name)
     await expectRowText(0, 'late')
 
     // The server reports this in a header rather than as a log line, so the console has
     // to show it. The rows were cleared, so the count is every line before the first one
     // now on screen (`seq`), not only the 898 lost since the cursor we presented (`gap`).
     await expect
-      .poll(() => document.body.textContent, { timeout: ROW_MOUNT_TIMEOUT_MS })
+      .poll(() => document.body.textContent)
       .toContain('900 earlier log lines are no longer available')
     expect(document.body.textContent).not.toContain('898')
   })
 
   it('starts over after the server rejects the cursor', async () => {
     const name = nextPipelineName()
-    pipelineLogsStreamMock.mockImplementation(async () =>
-      buildCursorLogsStream({ epoch: EPOCH, seq: 0, gap: 0 }, ['one', 'two'])
-    )
-    await mountLogsTabFor(name)
+    serveLogs(['one', 'two'])
+    mountLogsTabFor(name)
     await expectRowMounted(1)
 
     // The server refuses the cursor. Keeping it would send the same rejected value on
@@ -707,16 +604,12 @@ describe('MonitoringPanel — log stream resume', () => {
           }
         }) as unknown as FakeLogsStream
     )
-    await mountLogsTabFor(name)
-    await expect
-      .poll(() => document.body.textContent, { timeout: ROW_MOUNT_TIMEOUT_MS })
-      .toContain('Invalid log cursor')
+    mountLogsTabFor(name)
+    await expect.poll(() => document.body.textContent).toContain('Invalid log cursor')
 
     await unmountLogsTab()
-    pipelineLogsStreamMock.mockImplementation(async () =>
-      buildCursorLogsStream({ epoch: EPOCH, seq: 0, gap: 0 }, ['fresh'])
-    )
-    await mountLogsTabFor(name)
+    serveLogs(['fresh'])
+    mountLogsTabFor(name)
     await expectRowText(0, 'fresh')
 
     expect(cursorOfCall(1)).toBe(`${EPOCH}:2`)
@@ -725,20 +618,16 @@ describe('MonitoringPanel — log stream resume', () => {
 
   it('reports a connection error beside the log rather than inside it', async () => {
     const name = nextPipelineName()
-    pipelineLogsStreamMock.mockImplementation(async () =>
-      buildCursorLogsStream({ epoch: EPOCH, seq: 0, gap: 0 }, ['one', 'two'])
-    )
-    await mountLogsTabFor(name)
+    serveLogs(['one', 'two'])
+    mountLogsTabFor(name)
     await expectRowMounted(1)
 
     await unmountLogsTab()
     pipelineLogsStreamMock.mockImplementation(
       async () => new Error('Failed to fetch') as unknown as FakeLogsStream
     )
-    await mountLogsTabFor(name)
-    await expect
-      .poll(() => document.body.textContent, { timeout: ROW_MOUNT_TIMEOUT_MS })
-      .toContain('Failed to fetch')
+    mountLogsTabFor(name)
+    await expect.poll(() => document.body.textContent).toContain('Failed to fetch')
 
     // A resume that succeeds keeps the rows, so an error added as a row would sit in the
     // middle of the log for the rest of the session. The rows are the two lines received.
@@ -747,17 +636,20 @@ describe('MonitoringPanel — log stream resume', () => {
     expect(document.querySelector('[data-rowindex="2"]')).toBeNull()
 
     await unmountLogsTab()
-    pipelineLogsStreamMock.mockImplementation(async () =>
-      buildCursorLogsStream({ epoch: EPOCH, seq: 2, gap: 0 }, ['three'])
-    )
-    await mountLogsTabFor(name)
+    const resumed = openLogsStream(['three'], { seq: 2 })
+    pipelineLogsStreamMock.mockImplementation(async () => resumed.handle)
+    mountLogsTabFor(name)
     await expectRowText(2, 'three')
 
-    // The mock stream closes once it has delivered, so the banner returns. Only the latest
-    // connection error is held, and the one that has been superseded is not it.
-    await expect
-      .poll(() => document.body.textContent, { timeout: ROW_MOUNT_TIMEOUT_MS })
-      .toContain('Connection to logs stream lost')
+    // The stream closes, so the banner returns. Each retry finds a stream that closes too. Only
+    // the latest connection error is held, and the one that has been superseded is not it.
+    pipelineLogsStreamMock.mockImplementation(async () => {
+      const closing = openLogsStream([], { seq: 3 })
+      closing.close()
+      return closing.handle
+    })
+    resumed.close()
+    await expect.poll(() => document.body.textContent).toContain('Connection to logs stream lost')
     expect(document.body.textContent).not.toContain('Failed to fetch')
   })
 
@@ -769,24 +661,22 @@ describe('MonitoringPanel — log stream resume', () => {
     pipelineLogsStreamMock.mockImplementationOnce(
       () => new Promise<FakeLogsStream>((resolve) => (answerFirstConnection = resolve))
     )
-    await mountLogsTabFor(name)
+    mountLogsTabFor(name)
     await unmountLogsTab()
 
-    const live = buildLiveLogsStream({ epoch: EPOCH, seq: 0, gap: 0 }, ['one', 'two', 'three'])
+    const live = openLogsStream(['one', 'two', 'three'])
     pipelineLogsStreamMock.mockImplementation(async () => live.handle)
-    await mountLogsTabFor(name)
+    mountLogsTabFor(name)
     await expectRowText(2, 'three')
 
-    answerFirstConnection(buildLiveLogsStream({ epoch: EPOCH, seq: 0, gap: 0 }, ['stale']).handle)
+    answerFirstConnection(openLogsStream(['stale']).handle)
     // The rows belong to the open connection, so its next line goes after the first three.
     live.push(['four'])
     await expectRowText(3, 'four')
 
     await unmountLogsTab()
-    pipelineLogsStreamMock.mockImplementation(async () =>
-      buildCursorLogsStream({ epoch: EPOCH, seq: 4, gap: 0 }, ['five'])
-    )
-    await mountLogsTabFor(name)
+    serveLogs(['five'], { seq: 4 })
+    mountLogsTabFor(name)
     await expectRowText(4, 'five')
 
     // Four lines arrived, all on the open connection. Counting the replaced connection's
@@ -799,13 +689,13 @@ describe('MonitoringPanel — log stream resume', () => {
     const name = nextPipelineName()
     // An older server ignores the parameter and starts sending logs straight away, with no
     // headers saying where we are, so there is no cursor to keep.
-    pipelineLogsStreamMock.mockImplementation(async () => buildPlainLogsStream(['a', 'b']))
-    await mountLogsTabFor(name)
+    serveLogs(['a', 'b'], 'no position')
+    mountLogsTabFor(name)
     await expectRowText(0, 'a')
 
     await unmountLogsTab()
-    pipelineLogsStreamMock.mockImplementation(async () => buildPlainLogsStream(['c', 'd']))
-    await mountLogsTabFor(name)
+    serveLogs(['c', 'd'], 'no position')
+    mountLogsTabFor(name)
     await expectRowText(0, 'c')
 
     // With no position reported there is no cursor to send, and the new lines replace the

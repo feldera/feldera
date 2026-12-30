@@ -28,6 +28,7 @@ use std::{
 };
 use zip::{ZipWriter, write::SimpleFileOptions};
 
+pub(crate) mod clock;
 mod cpu;
 mod host;
 pub use cpu::{BlockingFor, CPUProfiler, ParkReason, ParkingFor, RuntimeIdle};
@@ -405,9 +406,12 @@ mod tests {
             operator_traits::{Operator, UnaryOperator},
         },
         operator::Generator,
+        typed_batch::OrdZSet,
         utils::Tup2,
     };
+    use clock::ScriptedClock;
     use feldera_types::size::ConfigSize;
+    use std::sync::{Arc, OnceLock};
 
     /// Runs a circuit that keeps an integral spine busy and returns its profile.
     ///
@@ -519,26 +523,121 @@ mod tests {
         );
     }
 
-    /// Workers that shard their input wait on each other, and the breakdown
-    /// tells that apart from waiting on the mergers.
-    #[test]
-    fn sharded_workers_wait_for_their_peers() {
-        let breakdowns = wait_breakdowns(&profile_of_a_spine_under_load(2, true, 100));
-        assert!(!breakdowns.is_empty());
+    /// Returns the total of a duration metric over all circuits of `worker`.
+    fn total_duration(worker: &WorkerProfile, metric: &MetricId) -> Duration {
+        worker
+            .attribute_profile(metric)
+            .into_values()
+            .map(|item| match item {
+                MetaItem::Duration(duration) => duration,
+                other => panic!("expected a duration, got {other:?}"),
+            })
+            .sum()
+    }
 
-        for (node_id, breakdown) in breakdowns {
+    /// Workers wait for a worker that is late with its part of an exchange, and
+    /// the breakdown tells that apart from waiting on the mergers.
+    #[test]
+    fn workers_wait_for_a_late_peer() {
+        const WORKERS: usize = 4;
+        const STEPS: usize = 8;
+        const DELAY: Duration = Duration::from_millis(5);
+
+        let clock = Arc::new(ScriptedClock::default());
+        let runtimes: Arc<[OnceLock<RuntimeIdle>; WORKERS]> = Arc::default();
+        let config = CircuitConfig::with_workers(WORKERS).with_thread_clock(clock.clone());
+        let (mut dbsp, ()) = Runtime::init_circuit(config, move |circuit| {
+            let worker = Runtime::worker_index();
+            runtimes[worker]
+                .set(current_runtime_idle().unwrap())
+                .unwrap();
+
+            // In each step, another worker is late: time passes in its source
+            // while its peers are parked.
+            let mut step = 0;
+            let source = circuit.add_source(Generator::new(move || {
+                if step % WORKERS == worker {
+                    let peers = runtimes
+                        .iter()
+                        .enumerate()
+                        .filter(|(peer, _)| *peer != worker)
+                        .map(|(_, idle)| idle.get().unwrap());
+                    clock.block_while_parked(DELAY, ParkReason::Peers, peers);
+                }
+                step += 1;
+                OrdZSet::from_keys((), (0..64u64).map(|key| Tup2(key, 1)).collect())
+            }));
+            source.shard().integrate().apply(|_| ());
+            Ok(())
+        })
+        .unwrap();
+        dbsp.enable_cpu_profiler().unwrap();
+        dbsp.start_transaction().unwrap();
+        for _ in 0..STEPS {
+            dbsp.step().unwrap();
+        }
+        dbsp.commit_transaction().unwrap();
+        let profile = dbsp.retrieve_profile().unwrap();
+        dbsp.kill().unwrap();
+
+        let least_wait = DELAY * (STEPS - STEPS / WORKERS) as u32;
+        for (node_id, breakdown) in wait_breakdowns(&profile) {
             assert!(
-                parked_under(&breakdown, ParkReason::Peers) > Duration::ZERO,
-                "circuit {node_id} never waited for its peers: {breakdown:?}"
+                parked_under(&breakdown, ParkReason::Peers) >= least_wait,
+                "circuit {node_id} did not wait for its peers: {breakdown:?}"
             );
+        }
+        for worker in &profile.worker_profiles {
+            assert!(total_duration(worker, &CIRCUIT_WAIT_TIME_SECONDS) >= least_wait);
         }
     }
 
-    /// An operator that hands the runtime nothing else to do while it sleeps.
-    ///
-    /// A worker's runtime has no timer, so the sleep happens on a plain thread
-    /// and the operator awaits word that it finished.
-    struct Sleeper;
+    /// The profile of a circuit reports its steps, its CPU time, and no wait if
+    /// there is nothing to wait for.
+    #[test]
+    fn a_circuit_that_never_waits_reports_no_wait() {
+        const STEPS: u32 = 20;
+
+        // The clock moves on between two readings, so that each park would add
+        // to the wait.
+        let (step, step_on_cpu) = (Duration::from_millis(10), Duration::from_millis(3));
+        let clock = Arc::new(ScriptedClock::ticking(step, step_on_cpu));
+        let config = CircuitConfig::with_workers(1).with_thread_clock(clock);
+        let (mut dbsp, ()) = Runtime::init_circuit(config, |circuit| {
+            let source = circuit.add_source(Generator::new(|| {
+                OrdZSet::from_keys((), (0..64u64).map(|key| Tup2(key, 1)).collect())
+            }));
+            source.shard().integrate().apply(|_| ());
+            Ok(())
+        })
+        .unwrap();
+        dbsp.enable_cpu_profiler().unwrap();
+        for _ in 0..STEPS {
+            dbsp.transaction().unwrap();
+        }
+        let profile = dbsp.retrieve_profile().unwrap();
+        dbsp.kill().unwrap();
+
+        let [worker] = &profile.worker_profiles[..] else {
+            panic!("one worker should have one profile");
+        };
+        let total = |metric| total_duration(worker, metric);
+        assert_eq!(total(&CIRCUIT_RUNTIME_SECONDS), step * STEPS);
+        assert_eq!(total(&CIRCUIT_CPU_TIME_SECONDS), step_on_cpu * STEPS);
+        assert_eq!(total(&CIRCUIT_WAIT_TIME_SECONDS), Duration::ZERO);
+        let nonblocking = worker.attribute_profile(&CIRCUIT_NONBLOCKING_PERCENT);
+        assert_eq!(
+            nonblocking.into_values().collect::<Vec<_>>(),
+            [MetaItem::Percent {
+                numerator: (step_on_cpu * STEPS).as_micros() as i64,
+                denominator: (step * STEPS).as_micros() as u64,
+            }]
+        );
+    }
+
+    /// An operator that hands the runtime nothing else to do while it waits for
+    /// another thread, which lets [`Sleeper::NAP`] pass.
+    struct Sleeper(Arc<ScriptedClock>);
 
     impl Sleeper {
         const NAP: Duration = Duration::from_millis(1);
@@ -560,8 +659,13 @@ mod tests {
     impl UnaryOperator<i32, i32> for Sleeper {
         async fn eval(&mut self, input: &i32) -> i32 {
             let (slept, wake) = tokio::sync::oneshot::channel();
+            let (clock, idle) = (self.0.clone(), current_runtime_idle().unwrap());
             std::thread::spawn(move || {
-                std::thread::sleep(Self::NAP);
+                clock.block_while_parked(
+                    Self::NAP,
+                    ParkReason::OperatorPending,
+                    std::iter::once(&idle),
+                );
                 let _ = slept.send(());
             });
             wake.await.unwrap();
@@ -575,9 +679,11 @@ mod tests {
     fn a_pending_operator_is_told_apart_from_an_idle_runtime() {
         const STEPS: u32 = 20;
 
-        let (mut dbsp, ()) = Runtime::init_circuit(CircuitConfig::with_workers(1), |circuit| {
+        let clock = Arc::new(ScriptedClock::default());
+        let config = CircuitConfig::with_workers(1).with_thread_clock(clock.clone());
+        let (mut dbsp, ()) = Runtime::init_circuit(config, move |circuit| {
             let source = circuit.add_source(Generator::new(|| 1i32));
-            circuit.add_unary_operator(Sleeper, &source);
+            circuit.add_unary_operator(Sleeper(clock), &source);
             Ok(())
         })
         .unwrap();
@@ -593,7 +699,7 @@ mod tests {
         for (node_id, breakdown) in breakdowns {
             assert!(
                 parked_under(&breakdown, ParkReason::OperatorPending) >= Sleeper::NAP * STEPS,
-                "circuit {node_id} did not charge the sleeps to the operator: {breakdown:?}"
+                "circuit {node_id} did not charge the naps to the operator: {breakdown:?}"
             );
         }
     }

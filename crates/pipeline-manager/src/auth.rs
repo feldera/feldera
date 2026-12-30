@@ -350,7 +350,7 @@ const FEDERATED_TOKEN_REJECTED: &str = "Federated token rejected: the token is i
 /// only this long, so the fetch does not show in the response time. Any client
 /// can already hold a connection for 5 s, the actix request timeout, so this
 /// adds no new load.
-const FEDERATED_REJECTION_FLOOR: Duration = Duration::from_secs(2);
+pub(crate) const FEDERATED_REJECTION_FLOOR: Duration = Duration::from_secs(2);
 
 /// Verify a JWT against the issuer named in its `iss` claim, then resolve
 /// the request to a tenant via a registered trust relationship.
@@ -395,9 +395,9 @@ async fn oidc_trust_auth(
 
     // All rejections after this point use the same reply and the same minimum
     // time. Thus a caller cannot find out if a tenant trusts `iss`.
-    let started = tokio::time::Instant::now();
+    let reject_at = tokio::time::Instant::now() + state.federated_rejection_floor;
     let rejected = async |req: ServiceRequest| {
-        tokio::time::sleep_until(started + FEDERATED_REJECTION_FLOOR).await;
+        tokio::time::sleep_until(reject_at).await;
         unauthorized(FEDERATED_TOKEN_REJECTED.to_string(), req)
     };
 
@@ -436,7 +436,7 @@ async fn oidc_trust_auth(
     // The fetch continues in its own task and fills the cache, so a login that
     // times out here can try again.
     let lookup = resolve_issuer_jwk(&state.issuer_jwk_cache, &iss, &kid, fetch, cooldown);
-    let jwk = match tokio::time::timeout_at(started + FEDERATED_REJECTION_FLOOR, lookup).await {
+    let jwk = match tokio::time::timeout_at(reject_at, lookup).await {
         Ok(Ok(k)) => k,
         Err(_) => {
             warn!("Federated JWKS fetch for issuer '{iss}' did not complete in time");
@@ -1997,17 +1997,18 @@ mod test {
     };
     use actix_web_httpauth::middleware::HttpAuthentication;
     use base64::Engine;
-    use jiff::Timestamp;
+    use feldera_test::completes;
     use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, encode};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-    use tokio::sync::{Mutex, RwLock, oneshot};
+    use tokio::sync::{Mutex, RwLock, Semaphore, mpsc, oneshot};
     use uuid::Uuid;
 
-    use super::{AuthError, AuthenticatedPrincipal};
+    use super::{AuthError, AuthenticatedPrincipal, FEDERATED_REJECTION_FLOOR};
     use crate::db::types::role::{MintableKeyRole, Role};
     use crate::oidc::fetch::OidcClients;
+    use crate::test_server::test_timeout;
     use crate::{
         api::main::ServerState,
         auth::{self, AuthConfiguration, AuthProvider, OidcClaim},
@@ -2053,27 +2054,48 @@ mod test {
         ));
     }
 
-    async fn setup(claim: OidcClaim) -> (String, DecodingKey) {
-        let rsa = PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
-        let mut header = Header::new(Algorithm::RS256);
-        header.kid = Some("rsa01".to_owned());
+    /// Times that every test run comes after or before.
+    const YEAR_2000: i64 = 946_684_800;
+    const YEAR_2100: i64 = 4_102_444_800;
 
-        let token_encoded = encode(
+    fn new_rsa_key() -> PrivateKey {
+        PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap()
+    }
+
+    /// The token with `claim` that `rsa` signs as the key `kid`.
+    fn signed_token(rsa: &PrivateKey, kid: &str, claim: &OidcClaim) -> String {
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(kid.to_string());
+        let pem = rsa.to_pkcs1_pem(LineEnding::LF).unwrap();
+        encode(
             &header,
-            &claim,
-            &EncodingKey::from_rsa_pem(rsa.to_pkcs1_pem(LineEnding::LF).unwrap().as_bytes())
-                .unwrap(),
+            claim,
+            &EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap(),
         )
-        .unwrap();
-        let decoding_key = DecodingKey::from_rsa_pem(
-            PublicKey::from(&rsa)
-                .to_public_key_pem(LineEnding::LF)
-                .unwrap()
-                .as_bytes(),
-        )
-        .unwrap();
-        let token = token_encoded.as_str();
-        (token.to_owned(), decoding_key)
+        .unwrap()
+    }
+
+    fn decoding_key(rsa: &PrivateKey) -> DecodingKey {
+        let pem = PublicKey::from(rsa)
+            .to_public_key_pem(LineEnding::LF)
+            .unwrap();
+        DecodingKey::from_rsa_pem(pem.as_bytes()).unwrap()
+    }
+
+    /// The `keys` of the JWKS document that publishes `rsa` as `rsa01`.
+    fn jwks_keys(rsa: &PrivateKey) -> serde_json::Value {
+        use rsa::traits::PublicKeyParts;
+
+        let b64 = |bytes: Vec<u8>| super::URL_SAFE_NO_PAD.encode(bytes);
+        serde_json::json!([{
+            "kty": "RSA", "alg": "RS256", "use": "sig", "kid": "rsa01",
+            "n": b64(rsa.n_bytes().into()), "e": b64(rsa.e_bytes().into()),
+        }])
+    }
+
+    async fn setup(claim: OidcClaim) -> (String, DecodingKey) {
+        let rsa = new_rsa_key();
+        (signed_token(&rsa, "rsa01", &claim), decoding_key(&rsa))
     }
 
     fn validation(aud: &str, iss: &str) -> Validation {
@@ -2085,35 +2107,8 @@ mod test {
     fn default_manager_test_config() -> ApiServerConfig {
         ApiServerConfig {
             auth_provider: crate::config::AuthProviderType::AwsCognito,
-            dev_mode: false,
-            dump_openapi: false,
-            allowed_origins: None,
             demos_dir: vec![],
-            telemetry: "".to_owned(),
-            conceptualhq: "".to_owned(),
-            product_fruits: "".to_owned(),
-            support_data_collection_frequency: 15,
-            support_data_retention: 3,
-            authorized_groups: vec![],
-            individual_tenant: true,
-            issuer_tenant: false,
-            auth_audience: "feldera-api".to_string(),
-            owners: vec![],
-            owner_trusts: crate::config::OwnerTrusts::default(),
-            allow_internal_tenant_trust_issuers: false,
-            default_role: Role::Read,
-            first_user_role: Role::Admin,
-            provision_on_login: true,
-            http_base_path: String::new(),
-            enable_pipeline_resize: false,
-            enable_storage_classes_allowlist: false,
-            storage_classes: vec![],
-            enable_volume_attributes_classes_allowlist: false,
-            volume_attributes_classes: vec![],
-            upper_limit_storage_megabyte: None,
-            upper_limit_memory_megabyte: None,
-            enable_storage_autoscaling: None,
-            max_json_body_bytes: 64 * 1024 * 1024,
+            ..ApiServerConfig::test_config()
         }
     }
 
@@ -2121,8 +2116,8 @@ mod test {
         OidcClaim {
             aud: None,
             client_id: Some("some-client".to_owned()),
-            exp: Timestamp::now().as_second() + 1000,
-            iat: Timestamp::now().as_second() + 1000,
+            exp: YEAR_2100,
+            iat: YEAR_2000,
             iss: "some-iss".to_owned(),
             sub: "some-sub".to_owned(),
             jti: Some("some-jti".to_owned()),
@@ -2182,27 +2177,29 @@ mod test {
             validation,
             "some-url",
             default_manager_test_config(),
+            FEDERATED_REJECTION_FLOOR,
         )
         .await;
         test::call_service(&app, req).await
     }
 
     /// The auth middleware over one route, with the login provider's JWKS at
-    /// `jwk_uri`, and its server state. The last value keeps the test database
-    /// alive.
+    /// `jwk_uri`, and its server state. `rejection_floor` is the time of every
+    /// federated rejection. The last value keeps the test database alive.
     async fn login_app(
         decoding_key: Option<DecodingKey>,
         api_key: Option<String>,
         validation: Validation,
         jwk_uri: &str,
         manager_config: ApiServerConfig,
+        rejection_floor: Duration,
     ) -> (
         impl actix_web::dev::Service<
             actix_http::Request,
             Response = ServiceResponse<EitherBody<BoxBody>>,
             Error = actix_web::Error,
         >,
-        actix_web::web::Data<ServerState>,
+        web::Data<ServerState>,
         impl Sized,
     ) {
         let client_id = validation
@@ -2226,31 +2223,6 @@ mod test {
         let closure = auth::auth_validator;
         let auth_middleware = HttpAuthentication::with_fn(closure);
 
-        let common_config = CommonConfig {
-            bind_address: "127.0.0.1".to_string(),
-            api_host: "127.0.0.1".to_string(),
-            api_port: 0,
-            compiler_host: "127.0.0.1".to_string(),
-            compiler_port: 8085,
-            sql_compilation_timeout_secs: 120,
-            runner_host: "127.0.0.1".to_string(),
-            runner_port: 8089,
-            platform_version: "v0".to_string(),
-            http_workers: 1,
-            unstable_features: None,
-            fips: false,
-            enable_https: false,
-            https_tls_cert_path: None,
-            https_tls_key_path: None,
-            private_ca_cert_path: None,
-            https_client_cert_path: None,
-            https_client_key_path: None,
-            require_client_certificates: false,
-            pipeline_monitor_events_retention: 720,
-            disable_cluster_monitor_resources: false,
-            allow_rust_udfs: true,
-        };
-
         let (conn, db_guard) = crate::db::test::setup_pg().await;
         if let Some(api_key) = api_key {
             let tenant_id = conn
@@ -2272,16 +2244,17 @@ mod test {
             .unwrap();
         }
         let db = Arc::new(conn);
-        let state = actix_web::web::Data::new(
-            ServerState::new(
-                common_config,
-                manager_config,
-                db,
-                Arc::new(RwLock::new(None)),
-            )
-            .await
-            .unwrap(),
-        );
+        let mut state = ServerState::new(
+            CommonConfig::test_config(),
+            manager_config,
+            db,
+            Arc::new(RwLock::new(None)),
+        )
+        .await
+        .unwrap();
+        state.oidc_clients = OidcClients::test_clients();
+        state.federated_rejection_floor = rejection_floor;
+        let state = web::Data::new(state);
         if let Some(decoding_key) = decoding_key {
             state.issuer_jwk_cache.lock().await.insert(
                 "some-iss",
@@ -2314,7 +2287,7 @@ mod test {
         ensure_default_crypto_provider();
         // Fail URL parsing without depending on whether localhost serves HTTP.
         let url = "http://[invalid".to_owned();
-        let res = fetch_jwk_oidc_keys(&url, &OidcClients::new(&[]).unwrap()).await;
+        let res = fetch_jwk_oidc_keys(&url, &OidcClients::test_clients()).await;
         assert!(matches!(res.err().unwrap(), AuthError::JwkFetch(_)));
     }
 
@@ -2380,47 +2353,67 @@ mod test {
         assert_eq!(200, res.status());
     }
 
-    /// A JWKS endpoint at the returned URL. It signals the first request, and
-    /// answers each with `body` only after the release fires.
-    async fn held_jwks_server(
-        body: &'static str,
-    ) -> (String, oneshot::Receiver<()>, oneshot::Sender<()>) {
-        use futures_util::FutureExt;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    /// An issuer that answers a request only when the test permits it.
+    struct HeldIssuer {
+        url: String,
+        /// Gets a message for each request.
+        requests: mpsc::UnboundedReceiver<()>,
+        /// Each permit answers one request.
+        answers: Arc<Semaphore>,
+    }
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/jwks", listener.local_addr().unwrap());
-        let (started_tx, started_rx) = oneshot::channel();
-        let (release_tx, release_rx) = oneshot::channel::<()>();
-        let release = release_rx.shared();
-        tokio::spawn(async move {
-            let mut started = Some(started_tx);
-            loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                if let Some(started) = started.take() {
-                    let _ = started.send(());
+    impl HeldIssuer {
+        /// Starts an issuer that publishes `keys`. Its discovery document is also its JWKS
+        /// document.
+        async fn start(keys: serde_json::Value) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let document = serde_json::json!({ "jwks_uri": format!("{url}/jwks"), "keys": keys });
+            let document = document.to_string();
+            let response = Arc::new(format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{document}",
+                document.len()
+            ));
+            let (request, requests) = mpsc::unbounded_channel();
+            let answers = Arc::new(Semaphore::new(0));
+            let permits = answers.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let (request, permits) = (request.clone(), permits.clone());
+                    let response = response.clone();
+                    tokio::spawn(async move {
+                        let _ = socket.read(&mut [0; 4096]).await;
+                        let _ = request.send(());
+                        permits.acquire().await.unwrap().forget();
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    });
                 }
-                let release = release.clone();
-                tokio::spawn(async move {
-                    let _ = socket.read(&mut [0; 4096]).await;
-                    let _ = release.await;
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
-                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = socket.write_all(response.as_bytes()).await;
-                });
+            });
+            Self {
+                url,
+                requests,
+                answers,
             }
-        });
-        (url, started_rx, release_tx)
+        }
+
+        /// Waits for the next request.
+        async fn request(&mut self) {
+            completes("a request to the issuer", self.requests.recv())
+                .await
+                .unwrap();
+        }
     }
 
     /// An unverified token picks the `kid`. On the login path, its JWKS fetch
     /// must not block a valid login whose key is cached.
     #[tokio::test]
     async fn an_unknown_login_kid_does_not_block_a_valid_login() {
-        let (jwk_uri, fetching, release) = held_jwks_server(r#"{"keys":[]}"#).await;
+        let mut provider = HeldIssuer::start(serde_json::json!([])).await;
+        let jwk_uri = format!("{}/jwks", provider.url);
         let (token, decoding_key) = setup(default_claim()).await;
         let validation = validation("some-client", "some-iss");
         let (app, _, _db) = login_app(
@@ -2429,6 +2422,7 @@ mod test {
             validation,
             &jwk_uri,
             default_manager_test_config(),
+            FEDERATED_REJECTION_FLOOR,
         )
         .await;
 
@@ -2455,23 +2449,14 @@ mod test {
                 res
             }
         };
-        // Bounds a broken build to a failure instead of a hang.
-        let guard = Duration::from_secs(60);
         let (unknown, (valid, unknown_done_first)) = tokio::join!(unknown_call("unknown"), async {
-            // The JWKS server holds its answer until this login is done, so
-            // the unknown-kid request finishes first only if the login waited
-            // for its fetch to time out.
-            tokio::time::timeout(guard, fetching)
-                .await
-                .unwrap()
-                .unwrap();
-            let valid = tokio::time::timeout(guard, call(token.clone()))
-                .await
-                .unwrap();
+            // The provider holds its answer until this login is done.
+            provider.request().await;
+            let valid = completes("the valid login", call(token.clone())).await;
             let unknown_done_first = unknown_done.load(Ordering::SeqCst);
-            release.send(()).unwrap();
+            provider.answers.add_permits(1);
             (valid, unknown_done_first)
-        },);
+        });
 
         assert_eq!(200, valid.status());
         assert_eq!(
@@ -2503,6 +2488,7 @@ mod test {
             validation,
             &jwk_uri,
             default_manager_test_config(),
+            FEDERATED_REJECTION_FLOOR,
         )
         .await;
         let (token, _) = setup(default_claim()).await;
@@ -2515,9 +2501,10 @@ mod test {
         assert_eq!(503, test::call_service(&app, req).await.status());
         // Bounds instead of a timed retry, so a stalled machine cannot change
         // the result.
+        let after = tokio::time::Instant::now();
         let second = Duration::from_secs(1);
         let until = state.issuer_jwk_cache.lock().await.cooldown_until["some-iss"];
-        assert!(before + second <= until && until <= tokio::time::Instant::now() + second);
+        assert!(before + second <= until && until <= after + second);
     }
 
     /// The status, the `Retry-After` header and the error code of a login
@@ -2544,6 +2531,7 @@ mod test {
             validation("some-client", "some-iss"),
             &jwk_uri,
             default_manager_test_config(),
+            FEDERATED_REJECTION_FLOOR,
         )
         .await;
         let (token, _) = setup(default_claim()).await;
@@ -2601,24 +2589,6 @@ mod test {
         }
     }
 
-    /// An RSA key, the JWKS document that publishes it as `rsa01`, and a login
-    /// token that it signed.
-    fn jwks_and_token() -> (serde_json::Value, String) {
-        use rsa::traits::PublicKeyParts;
-
-        let rsa = PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
-        let b64 = |bytes: Vec<u8>| super::URL_SAFE_NO_PAD.encode(bytes);
-        let jwks = serde_json::json!({ "keys": [{
-            "kty": "RSA", "alg": "RS256", "use": "sig", "kid": "rsa01",
-            "n": b64(rsa.n_bytes().into()), "e": b64(rsa.e_bytes().into()),
-        }] });
-        let mut header = Header::new(Algorithm::RS256);
-        header.kid = Some("rsa01".to_string());
-        let pem = rsa.to_pkcs1_pem(LineEnding::LF).unwrap();
-        let key = EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
-        (jwks, encode(&header, &default_claim(), &key).unwrap())
-    }
-
     /// The keys that startup fetched serve a login while the provider is down.
     /// Without the fetch at startup, that login is the first to ask for the
     /// keys, and it fails.
@@ -2627,7 +2597,9 @@ mod test {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let (jwks, token) = jwks_and_token();
+        let rsa = new_rsa_key();
+        let jwks = serde_json::json!({ "keys": jwks_keys(&rsa) });
+        let token = signed_token(&rsa, "rsa01", &default_claim());
         let provider = MockServer::start().await;
         // The provider serves its keys once, to startup. After that it is down.
         Mock::given(method("GET"))
@@ -2650,6 +2622,7 @@ mod test {
             validation("some-client", "some-iss"),
             &jwk_uri,
             default_manager_test_config(),
+            FEDERATED_REJECTION_FLOOR,
         )
         .await;
 
@@ -2694,8 +2667,8 @@ mod test {
             .mount(&provider)
             .await;
 
-        let give_up_at = tokio::time::Instant::now() + Duration::from_secs(60);
-        let clients = OidcClients::new(&[]).unwrap();
+        let clients = OidcClients::test_clients();
+        let give_up_at = tokio::time::Instant::now() + test_timeout();
         let jwks_uri = auth::discover_login_jwks_uri(&provider.uri(), &clients, give_up_at).await;
         assert_eq!(Ok("keys".to_string()), jwks_uri);
     }
@@ -2715,8 +2688,8 @@ mod test {
             .mount(&provider)
             .await;
 
-        let give_up_at = tokio::time::Instant::now() + Duration::from_secs(60);
-        let clients = OidcClients::new(&[]).unwrap();
+        let clients = OidcClients::test_clients();
+        let give_up_at = tokio::time::Instant::now() + test_timeout();
         let error = auth::discover_login_jwks_uri(&provider.uri(), &clients, give_up_at)
             .await
             .unwrap_err();
@@ -2752,10 +2725,7 @@ mod test {
     #[tokio::test]
     async fn login_validation_requires_audience_and_enforces_nbf() {
         for audience in [None, Some("some-client")] {
-            for nbf in [
-                None,
-                Some(serde_json::json!(Timestamp::now().as_second() + 3600)),
-            ] {
+            for nbf in [None, Some(serde_json::json!(YEAR_2100))] {
                 let mut claim = default_claim();
                 claim.aud = audience.map(|aud| serde_json::json!(aud));
                 if let Some(nbf) = &nbf {
@@ -2796,7 +2766,7 @@ mod test {
     #[tokio::test]
     async fn expired_token() {
         let mut claim = default_claim();
-        claim.exp = Timestamp::now().as_second() - 10000;
+        claim.exp = YEAR_2000;
         let validation = validation("some-client", "some-iss");
         let (token, decoding_key) = setup(claim).await;
         let req = test::TestRequest::get()
@@ -2909,6 +2879,37 @@ mod test {
         );
     }
 
+    /// Creates the trust relationship `name` of a tenant with the subject `repo:x` of `issuer`.
+    async fn create_tenant_trust(state: &ServerState, name: &str, issuer: &str) {
+        let tenant = state
+            .db
+            .get_or_create_tenant_id(Uuid::now_v7(), "t".to_string(), "p".to_string())
+            .await
+            .unwrap();
+        state
+            .db
+            .create_oidc_trust(
+                tenant,
+                Uuid::now_v7(),
+                name,
+                None,
+                issuer,
+                "repo:x",
+                None,
+                Role::Write,
+                crate::oidc::destination::TenantIssuerPolicy::PublicHttpsOnly,
+            )
+            .await
+            .unwrap();
+    }
+
+    fn login_request(token: &str) -> actix_http::Request {
+        test::TestRequest::get()
+            .uri("/")
+            .insert_header((http::header::AUTHORIZATION, format!("Bearer {token}")))
+            .to_request()
+    }
+
     /// A caller cannot find out if a tenant trusts the issuer of a token. All
     /// rejections give the same reply and take the minimum time. This includes
     /// tokens with a valid signature, because anyone can get such a token from
@@ -2918,19 +2919,8 @@ mod test {
         const TRUSTED: &str = "https://trusted.example.com";
         const SLOW: &str = "https://slow.example.com";
         const OPERATOR: &str = "https://operator.example.com";
-        let pem = |rsa: &PrivateKey| {
-            EncodingKey::from_rsa_pem(rsa.to_pkcs1_pem(LineEnding::LF).unwrap().as_bytes()).unwrap()
-        };
-        let issuer_rsa = PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
-        let issuer_key = pem(&issuer_rsa);
-        let forged_key = pem(&PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap());
-        let public_key = DecodingKey::from_rsa_pem(
-            PublicKey::from(&issuer_rsa)
-                .to_public_key_pem(LineEnding::LF)
-                .unwrap()
-                .as_bytes(),
-        )
-        .unwrap();
+        let issuer_key = new_rsa_key();
+        let forged_key = new_rsa_key();
 
         let mut config = default_manager_test_config();
         config.owner_trusts = crate::config::OwnerTrusts(vec![crate::config::OwnerTrust {
@@ -2944,97 +2934,70 @@ mod test {
             validation("some-client", "some-iss"),
             "some-url",
             config,
+            FEDERATED_REJECTION_FLOOR,
         )
         .await;
-        {
-            let db = &state.db;
-            let tenant = db
-                .get_or_create_tenant_id(Uuid::now_v7(), "t".to_string(), "p".to_string())
-                .await
-                .unwrap();
-            for (name, issuer) in [("ci", TRUSTED), ("slow", SLOW)] {
-                db.create_oidc_trust(
-                    tenant,
-                    Uuid::now_v7(),
-                    name,
-                    None,
-                    issuer,
-                    "repo:x",
-                    None,
-                    Role::Write,
-                    crate::oidc::destination::TenantIssuerPolicy::PublicHttpsOnly,
-                )
-                .await
-                .unwrap();
-            }
-        }
+        create_tenant_trust(&state, "ci", TRUSTED).await;
+        create_tenant_trust(&state, "slow", SLOW).await;
         {
             // The cooldown stops a JWKS fetch for an unknown kid.
             let mut cache = state.issuer_jwk_cache.lock().await;
             for issuer in [TRUSTED, OPERATOR] {
-                let keys = HashMap::from([("rsa01".to_owned(), public_key.clone())]);
+                let keys = HashMap::from([("rsa01".to_owned(), decoding_key(&issuer_key))]);
                 cache.insert(issuer, keys);
-                cache.start_cooldown(issuer, Duration::from_secs(600));
+                cache.start_cooldown(issuer, test_timeout());
             }
         }
         // A held refresh gate makes a JWKS fetch for SLOW wait forever.
         let gate = state.issuer_jwk_cache.lock().await.refresh_gate(SLOW);
         let _slow_fetch = gate.lock().await;
-        let token = |iss: &str, kid: &str, key: &EncodingKey, exp: i64| {
+        let token = |iss: &str, kid: &str, key: &PrivateKey, exp: i64| {
             let mut claim = default_claim();
             claim.iss = iss.to_string();
             claim.exp = exp;
-            let mut header = Header::new(Algorithm::RS256);
-            header.kid = Some(kid.to_string());
-            encode(&header, &claim, key).unwrap()
+            signed_token(key, kid, &claim)
         };
         let reply = async |token: String| {
-            let req = test::TestRequest::get()
-                .uri("/")
-                .insert_header((http::header::AUTHORIZATION, format!("Bearer {token}")))
-                .to_request();
-            let sent = std::time::Instant::now();
-            let res = test::call_service(&app, req).await;
+            let sent = tokio::time::Instant::now();
+            let res = test::call_service(&app, login_request(&token)).await;
             assert_eq!(401, res.status());
-            assert!(sent.elapsed() >= super::FEDERATED_REJECTION_FLOOR);
+            let elapsed = sent.elapsed();
+            assert!(elapsed >= state.federated_rejection_floor);
             let header = res.headers().get("www-authenticate").cloned().unwrap();
             (header, test::read_body(res).await)
         };
-        let valid = Timestamp::now().as_second() + 1000;
 
         let cases = [
             (
                 "untrusted issuer",
-                token("https://other.example.com", "rsa01", &forged_key, valid),
+                token("https://other.example.com", "rsa01", &forged_key, YEAR_2100),
             ),
-            ("unknown kid", token(TRUSTED, "unknown", &forged_key, valid)),
+            (
+                "unknown kid",
+                token(TRUSTED, "unknown", &forged_key, YEAR_2100),
+            ),
             (
                 "forged signature",
-                token(TRUSTED, "rsa01", &forged_key, valid),
+                token(TRUSTED, "rsa01", &forged_key, YEAR_2100),
             ),
             // The subject of default_claim does not match "repo:x".
             (
                 "subject unmatched",
-                token(TRUSTED, "rsa01", &issuer_key, valid),
+                token(TRUSTED, "rsa01", &issuer_key, YEAR_2100),
             ),
-            (
-                "expired",
-                token(TRUSTED, "rsa01", &issuer_key, valid - 10_000),
-            ),
+            ("expired", token(TRUSTED, "rsa01", &issuer_key, YEAR_2000)),
             (
                 "operator issuer",
-                token(OPERATOR, "rsa01", &forged_key, valid),
+                token(OPERATOR, "rsa01", &forged_key, YEAR_2100),
             ),
-            ("slow issuer", token(SLOW, "rsa01", &forged_key, valid)),
+            ("slow issuer", token(SLOW, "rsa01", &forged_key, YEAR_2100)),
         ];
         // Concurrent, so the test sleeps the minimum time once.
         let reply = &reply;
         let replies = futures_util::future::join_all(
             cases.map(|(case, token)| async move { (case, reply(token).await) }),
         );
-        let replies = tokio::time::timeout(10 * super::FEDERATED_REJECTION_FLOOR, replies)
-            .await
-            .expect("a rejection must not wait for a JWKS fetch");
+        let replies = completes("rejections that do not wait for a JWKS fetch", replies).await;
         assert_eq!(
             format!(
                 "Bearer error_description=\"{}\"",
@@ -3046,79 +3009,58 @@ mod test {
             assert_eq!(&replies[0].1, reply, "{case}");
         }
 
-        // A matching token from a tenant trust does not wait for the minimum time.
-        let mut claim = default_claim();
-        claim.iss = TRUSTED.to_string();
-        claim.sub = "repo:x".to_string();
-        let mut header = Header::new(Algorithm::RS256);
-        header.kid = Some("rsa01".to_string());
-        let req = test::TestRequest::get()
-            .uri("/")
-            .insert_header((
-                http::header::AUTHORIZATION,
-                format!("Bearer {}", encode(&header, &claim, &issuer_key).unwrap()),
-            ))
-            .to_request();
-        let sent = std::time::Instant::now();
-        assert_eq!(200, test::call_service(&app, req).await.status());
-        assert!(sent.elapsed() < super::FEDERATED_REJECTION_FLOOR);
-
         // A database outage gives the same reply for an operator issuer.
-        state.db.pool.close();
+        state.db.pool.connections.close();
         let mut outage = vec![];
         for iss in ["https://other.example.com", OPERATOR] {
-            let req = test::TestRequest::get()
-                .uri("/")
-                .insert_header((
-                    http::header::AUTHORIZATION,
-                    format!("Bearer {}", token(iss, "rsa01", &forged_key, valid)),
-                ))
-                .to_request();
-            let res = test::call_service(&app, req).await;
+            let token = token(iss, "rsa01", &forged_key, YEAR_2100);
+            let res = test::call_service(&app, login_request(&token)).await;
             outage.push((res.status(), test::read_body(res).await));
         }
         assert_eq!(outage[0], outage[1]);
         assert!(outage[0].0.is_server_error());
     }
 
+    /// A matching token from a tenant trust does not wait for the minimum time of a rejection,
+    /// which is longer than this test waits.
+    #[tokio::test]
+    async fn a_matching_federated_login_does_not_wait_for_the_rejection_floor() {
+        const TRUSTED: &str = "https://trusted.example.com";
+        let (app, state, _db) = login_app(
+            None,
+            None,
+            validation("some-client", "some-iss"),
+            "some-url",
+            default_manager_test_config(),
+            2 * test_timeout(),
+        )
+        .await;
+        create_tenant_trust(&state, "ci", TRUSTED).await;
+        let mut claim = default_claim();
+        claim.iss = TRUSTED.to_string();
+        claim.sub = "repo:x".to_string();
+        let (token, key) = setup(claim).await;
+        {
+            // The cooldown stops a refresh of the key.
+            let mut cache = state.issuer_jwk_cache.lock().await;
+            cache.insert(TRUSTED, HashMap::from([("rsa01".to_owned(), key)]));
+            cache.start_cooldown(TRUSTED, test_timeout());
+        }
+
+        let login = test::call_service(&app, login_request(&token));
+        assert_eq!(200, completes("the login", login).await.status());
+    }
+
     /// A login whose key fetch takes longer than the minimum time is rejected,
-    /// but the fetch fills the cache, so the next login succeeds without delay.
-    /// A slow refresh of old keys does not reject a login.
+    /// but the fetch fills the cache for the next login. A slow refresh of old
+    /// keys does not reject a login.
     #[tokio::test]
     async fn federated_login_after_slow_key_fetch_succeeds_on_retry() {
-        use rsa::traits::PublicKeyParts;
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let rsa = PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
-        let b64 = |bytes: Vec<u8>| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-        let issuer = MockServer::start().await;
-        let floor = super::FEDERATED_REJECTION_FLOOR;
-        Mock::given(method("GET"))
-            .and(path("/.well-known/openid-configuration"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(
-                        serde_json::json!({ "jwks_uri": format!("{}/jwks", issuer.uri()) }),
-                    )
-                    .set_delay(floor + Duration::from_secs(1)),
-            )
-            .mount(&issuer)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/jwks"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "keys": [{
-                "kty": "RSA", "alg": "RS256", "use": "sig", "kid": "rsa01",
-                "n": b64(rsa.n_bytes().into()), "e": b64(rsa.e_bytes().into()),
-            }] })),
-            )
-            .mount(&issuer)
-            .await;
-
+        let rsa = new_rsa_key();
+        let mut issuer = HeldIssuer::start(jwks_keys(&rsa)).await;
         let mut config = default_manager_test_config();
         config.owner_trusts = crate::config::OwnerTrusts(vec![crate::config::OwnerTrust {
-            issuer: issuer.uri(),
+            issuer: issuer.url.clone(),
             subject: "some-sub".to_string(),
             audience: None,
         }]);
@@ -3128,54 +3070,39 @@ mod test {
             validation("some-client", "some-iss"),
             "some-url",
             config,
+            Duration::ZERO,
         )
         .await;
         let mut claim = default_claim();
-        claim.iss = issuer.uri();
-        let mut header = Header::new(Algorithm::RS256);
-        header.kid = Some("rsa01".to_string());
-        let pem = rsa.to_pkcs1_pem(LineEnding::LF).unwrap();
-        let token = encode(
-            &header,
-            &claim,
-            &EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap(),
-        )
-        .unwrap();
+        claim.iss = issuer.url.clone();
+        let token = signed_token(&rsa, "rsa01", &claim);
         let login = async || {
-            let req = test::TestRequest::get()
-                .uri("/")
-                .insert_header((http::header::AUTHORIZATION, format!("Bearer {token}")))
-                .to_request();
-            let sent = std::time::Instant::now();
-            let status = test::call_service(&app, req).await.status();
-            (status, sent.elapsed())
+            let call = test::call_service(&app, login_request(&token));
+            completes("the login", call).await.status()
         };
-
-        let (status, _) = login().await;
-        assert_eq!(401, status, "the key fetch is slower than the minimum time");
-        // The fetch holds the issuer's refresh gate until the cache is filled.
+        // A fetch holds this gate until its result is in the cache.
         let gate = state
             .issuer_jwk_cache
             .lock()
             .await
-            .refresh_gate(&issuer.uri());
-        drop(gate.lock().await);
-        let (status, elapsed) = login().await;
-        assert_eq!(200, status);
-        assert!(
-            elapsed < floor,
-            "a successful login does not wait: {elapsed:?}"
-        );
+            .refresh_gate(&issuer.url);
+
+        assert_eq!(401, login().await, "the issuer holds its answers");
+        issuer.request().await;
+        issuer.answers.add_permits(2);
+        issuer.request().await;
+        drop(completes("the key fetch", gate.lock()).await);
+        assert_eq!(200, login().await);
+        assert!(gate.try_lock().is_ok(), "the cached keys need no fetch");
 
         // When the keys are old and the refresh is slow, the old keys are used.
         {
             let mut cache = state.issuer_jwk_cache.lock().await;
-            cache.issuers.get_mut(&issuer.uri()).unwrap().fetched_at -= super::JWK_FRESH_FOR;
+            cache.issuers.get_mut(&issuer.url).unwrap().fetched_at -= super::JWK_FRESH_FOR;
             cache.cooldown_until.clear();
         }
-        let (status, elapsed) = login().await;
-        assert_eq!(200, status);
-        assert!(elapsed >= floor, "the refresh was started: {elapsed:?}");
+        assert_eq!(200, login().await);
+        issuer.request().await;
     }
 
     #[tokio::test]
@@ -3430,7 +3357,7 @@ mod test {
 
     /// Misses that queue behind a refresh find the keys it fetched, rather
     /// than the cooldown it started.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn concurrent_misses_share_one_refresh() {
         let cache = Arc::new(Mutex::new(super::IssuerJwkCache::new()));
         let fetches = Arc::new(AtomicUsize::new(0));

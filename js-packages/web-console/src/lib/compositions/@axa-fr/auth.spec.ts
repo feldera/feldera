@@ -1,5 +1,5 @@
 import { OidcClient, type OidcLocation } from '@axa-fr/oidc-client'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { toAxaOidcConfig, withoutRevocationRetry } from '#lib/compositions/@axa-fr/auth.ts'
 import type { OidcConfig } from '#lib/compositions/auth.ts'
 
@@ -9,6 +9,8 @@ const endSessionEndpoint = `${idp}logout`
 
 /** The OIDC client aborts each request after this time. */
 const CLIENT_REQUEST_TIMEOUT_MS = 10_000
+/** The session lasts an hour from this time, at which the clock stands still. */
+const NOW = new Date('2026-12-08T13:00:00Z')
 
 /** An AWS Cognito configuration in the form that `loadAuthConfig` builds. */
 const oidcConfig = (overrides: { revocation_endpoint?: string } = {}): OidcConfig =>
@@ -38,14 +40,13 @@ function storeSession(
   configurationName: string,
   tokens: { accessToken: string; refreshToken?: string }
 ) {
-  const nowSeconds = Math.floor(Date.now() / 1000)
   storage[`oidc.${configurationName}`] = JSON.stringify({
     status: 'LOGGED_IN',
     tokens: {
       ...tokens,
       idToken: 'id-token',
       tokenType: 'Bearer',
-      issuedAt: nowSeconds,
+      issuedAt: NOW.getTime() / 1000,
       expiresIn: 3600
     }
   })
@@ -121,6 +122,10 @@ function abortable(response: Promise<Response>, signal: AbortSignal | null | und
 }
 
 describe('sign-out', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'], now: NOW })
+  })
+
   afterEach(() => {
     vi.useRealTimers()
     vi.restoreAllMocks()
@@ -163,7 +168,7 @@ describe('sign-out', () => {
   })
 
   it('signs out after one revocation attempt when the provider does not answer', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'], now: NOW })
     vi.spyOn(console, 'warn').mockImplementation(() => {})
     vi.spyOn(console, 'error').mockImplementation(() => {})
     let isSignedOut = false

@@ -10,9 +10,10 @@ from __future__ import annotations
 import base64
 import http.client
 import ssl
-import time
 
 import pytest
+
+from tests.wait import WAIT_LIMIT_S
 
 from .conftest import Api, membership_auth
 from .idp import DEFAULT_AUDIENCE, Issuer
@@ -244,7 +245,7 @@ def test_malformed_tenant_headers_do_not_fall_back_to_a_membership(
     connection = http.client.HTTPSConnection(
         "localhost",
         manager.port,
-        timeout=10,
+        timeout=WAIT_LIMIT_S,
         context=ssl.create_default_context(cafile=str(manager.ca_cert)),
     )
     try:
@@ -382,7 +383,8 @@ def test_invalid_login_claims_are_rejected(
 def test_login_token_is_rejected_before_its_validity_period(
     api: Api, boundaries, primary_idp
 ):
-    token = primary_idp.token("audit-admin", claims={"nbf": int(time.time()) + 3600})
+    in_the_year_2242 = 2**33
+    token = primary_idp.token("audit-admin", claims={"nbf": in_the_year_2242})
     response = api.v0("GET", "/tenant/users", token=token, tenant=TENANT_X)
     assert response.status_code == 401, response.text
 

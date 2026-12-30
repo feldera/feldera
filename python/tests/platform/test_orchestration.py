@@ -95,8 +95,6 @@ def test_pipeline_orchestration_basic(pipeline_name):
                     get(api_url(f"/pipelines/{cur_pipeline_name}/stats")).status_code
                     == HTTPStatus.OK
                 ),
-                timeout_s=30.0,
-                poll_interval_s=1.0,
             )
 
         # Initial: pipeline paused, connector running, processed=0
@@ -115,8 +113,6 @@ def test_pipeline_orchestration_basic(pipeline_name):
             lambda: _basic_orchestration_info(
                 cur_pipeline_name, table_name, connector_name
             )[1],
-            timeout_s=10.0,
-            poll_interval_s=0.5,
         )
         p_paused, c_paused, processed = _basic_orchestration_info(
             cur_pipeline_name, table_name, connector_name
@@ -145,8 +141,6 @@ def test_pipeline_orchestration_basic(pipeline_name):
                     cur_pipeline_name, table_name, connector_name
                 )[1]
             ),
-            timeout_s=10.0,
-            poll_interval_s=0.5,
         )
         p_paused, c_paused, processed = _basic_orchestration_info(
             cur_pipeline_name, table_name, connector_name
@@ -422,8 +416,6 @@ def test_output_connector_orchestration(pipeline_name):
     wait_for_condition(
         "output connector transmits records",
         transmitting,
-        timeout_s=30.0,
-        poll_interval_s=0.5,
     )
 
     # Pause it: the records the pipeline keeps producing no longer reach the
@@ -433,8 +425,6 @@ def test_output_connector_orchestration(pipeline_name):
     wait_for_condition(
         "output connector pause observed",
         lambda: output_connector_paused(pipeline_name, "v", "sink"),
-        timeout_s=10.0,
-        poll_interval_s=0.5,
     )
 
     # Pausing bounds the connector's queue rather than emptying it: the output
@@ -457,8 +447,6 @@ def test_output_connector_orchestration(pipeline_name):
             ]
             > steps_at_pause
         ),
-        timeout_s=30.0,
-        poll_interval_s=0.5,
     )
     metrics = output_connector_stats(pipeline_name, "v", "sink")["metrics"]
     assert metrics["queued_records"] == 0
@@ -479,8 +467,6 @@ def test_output_connector_orchestration(pipeline_name):
             ]
             > processed_at_pause
         ),
-        timeout_s=30.0,
-        poll_interval_s=0.5,
     )
     metrics = output_connector_stats(pipeline_name, "v", "sink")["metrics"]
     assert metrics["transmitted_records"] == paused_at
@@ -492,8 +478,6 @@ def test_output_connector_orchestration(pipeline_name):
     wait_for_condition(
         "output connector transmits again",
         lambda: transmitted() > paused_at,
-        timeout_s=30.0,
-        poll_interval_s=0.5,
     )
     assert not output_connector_paused(pipeline_name, "v", "sink")
 
@@ -588,6 +572,15 @@ def test_sdk_connector_names_need_encoding(pipeline_name):
     assert pipeline.input_connector_stats(table_name, connector_name).paused
     pipeline.start_input_connector(table_name, connector_name)
     assert not pipeline.input_connector_stats(table_name, connector_name).paused
+    # A token covers only what the connector has sent so far, so wait for all 5 rows.
+    wait_for_condition(
+        "the connector reports the end of its input",
+        lambda: (
+            pipeline.input_connector_stats(
+                table_name, connector_name
+            ).metrics.end_of_input
+        ),
+    )
     pipeline.wait_for_token(
         pipeline.generate_completion_token(table_name, connector_name)
     )

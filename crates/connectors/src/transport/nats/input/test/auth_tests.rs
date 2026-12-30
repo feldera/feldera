@@ -3,8 +3,9 @@
 //! require it, plus the configuration-validation error paths.
 
 use super::super::config_utils::translate_connect_options;
-use crate::transport::nats::input::test::util;
-use feldera_types::duration::ConfigDuration;
+use crate::transport::nats::input::test::util::{
+    ProcessKillGuard, patient_timeout, start_nats_with_args,
+};
 use feldera_types::transport::nats as cfg;
 
 fn connect_options(auth: cfg::Auth) -> cfg::ConnectOptions {
@@ -12,25 +13,46 @@ fn connect_options(auth: cfg::Auth) -> cfg::ConnectOptions {
         server_url: String::new(),
         auth,
         tls: Default::default(),
-        connection_timeout: Some(ConfigDuration::from_secs(5)),
-        request_timeout: Some(ConfigDuration::from_secs(5)),
+        connection_timeout: Some(patient_timeout().into()),
+        request_timeout: Some(patient_timeout().into()),
     }
 }
 
+/// Starts a server with the settings `authorization`, and returns its address.
+///
+/// By default the server closes a connection that has not sent its credentials
+/// within two seconds, which a slow test can miss.
+fn start_nats_with_authorization(authorization: &str) -> (ProcessKillGuard, String) {
+    let config_dir = tempfile::TempDir::new().unwrap();
+    let config_path = config_dir.path().join("auth.conf");
+    let timeout_secs = patient_timeout().as_secs();
+    std::fs::write(
+        &config_path,
+        format!("authorization {{ timeout: {timeout_secs}, {authorization} }}\n"),
+    )
+    .unwrap();
+    start_nats_with_args(&["-c", config_path.to_str().unwrap()]).unwrap()
+}
+
 /// Translate `auth` and connect to the server at `addr`, returning whether
-/// the connection succeeded.
+/// the server accepts the credentials.
 async fn try_connect(addr: &str, auth: cfg::Auth) -> bool {
     let options = translate_connect_options(&connect_options(auth))
         .await
-        .expect("translating valid auth config should succeed");
-    async_nats::connect_with_options(addr, options)
-        .await
-        .is_ok()
+        .expect("translating valid auth config should succeed")
+        // End the request below when the server closes the connection.
+        .max_reconnects(1);
+    // If the server pings a slow client before it has checked the credentials,
+    // the library reports success. Only an answer to a request proves the login.
+    match async_nats::connect_with_options(addr, options).await {
+        Ok(client) => client.request("$JS.API.INFO", "".into()).await.is_ok(),
+        Err(_) => false,
+    }
 }
 
 #[tokio::test]
 async fn test_nats_token_auth() {
-    let (_guard, addr) = util::start_nats_with_args(&["--auth", "s3cret"]).unwrap();
+    let (_guard, addr) = start_nats_with_authorization("token: s3cret");
 
     assert!(
         try_connect(
@@ -64,8 +86,7 @@ async fn test_nats_token_auth() {
 
 #[tokio::test]
 async fn test_nats_user_password_auth() {
-    let (_guard, addr) =
-        util::start_nats_with_args(&["--user", "svc", "--pass", "hunter2"]).unwrap();
+    let (_guard, addr) = start_nats_with_authorization("user: svc, password: hunter2");
 
     assert!(
         try_connect(
@@ -107,16 +128,8 @@ async fn test_nats_nkey_auth() {
     let public_key = key_pair.public_key();
     let seed = key_pair.seed().unwrap();
 
-    let config_dir = tempfile::TempDir::new().unwrap();
-    let config_path = config_dir.path().join("auth.conf");
-    std::fs::write(
-        &config_path,
-        format!("authorization {{ users = [ {{ nkey: {public_key} }} ] }}\n"),
-    )
-    .unwrap();
-
     let (_guard, addr) =
-        util::start_nats_with_args(&["-c", config_path.to_str().unwrap()]).unwrap();
+        start_nats_with_authorization(&format!("users: [ {{ nkey: {public_key} }} ]"));
 
     assert!(
         try_connect(

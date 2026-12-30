@@ -301,7 +301,7 @@ mod test {
         .await;
         let cache = Mutex::new(UserProfileCache::new());
         let destination = OidcDestination::OperatorConfigured;
-        let clients = OidcClients::new(&[]).unwrap();
+        let clients = OidcClients::test_clients();
 
         let endpoint = resolve_userinfo_endpoint(&cache, &server.uri(), destination, &clients)
             .await
@@ -338,7 +338,7 @@ mod test {
             .expect(0)
             .mount(&server)
             .await;
-        let clients = OidcClients::new(&[]).unwrap();
+        let clients = OidcClients::test_clients();
         // The mock binds loopback, which is a permitted cleartext destination,
         // so name a routable host to get the case that matters.
         let endpoint = server.uri().replace("127.0.0.1", "idp.example.com");
@@ -366,7 +366,7 @@ mod test {
         .await;
         let cache = Mutex::new(UserProfileCache::new());
         let destination = OidcDestination::OperatorConfigured;
-        let clients = OidcClients::new(&[]).unwrap();
+        let clients = OidcClients::test_clients();
 
         let endpoint = resolve_userinfo_endpoint(&cache, &server.uri(), destination, &clients)
             .await
@@ -384,7 +384,7 @@ mod test {
         let server = provider(None, 1).await;
         let cache = Mutex::new(UserProfileCache::new());
         let destination = OidcDestination::OperatorConfigured;
-        let clients = OidcClients::new(&[]).unwrap();
+        let clients = OidcClients::test_clients();
 
         for _ in 0..3 {
             assert!(matches!(

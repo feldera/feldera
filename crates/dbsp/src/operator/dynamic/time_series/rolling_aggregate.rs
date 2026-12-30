@@ -1067,9 +1067,10 @@ mod test {
             },
             time_series::OrdPartitionedIndexedZSet,
         },
-        trace::{BatchReaderFactories, Cursor},
+        trace::{BatchReaderFactories, Cursor, test::fully_merged},
         typed_batch::{
-            DynBatchReader, DynOrdIndexedZSet, IndexedZSetReader, SpineSnapshot, TypedBatch,
+            BatchReader as _, DynBatchReader, DynOrdIndexedZSet, IndexedZSetReader, SpineSnapshot,
+            TypedBatch,
         },
         utils::Tup2,
     };
@@ -1309,7 +1310,8 @@ mod test {
                     .integrate_trace_with_bound(TraceBound::new(), bound)
                     .apply(move |trace| {
                         if let Some(bound) = size_bound {
-                            assert!(trace.size_of().total_bytes() <= bound);
+                            let trace_bytes = fully_merged(trace.inner()).size_of().total_bytes();
+                            assert!(trace_bytes <= bound, "{trace_bytes} bytes");
                         }
                     });
 
@@ -1816,28 +1818,29 @@ mod test {
             .collect::<Vec<_>>()
     }
 
+    /// The most bytes that the trace of the tests below may take.
+    const RETAINED_BYTES: usize = 8_000;
+
     // 100 batches stepping a 10_000-wide window by 2_000 sweeps the window
     // forward 20 times over, which is what exercises retention.  Cost grows
     // with the square of the batch count, because the reference implementation
     // rescans the whole integral every step, so batches buy coverage dearly:
     // 200 batches cost 36s per case against 9.9s here.
     //
-    // The 30_000-byte bound holds the trace to roughly 3x its measured peak of
-    // 10.4KB.  That peak does not move with the batch count, or with the input
-    // volume at all, so a longer run does not tighten the bound: see
-    // https://github.com/feldera/feldera/issues/7183.
+    // The bound holds the trace, with all of its merges done, to roughly 3x its
+    // measured peak of 2.6KB.  That peak does not move with the batch count.  A
+    // trace that retains every record exceeds the bound within the 100 batches.
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(10))]
 
         #[test]
         fn proptest_partitioned_rolling_aggregate_quasi_monotone_small_steps(trace in input_trace_quasi_monotone(5, 10_000, 2_000, 20, 100)) {
-            test_partition_rolling_aggregate(10000, Some(30_000), trace, false);
+            test_partition_rolling_aggregate(10000, Some(RETAINED_BYTES), trace, false);
         }
 
         #[test]
-        #[ignore = "https://github.com/feldera/feldera/issues/4764"]
         fn proptest_partitioned_rolling_aggregate_quasi_monotone_big_step(trace in input_trace_quasi_monotone(5, 10_000, 2_000, 20, 100)) {
-            test_partition_rolling_aggregate(10000, Some(30_000), trace, true);
+            test_partition_rolling_aggregate(10000, Some(RETAINED_BYTES), trace, true);
         }
     }
 

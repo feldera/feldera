@@ -1,5 +1,4 @@
 import json
-import time
 
 from feldera import PipelineBuilder
 from feldera.enums import BootstrapPolicy
@@ -7,7 +6,8 @@ from feldera.pipeline import Pipeline
 from feldera.runtime_config import RuntimeConfig, Storage
 from feldera.testutils import FELDERA_TEST_NUM_WORKERS
 from tests import TEST_CLIENT
-from tests.utils import DeltaTestLocation, wait_for_condition
+from tests.utils import DeltaTestLocation
+from tests.wait import wait_for_condition
 
 
 def sorted_rows(rows: list[dict]) -> list[dict]:
@@ -28,27 +28,25 @@ def normalize_egress_rows(rows: list[dict]) -> list[dict]:
     return normalized
 
 
-def collect_output_chunks(
-    stream, expected_rows: int, timeout_s: float = 60.0
-) -> tuple[list[dict], list[dict]]:
-    """Read a fixed number of rows from the streaming egress API.
+def collect_output_chunks(stream, expected_rows: int) -> tuple[list[dict], list[dict]]:
+    """Read chunks from the streaming egress API until they hold `expected_rows` rows.
 
-    Fails if the rows do not arrive within ``timeout_s`` seconds.  An idle
-    stream sends an empty chunk every 3 seconds, so the deadline is checked
-    even when no rows arrive.
+    Returns the chunks that hold rows, and the rows.  An idle stream also sends an
+    empty chunk every 3 seconds.
     """
-    deadline = time.monotonic() + timeout_s
     chunks: list[dict] = []
     rows: list[dict] = []
 
-    while len(rows) < expected_rows:
-        assert time.monotonic() < deadline, (
-            f"received {len(rows)} of {expected_rows} rows in {timeout_s} s"
-        )
+    def has_all_rows() -> bool:
         chunk = next(stream)
-        chunks.append(chunk)
-        rows.extend(chunk.get("json_data") or [])
+        if chunk.get("json_data"):
+            chunks.append(chunk)
+            rows.extend(chunk["json_data"])
+        return len(rows) >= expected_rows
 
+    wait_for_condition(
+        f"the stream delivers {expected_rows} rows", has_all_rows, poll_interval_s=0
+    )
     return chunks, rows
 
 
@@ -80,10 +78,8 @@ def test_egress_send_snapshot(pipeline_name):
             [{"id": i} for i in ids],
             array=True,
             update_format="raw",
+            # The token also waits for the Delta sink to commit.
             wait=True,
-            # The token also waits for the Delta sink to commit to the CI
-            # object store, like the 60 s sink polls below (#7654).
-            wait_timeout_s=60.0,
         )
 
     def wait_for_sink(ids: list[int]):
@@ -92,8 +88,6 @@ def test_egress_send_snapshot(pipeline_name):
         wait_for_condition(
             f"the Delta sink on v1_idx holds ids {ids}",
             lambda: sorted_rows(location.read_rows()) == expected,
-            timeout_s=60.0,
-            poll_interval_s=1.0,
         )
 
     def egress_endpoints() -> list[str]:
@@ -150,8 +144,6 @@ def test_egress_send_snapshot(pipeline_name):
     wait_for_condition(
         "the pipeline removes the /egress endpoint",
         lambda: not egress_endpoints(),
-        timeout_s=30.0,
-        poll_interval_s=0.5,
     )
 
     push([4])
@@ -357,14 +349,12 @@ def test_delta_output_send_snapshot_after_flag_flip(pipeline_name):
 
     # The token also waits for four Delta sinks to commit to the CI object
     # store, like the 60 s sink polls below (#7654).
-    pipeline.input_json("t1", _ROWS, wait=True, wait_timeout_s=60.0)
+    pipeline.input_json("t1", _ROWS, wait=True)
 
     for (label, *_), loc in zip(_VIEWS, locations):
         wait_for_condition(
             f"round 1: {label} delta sink receives rows via the delta path",
             lambda loc=loc: sorted_rows(loc.read_rows()) == expected,
-            timeout_s=60.0,
-            poll_interval_s=1.0,
         )
 
     pipeline.checkpoint(wait=True)
@@ -386,8 +376,6 @@ def test_delta_output_send_snapshot_after_flag_flip(pipeline_name):
         wait_for_condition(
             f"round 2: {label} delta sink rebuilt from the snapshot",
             lambda loc=loc: sorted_rows(loc.read_rows()) == expected,
-            timeout_s=60.0,
-            poll_interval_s=1.0,
         )
 
     for (_, *_), loc in zip(_VIEWS, locations):
@@ -419,13 +407,9 @@ def test_delta_output_send_snapshot_after_flag_flip(pipeline_name):
     wait_for_condition(
         "round 3: delta1 on new bootstrapped view receives rows",
         lambda: sorted_rows(delta1_location.read_rows()) == expected,
-        timeout_s=60.0,
-        poll_interval_s=1.0,
     )
     wait_for_condition(
         "round 3: delta2 on existing view receives snapshot rows",
         lambda: sorted_rows(delta2_location.read_rows()) == expected,
-        timeout_s=60.0,
-        poll_interval_s=1.0,
     )
     assert delta3_location.read_rows() == []

@@ -5,7 +5,6 @@ import os
 import pathlib
 import tempfile
 import threading
-import time
 import unittest
 import zipfile
 
@@ -107,10 +106,7 @@ class TestPipeline(SharedTestPipeline):
         self.pipeline.wait_for_condition(
             "pipeline is running",
             lambda p: p.status() == PipelineStatus.RUNNING,
-            timeout_s=120,
-            poll_interval_s=1,
         )
-        self.assertEqual(self.pipeline.status(), PipelineStatus.RUNNING)
 
     def test_wait_for_condition_timeout(self):
         with self.assertRaisesRegex(TimeoutError, "pipeline is running"):
@@ -430,10 +426,7 @@ class TestPipeline(SharedTestPipeline):
         self.pipeline.resume()
         self.pipeline.input_pandas("students", df_students)
         self.pipeline.input_pandas("grades", df_grades)
-        self.assertTrue(
-            done.wait(timeout=60.0),
-            f"timed out waiting for 100 average_scores rows in foreach_chunk; received {received_rows}",
-        )
+        wait_for_condition("foreach_chunk receives 100 rows", done.is_set)
         self.pipeline.stop(force=True)
 
     def test_df_without_columns(self):
@@ -560,8 +553,6 @@ class TestPipeline(SharedTestPipeline):
             # longer on a fresh k8s install than on a warm instance, and a
             # brief Kubernetes API server outage can delay the runner from
             # detecting the pod exit and updating the status by over a minute.
-            timeout_s=180.0,
-            poll_interval_s=1.0,
         )
         self.pipeline.stop(force=True)
 
@@ -625,9 +616,9 @@ class TestPipeline(SharedTestPipeline):
                 "id": [1, 2, 3],
                 "name": ["a", "b", "c"],
                 "birthdate": [
-                    pd.Timestamp.now(),
-                    pd.Timestamp.now(),
-                    pd.Timestamp.now(),
+                    pd.Timestamp("2026-01-01 00:00:00.000001"),
+                    pd.Timestamp("2026-01-01 00:00:01.5"),
+                    pd.Timestamp("2026-01-02"),
                 ],
             }
         )
@@ -1102,31 +1093,25 @@ class TestPipeline(SharedTestPipeline):
         )
         self.pipeline.start()
 
-        duration = 5
         try:
-            self.pipeline.start_samply_profile(duration)
+            self.pipeline.start_samply_profile(duration=5)
         except FelderaAPIError as e:
             self._skip_if_perf_events_blocked(e)
             raise
-        time.sleep(duration)
 
-        # Under CI load, samply can take several seconds to stop and
-        # presymbolicate after the recording window ends.
-        timeout = time.monotonic() + 30
-
-        samply_profile_bytes = None
-
-        while time.monotonic() < timeout:
+        def finished_profile() -> bytes | None:
             try:
-                samply_profile_bytes = self.pipeline.get_samply_profile()
-                if samply_profile_bytes:
-                    break
-                time.sleep(0.1)
+                return self.pipeline.get_samply_profile()
             except FelderaAPIError as e:
                 if e.status_code == 500:
                     self._skip_if_perf_events_blocked(e)
                     raise
-                time.sleep(0.1)
+                # Still recording, or resolving the symbols.
+                return None
+
+        samply_profile_bytes = wait_for_condition(
+            "the samply profile is finished", finished_profile
+        )
 
         assert isinstance(samply_profile_bytes, bytes)
         assert len(samply_profile_bytes) > 0

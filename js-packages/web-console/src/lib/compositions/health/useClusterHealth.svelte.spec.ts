@@ -22,6 +22,8 @@ vi.mock('#lib/compositions/usePipelineManager.svelte.ts', () => ({
   })
 }))
 
+import { nextTask } from '#lib/functions/vitest/eventLoop.ts'
+
 // Imported AFTER vi.mock so the mock takes effect.
 import { useClusterHealth, useRefreshClusterHealth } from './useClusterHealth.svelte'
 
@@ -71,13 +73,13 @@ describe('useRefreshClusterHealth', () => {
   it('publishes the verdict a poll answers with', async () => {
     unmountPoller = mountPoller()
     poll.answer!(healthyEvent)
-    await vi.waitFor(() => expect(useClusterHealth().current).toEqual(healthy))
+    await expect.poll(() => useClusterHealth().current).toEqual(healthy)
   })
 
   it('forgets the verdict it polled last when it unmounts', async () => {
     unmountPoller = mountPoller()
     poll.answer!(healthyEvent)
-    await vi.waitFor(() => expect(useClusterHealth().current).toEqual(healthy))
+    await expect.poll(() => useClusterHealth().current).toEqual(healthy)
 
     leaveTheShell()
 
@@ -93,20 +95,20 @@ describe('useRefreshClusterHealth', () => {
 
     answer(healthyEvent)
 
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await nextTask()
     expect(useClusterHealth().current).toBeUndefined()
   })
 
   it('gives no verdict on returning to the shell until a poll answers', async () => {
     unmountPoller = mountPoller()
     poll.answer!(healthyEvent)
-    await vi.waitFor(() => expect(useClusterHealth().current).toEqual(healthy))
+    await expect.poll(() => useClusterHealth().current).toEqual(healthy)
     leaveTheShell()
 
     unmountPoller = mountPoller()
     expect(useClusterHealth().current).toBeUndefined()
 
     poll.answer!(healthyEvent)
-    await vi.waitFor(() => expect(useClusterHealth().current).toEqual(healthy))
+    await expect.poll(() => useClusterHealth().current).toEqual(healthy)
   })
 })

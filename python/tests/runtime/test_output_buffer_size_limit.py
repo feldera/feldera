@@ -23,7 +23,8 @@ from feldera import Pipeline, PipelineBuilder
 from feldera.runtime_config import Resources, RuntimeConfig
 from feldera.testutils import FELDERA_TEST_NUM_WORKERS
 from tests import TEST_CLIENT
-from tests.utils import DeltaTestLocation, wait_for_condition
+from tests.utils import DeltaTestLocation
+from tests.wait import wait_for_condition
 
 # Default value of ``max_output_buffer_size_records``.  The buffer must flush
 # once it grows past this many records, even without a time limit.
@@ -117,6 +118,4 @@ CREATE INDEX v_idx ON v(id);
             >= _DEFAULT_MAX_OUTPUT_BUFFER_SIZE_RECORDS
             for output in pipeline.stats().outputs
         ),
-        timeout_s=600.0,
-        poll_interval_s=2.0,
     )

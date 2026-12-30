@@ -22,6 +22,7 @@ impl ClientHooks<RetryPolicy> for Client {
         retry::execute_with_retry(
             self.client(),
             self.inner(),
+            retry::HEALTH_PROBE_TIMEOUT,
             self.baseurl(),
             request,
             info.operation_id,

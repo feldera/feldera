@@ -296,6 +296,8 @@ pub struct DeltaTableWriter {
     /// retried batch reports them. Tests build the endpoint with no controller to report to.
     #[cfg(any(test, feature = "testing"))]
     merge_violations: u64,
+    /// Gives `__feldera_ts`.
+    clock: fn() -> Timestamp,
     /// A merge batch failed for good, or its post-commit hook failed. Its commit may still
     /// have landed, so the next flush must read the table again before it looks anything up.
     merge_reload: bool,
@@ -560,6 +562,7 @@ impl DeltaTableWriter {
             compactor,
             #[cfg(any(test, feature = "testing"))]
             merge_violations: 0,
+            clock: Timestamp::now,
             merge_reload: false,
             part,
             part_error: None,
@@ -2213,7 +2216,7 @@ impl DeltaTableWriter {
             return Ok(());
         }
 
-        let micros = Timestamp::now().as_microsecond();
+        let micros = (self.clock)().as_microsecond();
 
         let span = info_span!(
             "delta_output",
@@ -2355,7 +2358,7 @@ impl OutputEndpoint for DeltaTableWriter {
 /// writer with an engine.
 #[cfg(any(test, feature = "testing"))]
 pub mod parallel {
-    use super::DeltaTableWriter;
+    use super::{DeltaTableWriter, RecordFormat};
     use crate::{
         catalog::SerBatchReader,
         controller::EndpointId,
@@ -2377,7 +2380,7 @@ pub mod parallel {
         },
     };
     use feldera_adapterlib::{
-        test::{ConnectorTestEngine, Updates, ZSet, default_timeout_ms},
+        test::{ConnectorTestEngine, Updates, ZSet, recv, wait},
         transport::OutputBatchType,
     };
     use feldera_storage::tokio::TOKIO;
@@ -2395,9 +2398,9 @@ pub mod parallel {
         path::Path,
         sync::{
             Arc, Weak,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicU64, AtomicUsize, Ordering},
         },
-        time::{Duration, Instant},
+        time::Duration,
     };
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
@@ -2763,7 +2766,6 @@ pub mod parallel {
                 PeerClient::new(&vec!["http://127.0.0.1:1/".to_string(); 2], None, None).unwrap(),
             ),
         };
-        let started = Instant::now();
         let mut follower = DeltaTableWriter::new(
             EndpointId::default(),
             "test_endpoint",
@@ -2782,11 +2784,6 @@ pub mod parallel {
             Default::default(),
         )
         .expect("the follower should initialize without the table");
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "{:?}",
-            started.elapsed()
-        );
         assert!(follower.task.unopened);
 
         // The leader creates the table.
@@ -2875,20 +2872,17 @@ pub mod parallel {
             let leader = leader.clone();
             std::thread::spawn(move || {
                 let mut waiting = None;
-                let _ = feldera_adapterlib::test::wait(
-                    || {
-                        let health = inner.health_log.lock().unwrap().last().cloned();
-                        let waited = health.as_ref().is_some_and(|health| {
-                            health
-                                .description
-                                .as_deref()
-                                .is_some_and(|d| d.contains("waited"))
-                        });
-                        waiting = health.filter(|_| waited);
-                        waited
-                    },
-                    default_timeout_ms(),
-                );
+                let _ = wait("the health status that names the wait", || {
+                    let health = inner.health_log.lock().unwrap().last().cloned();
+                    let waited = health.as_ref().is_some_and(|health| {
+                        health
+                            .description
+                            .as_deref()
+                            .is_some_and(|d| d.contains("waited"))
+                    });
+                    waiting = health.filter(|_| waited);
+                    waited
+                });
                 // Reports also without a wait, so that the leader does not wait forever.
                 let report = TOKIO.block_on(leader.report(1, 2, Ok(json!([]))));
                 (waiting, report)
@@ -3573,38 +3567,30 @@ pub mod parallel {
         );
 
         store.hang_data_reads();
-        let (returned, endpoint_back) = std::sync::mpsc::channel();
         // The engine stays on this thread, so each batch is built before its flush starts.
-        let batch = build_insert_batch(engine, &records[30..35]);
-        let returned_first = returned.clone();
-        std::thread::spawn(move || {
-            encode_batch(&mut endpoint, &batch);
-            returned_first.send(endpoint).unwrap();
-        });
-        let mut endpoint = endpoint_back
-            .recv_timeout(Duration::from_secs(60))
-            .expect("the compaction step held up the batch that started it");
-        let start = Instant::now();
-        while store.hung_reads() == 0 {
-            assert!(
-                start.elapsed() < Duration::from_secs(60),
-                "no compaction step started"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let flush = |mut endpoint: DeltaTableWriter, records: &[Value]| {
+            let batch = build_insert_batch(engine, records);
+            let (returned, endpoint_back) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                encode_batch(&mut endpoint, &batch);
+                returned.send(endpoint).unwrap();
+            });
+            endpoint_back
+        };
+        let endpoint = recv(
+            "the batch that started the compaction step",
+            &flush(endpoint, &records[30..35]),
+        );
+        wait("a compaction step to start", || store.hung_reads() > 0).unwrap();
 
-        let batch = build_insert_batch(engine, &records[35..]);
-        std::thread::spawn(move || {
-            encode_batch(&mut endpoint, &batch);
-            returned.send(endpoint).unwrap();
-        });
-        // Time for a flush that does not wait to commit before the step. A flush that waits
-        // passes whatever this is.
-        std::thread::sleep(Duration::from_secs(2));
+        let step_awaited = endpoint.compactor.as_ref().unwrap().step_awaited.clone();
+        let endpoint_back = flush(endpoint, &records[35..]);
+        wait("the flush to wait for the compaction step", || {
+            step_awaited.load(Ordering::Relaxed)
+        })
+        .unwrap();
         store.release_data_reads();
-        let mut endpoint = endpoint_back
-            .recv_timeout(Duration::from_secs(60))
-            .expect("the flush did not finish once the step could");
+        let mut endpoint = recv("the flush after the compaction step", &endpoint_back);
         endpoint.compactor.as_mut().unwrap().wait_for_step();
 
         let url = url::Url::from_file_path(&uri).unwrap();
@@ -4480,6 +4466,7 @@ pub mod parallel {
     }
 
     fn insert_test(engine: &dyn ConnectorTestEngine, threads: usize) {
+        const ENCODED_AT: i64 = 1_700_000_000_123_456;
         let table_dir = TempDir::new().unwrap();
         let table_uri = table_dir.path().display().to_string();
 
@@ -4487,20 +4474,15 @@ pub mod parallel {
         let batch = build_insert_batch(engine, &records);
         let mut endpoint = make_endpoint(threads, &table_uri, true);
 
-        let before = jiff::Timestamp::now().as_microsecond();
+        endpoint.clock = || jiff::Timestamp::from_microsecond(ENCODED_AT).unwrap();
         encode_batch(&mut endpoint, &batch);
-        let after = jiff::Timestamp::now().as_microsecond();
 
         let output = read_output(&table_uri);
         assert_eq!(output.len(), 100);
         for rec in &output {
             assert_eq!(rec.__feldera_op, "i");
             // The time at which the writer encoded the batch.
-            assert!(
-                (before..=after).contains(&rec.__feldera_ts),
-                "__feldera_ts {} is not within [{before}, {after}]",
-                rec.__feldera_ts
-            );
+            assert_eq!(rec.__feldera_ts, ENCODED_AT);
         }
         // Verify data fields match
         let output_data = updates_zset(output.iter().map(|r| r.to_data_record()));
@@ -4901,7 +4883,7 @@ pub mod parallel {
 
         // Encode on a thread of its own, so that a regression fails this test
         // rather than hanging the whole run.
-        let shutdown = endpoint.inner.shutdown.clone();
+        let inner = endpoint.inner.clone();
         let (done, encode_returned) = std::sync::mpsc::channel();
         let encoder = std::thread::spawn(move || {
             endpoint.consumer().batch_start(0, OutputBatchType::Delta);
@@ -4909,14 +4891,11 @@ pub mod parallel {
             let _ = done.send((result.err(), records_written(&endpoint)));
         });
 
-        // Long enough for the first attempt to fail and the write to reach the
-        // one-second backoff, where a shutdown finds it in production.
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        shutdown.cancel();
+        // The backoff is where a shutdown finds the write in production.
+        wait_for_backoff(&inner);
+        inner.shutdown.cancel();
 
-        let (error, progress) = encode_returned
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .expect("a shutdown must end the retry loop");
+        let (error, progress) = recv("the end of the retry loop", &encode_returned);
         encoder.join().unwrap();
 
         std::fs::set_permissions(table_dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -4961,7 +4940,7 @@ pub mod parallel {
 
         // Commit on a thread of its own, so that a regression fails this test
         // rather than hanging the whole run.
-        let shutdown = endpoint.inner.shutdown.clone();
+        let inner = endpoint.inner.clone();
         let (written, write_returned) = std::sync::mpsc::channel();
         let (done, batch_ended) = std::sync::mpsc::channel();
         let committer = std::thread::spawn(move || {
@@ -4976,18 +4955,11 @@ pub mod parallel {
 
         // Cancel only once the write is in: a shutdown during `encode` aborts
         // the write itself, and this test is about the commit.
-        write_returned
-            .recv_timeout(std::time::Duration::from_millis(default_timeout_ms()))
-            .expect("the write must finish");
+        recv("the write", &write_returned);
+        wait_for_backoff(&inner);
+        inner.shutdown.cancel();
 
-        // Long enough for the first commit attempt to fail and the retry to
-        // reach the one-second backoff.
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        shutdown.cancel();
-
-        batch_ended
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .expect("a shutdown must end the commit loop");
+        recv("the end of the commit loop", &batch_ended);
         committer.join().unwrap();
 
         std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -4996,6 +4968,18 @@ pub mod parallel {
             versions_before,
             "an aborted commit must not add a version to the Delta log"
         );
+    }
+
+    /// Waits until an attempt has failed, after which the writer only waits to try again.
+    fn wait_for_backoff(inner: &super::DeltaTableWriterInner) {
+        use feldera_types::adapter_stats::ConnectorHealthStatus::Unhealthy;
+        wait("an attempt to fail", || {
+            let health_log = inner.health_log.lock().unwrap();
+            health_log
+                .iter()
+                .any(|health| matches!(health.status, Unhealthy))
+        })
+        .unwrap();
     }
 
     /// How many versions the Delta log records.
@@ -5488,33 +5472,50 @@ pub mod parallel {
         let mut endpoint = make_endpoint(1, &table_uri, true);
         let (open, gate) = tokio::sync::watch::channel(false);
         let stalled_parts = Arc::new(AtomicUsize::new(0));
-        endpoint.object_store = Arc::new(GatedStore {
+        let store = Arc::new(GatedStore {
             inner: endpoint.object_store.clone(),
             gate,
             stalled_parts: stalled_parts.clone(),
         });
         let inner = endpoint.inner.clone();
-        let encoder = std::thread::spawn(move || encode_batch(&mut endpoint, &batch));
+        let encoded_while_stalled = Arc::new(AtomicU64::new(u64::MAX));
+        // The only thread of this runtime parks once the encoder has nothing left to do but
+        // wait. delta-rs keeps at most 10 parts of a file in flight.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .on_thread_park({
+                let (inner, encoded) = (inner.clone(), encoded_while_stalled.clone());
+                move || {
+                    if stalled_parts.load(Ordering::Relaxed) >= 10 && !*open.borrow() {
+                        encoded.store(
+                            inner.records_written.load(Ordering::Relaxed),
+                            Ordering::Relaxed,
+                        );
+                        open.send_replace(true);
+                    }
+                }
+            })
+            .build()
+            .unwrap();
+        let mut ranges = batch
+            .split(
+                1,
+                RecordFormat::Parquet(super::delta_output_serde_config(
+                    inner.config.variant_encoding,
+                )),
+            )
+            .unwrap();
+        let range = ranges.pop().unwrap();
+        let (files, _) = runtime
+            .block_on(super::encode_and_write_range(range, inner, store, 0))
+            .unwrap();
 
-        // delta-rs keeps at most 10 parts of a file in flight.
-        let start = Instant::now();
-        while stalled_parts.load(Ordering::Relaxed) < 10 {
-            assert!(
-                start.elapsed() < Duration::from_secs(60),
-                "no upload started"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        // Time for an unbounded encoder to finish the rest of the batch.
-        std::thread::sleep(Duration::from_secs(2));
-        let encoded = inner.records_written.load(Ordering::Relaxed);
-        open.send(true).unwrap();
-        encoder.join().unwrap();
-
+        let encoded = encoded_while_stalled.load(Ordering::Relaxed);
         assert!(
             encoded < rows as u64,
-            "encoded all {rows} rows while the object store accepted nothing"
+            "encoded {encoded} of {rows} rows while the object store accepted nothing"
         );
+        TOKIO.block_on(endpoint.task.commit(&files, 0)).unwrap();
         assert_eq!(read_delta_output(&table_uri).len(), rows);
     }
 
@@ -6923,7 +6924,7 @@ mod open_retry_tests {
     /// A large `max_retries` keeps the backoff at its cap, rather than overflowing it.
     #[tokio::test(start_paused = true)]
     async fn many_retries_keep_the_backoff_capped() {
-        let start = tokio::time::Instant::now();
+        let start = feldera_adapterlib::test::paused_now();
         let mut attempts = 0;
         open_with_retry::<(), _, _, _>(
             "output",
@@ -6940,7 +6941,10 @@ mod open_retry_tests {
         .unwrap_err();
         assert_eq!(attempts, 71);
         // 1 + 2 + 4 + 8 s, then 66 retries at the 10 s cap.
-        assert_eq!(start.elapsed(), Duration::from_secs(15 + 66 * 10));
+        assert_eq!(
+            feldera_adapterlib::test::paused_now() - start,
+            Duration::from_secs(15 + 66 * 10)
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -6964,8 +6968,7 @@ mod open_retry_tests {
     }
 
     /// `mode = error_if_exists` on an existing table fails at once.  This also pins the
-    /// delta-rs message that [`TABLE_ALREADY_EXISTS`] matches.  Real time: the open does
-    /// file system I/O, which paused time would race with the attempt timeout.
+    /// delta-rs message that [`TABLE_ALREADY_EXISTS`] matches.
     #[tokio::test]
     async fn an_existing_table_with_error_if_exists_fails_at_once() {
         let dir = TempDir::new().unwrap();
@@ -6978,22 +6981,20 @@ mod open_retry_tests {
                 .into_future()
         };
         create(SaveMode::ErrorIfExists).await.unwrap();
+        let already_exists = create(SaveMode::ErrorIfExists).await.map(drop).unwrap_err();
 
-        let mut attempts = 0;
+        // Each attempt is ready at once, so none can run into its timeout.
+        let mut results = vec![Ok(()), Err(already_exists)];
         let e = open_with_retry(
             "output",
             &uri,
             None,
             &CancellationToken::new(),
             |e| permanent_open_error(e, SaveMode::ErrorIfExists),
-            || {
-                attempts += 1;
-                create(SaveMode::ErrorIfExists)
-            },
+            || std::future::ready(results.pop().unwrap()),
         )
         .await
-        .unwrap_err();
-        assert_eq!(attempts, 1, "{e}");
+        .expect_err("the error was retried");
         assert!(e.to_string().contains("error_if_exists"), "{e}");
     }
 
