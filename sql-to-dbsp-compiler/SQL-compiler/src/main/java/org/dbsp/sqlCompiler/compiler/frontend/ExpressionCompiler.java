@@ -1383,12 +1383,11 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                     operand.getType().asSqlString() +
                     " to " + type.asSqlString(), node);
         }
-        // This probably cannot happen, because one cannot specify type
-        // nullability in SAFE_CAST expressions, but it's not harmful to check.
-        if (safe && !type.mayBeNull)
-            throw new CompilationError("SAFE_CAST function cannot convert to a non-nullable type " +
-                    operand.getType().asSqlString() +
-                    " to " + type.asSqlString(), node);
+        // Every value converts to VARIANT, so SAFE_CAST is the same as CAST
+        if (type.is(DBSPTypeVariant.class))
+            safe = false;
+        Utilities.enforce(!safe || type.mayBeNull,
+                () -> "SAFE_CAST with a result type that is not nullable " + type.asSqlString());
         operand = operand.applyCloneIfNeeded();
         if (operand.getType().is(DBSPTypeVariant.class)) {
             // A cast from VARIANT is safe: a value, or a part of a value, that cannot convert gives NULL.
