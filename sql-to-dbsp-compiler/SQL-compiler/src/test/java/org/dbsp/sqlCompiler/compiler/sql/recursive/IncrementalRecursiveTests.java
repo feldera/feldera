@@ -11,6 +11,41 @@ import java.util.Map;
 
 /** Tests with recursive queries and incremental compilation */
 public class IncrementalRecursiveTests extends BaseSQLTests {
+    /** A recursive view is DISTINCT, even when the optimizer removes the recursion */
+    @Test
+    public void issue8662() {
+        // Validated on Postgres, using UNION instead of UNION ALL
+        var ccs = this.getCCS("""
+                CREATE TABLE edges (src INT, dst INT);
+                DECLARE RECURSIVE VIEW reach (src INT, dst INT);
+                CREATE VIEW reach AS
+                SELECT src, dst FROM edges
+                UNION ALL
+                SELECT r.src, e.dst FROM reach AS r JOIN edges AS e ON r.dst = e.src WHERE FALSE;
+                DECLARE RECURSIVE VIEW a (src INT, dst INT);
+                DECLARE RECURSIVE VIEW b (src INT, dst INT);
+                CREATE VIEW a AS SELECT src, dst FROM edges UNION ALL SELECT src, dst FROM b;
+                CREATE VIEW b AS SELECT src, dst FROM edges UNION ALL SELECT src, dst FROM a WHERE FALSE;""");
+        String inserted = """
+                 src | dst | weight
+                --------------------
+                   1 |   2 | 1
+                   2 |   3 | 1""";
+        ccs.stepMultiView("INSERT INTO edges VALUES (1, 2), (1, 2), (2, 3);",
+                Map.of("reach", inserted, "a", inserted, "b", inserted));
+        String unchanged = """
+                 src | dst | weight
+                --------------------""";
+        ccs.stepMultiView("REMOVE FROM edges VALUES (1, 2);",
+                Map.of("reach", unchanged, "a", unchanged, "b", unchanged));
+        String removed = """
+                 src | dst | weight
+                --------------------
+                   1 |   2 | -1""";
+        ccs.stepMultiView("REMOVE FROM edges VALUES (1, 2);",
+                Map.of("reach", removed, "a", removed, "b", removed));
+    }
+
     @Override
     public CompilerOptions testOptions() {
         CompilerOptions options = super.testOptions();
