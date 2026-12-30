@@ -1203,6 +1203,25 @@ public class CastTests extends SqlIoTest {
                    |   |   | 3 | 1""");
     }
 
+    @Test
+    public void issue8649() {
+        // Validated on DuckDB, except the VARIANT with a JSON null
+        var ccs = this.getCCS("""
+                CREATE TABLE items(id INT NOT NULL, a INT ARRAY NOT NULL, r ROW(x INT NULL) NOT NULL);
+                CREATE VIEW v AS SELECT
+                  CAST(SAFE_CAST(id AS VARIANT) AS INT) AS i,
+                  CAST(SAFE_CAST(a AS VARIANT)[1] AS INT) AS a,
+                  CAST(SAFE_CAST(r AS VARIANT)['x'] AS INT) AS r,
+                  CAST(SAFE_CAST(5 AS VARIANT) AS INT) AS c,
+                  CAST(SAFE_CAST(CAST(id AS VARIANT) AS VARIANT) AS INT) AS v,
+                  TO_JSON(SAFE_CAST(VARIANTNULL() AS VARIANT)) AS n
+                FROM items;""");
+        ccs.stepWeightOne("INSERT INTO items VALUES (2, ARRAY[3], ROW(4));", """
+                 i | a | r | c | v | n
+                --------------------------
+                 2 | 3 | 4 | 5 | 2 | null""");
+    }
+
     /** A safe and an unsafe cast of the same value to the same type */
     @Test
     public void safeAndUnsafeCast() {
