@@ -54,7 +54,8 @@ public final class DBSPDoubleLiteral extends DBSPFPLiteral implements IsNumericL
 
     public DBSPDoubleLiteral(CalciteObject node, DBSPType type, @Nullable Double value) {
         super(node, type, value);
-        this.value = value;
+        // The sum with 0 changes -0 to 0; SQL has only one zero
+        this.value = value == null ? null : value + 0.0;
     }
 
     public DBSPDoubleLiteral(@Nullable Double f, boolean nullable) {

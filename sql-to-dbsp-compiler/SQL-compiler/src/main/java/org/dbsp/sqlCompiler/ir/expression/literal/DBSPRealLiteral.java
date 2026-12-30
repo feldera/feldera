@@ -46,7 +46,8 @@ public final class DBSPRealLiteral extends DBSPFPLiteral implements IsNumericLit
 
     public DBSPRealLiteral(CalciteObject node, DBSPType type, @Nullable Float value) {
         super(node, type, value);
-        this.value = value;
+        // The sum with 0 changes -0 to 0; SQL has only one zero
+        this.value = value == null ? null : value + 0.0f;
     }
 
     @SuppressWarnings("unused")
