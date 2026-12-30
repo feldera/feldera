@@ -9,6 +9,73 @@ import java.util.List;
 import java.util.Map;
 
 public class Regression4Tests extends SqlIoTest {
+    /** LEFT JOIN UNNEST accepts an array that a function with a lambda computes */
+    @Test
+    public void issue8708() {
+        // Validated on DuckDB
+        var ccs = this.getCCS("""
+                CREATE TABLE box (id INT, k INT, parts INT ARRAY);
+                CREATE VIEW v AS SELECT box.id, u.w
+                FROM box LEFT JOIN UNNEST(TRANSFORM(box.parts, x -> x + 1)) AS u (w) ON TRUE;
+                CREATE VIEW f AS SELECT box.id, u.w
+                FROM box LEFT JOIN UNNEST(ARRAY_FILTER(box.parts, x -> x > 10)) AS u (w) ON TRUE;
+                CREATE VIEW a AS SELECT box.id, u.w
+                FROM box OUTER APPLY UNNEST(TRANSFORM(box.parts, x -> x + box.k)) AS u (w);
+                CREATE VIEW o AS SELECT box.id, u.w, u.o
+                FROM box LEFT JOIN UNNEST(TRANSFORM(box.parts, x -> x + 1)) WITH ORDINALITY AS u (w, o) ON TRUE;
+                CREATE VIEW n AS SELECT box.id
+                FROM box LEFT JOIN UNNEST(TRANSFORM(box.parts, x -> x + 1)) AS u (w) ON TRUE WHERE u.w IS NULL;
+                CREATE VIEW t AS SELECT box.id, u.w, t.z
+                FROM box LEFT JOIN UNNEST(TRANSFORM(box.parts, x -> x + 1)) AS u (w) ON TRUE
+                LEFT JOIN UNNEST(ARRAY_FILTER(box.parts, x -> x > 10)) AS t (z) ON TRUE;""");
+        ccs.stepMultiView("""
+                INSERT INTO box VALUES (1, 100, ARRAY[10, 20]), (2, 200, NULL),
+                                       (3, 300, ARRAY()), (4, 400, ARRAY[NULL, 5]);""", Map.of("v", """
+                 id | w  | weight
+                ------------------
+                  1 | 11 | 1
+                  1 | 21 | 1
+                  2 |    | 1
+                  3 |    | 1
+                  4 |  6 | 1
+                  4 |    | 1""", "f", """
+                 id | w  | weight
+                ------------------
+                  1 | 20 | 1
+                  2 |    | 1
+                  3 |    | 1
+                  4 |    | 1""", "a", """
+                 id | w   | weight
+                -------------------
+                  1 | 110 | 1
+                  1 | 120 | 1
+                  2 |     | 1
+                  3 |     | 1
+                  4 | 405 | 1
+                  4 |     | 1""", "o", """
+                 id | w  | o | weight
+                ----------------------
+                  1 | 11 | 1 | 1
+                  1 | 21 | 2 | 1
+                  2 |    |   | 1
+                  3 |    |   | 1
+                  4 |    | 1 | 1
+                  4 |  6 | 2 | 1""", "n", """
+                 id | weight
+                -------------
+                  2 | 1
+                  3 | 1
+                  4 | 1""", "t", """
+                 id | w  | z  | weight
+                -----------------------
+                  1 | 11 | 20 | 1
+                  1 | 21 | 20 | 1
+                  2 |    |    | 1
+                  3 |    |    | 1
+                  4 |  6 |    | 1
+                  4 |    |    | 1"""));
+    }
+
     /** A query with a CTE that the compiler cannot decorrelate reports that error */
     @Test
     public void issue8719() {
