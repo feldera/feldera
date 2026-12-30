@@ -26,6 +26,7 @@ package org.dbsp.sqlCompiler.ir.type.derived;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.dbsp.sqlCompiler.compiler.backend.JsonDecoder;
 import org.dbsp.sqlCompiler.compiler.errors.InternalCompilerError;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ProgramIdentifier;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.InnerVisitor;
@@ -38,6 +39,7 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.util.IIndentStream;
+import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
@@ -116,7 +118,23 @@ public class DBSPTypeTuple extends DBSPTypeTupleBase {
         return Arrays.hashCode(tupFields);
     }
 
-    // Field names are ingored when comparing types!
+    /** The names of the fields; empty if they are not known */
+    List<ProgramIdentifier> fieldNames() {
+        return this.originalStruct == null ? List.of() : Linq.list(this.originalStruct.getFieldNames());
+    }
+
+    @Override
+    public boolean sameFieldNames(DBSPType type) {
+        DBSPTypeTuple other = type.to(DBSPTypeTuple.class);
+        if (!this.fieldNames().equals(other.fieldNames()))
+            return false;
+        for (int i = 0; i < this.tupFields.length; i++)
+            if (!this.tupFields[i].sameFieldNames(other.tupFields[i]))
+                return false;
+        return true;
+    }
+
+    // Field names are ignored when comparing types!
     @Override
     public boolean sameType(DBSPType type) {
         if (!super.sameNullability(type))

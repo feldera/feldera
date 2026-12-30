@@ -9,6 +9,37 @@ import java.util.List;
 import java.util.Map;
 
 public class Regression4Tests extends SqlIoTest {
+    /** A cast to a ROW type that changes only the names of the fields keeps the new names */
+    @Test
+    public void issue8645() {
+        // Validated on DuckDB
+        var ccs = this.getCCS("""
+                CREATE TABLE places (x INT, y INT);
+                CREATE LOCAL VIEW renamed AS SELECT
+                   CAST(ROW(x, y) AS ROW(px INT NULL, py INT NULL)) AS r,
+                   CAST(ARRAY(ROW(x, y)) AS ROW(px INT NULL, py INT NULL) ARRAY) AS a,
+                   CAST(ROW(ROW(x, y), x) AS ROW(q ROW(px INT NULL, py INT NULL), z INT NULL)) AS n
+                FROM places;
+                CREATE VIEW v AS SELECT CAST(CAST(r AS VARIANT)['px'] AS INT) AS px FROM renamed;
+                CREATE VIEW j AS SELECT TO_JSON(CAST(r AS VARIANT)) AS r, TO_JSON(CAST(a AS VARIANT)) AS a,
+                   TO_JSON(CAST(n AS VARIANT)) AS n FROM renamed;
+                -- Two casts of the same value to different names
+                CREATE VIEW two AS SELECT
+                   TO_JSON(CAST(CAST(ROW(x, y) AS ROW(a INT NULL, b INT NULL)) AS VARIANT)) AS p,
+                   TO_JSON(CAST(CAST(ROW(x, y) AS ROW(c INT NULL, d INT NULL)) AS VARIANT)) AS q
+                FROM places;""").withStringTrim();
+        ccs.stepMultiView("INSERT INTO places VALUES (1, 2);", Map.of("v", """
+                 px | weight
+                -------------
+                  1 | 1""", "j", """
+                 r               | a                 | n                           | weight
+                ---------------------------------------------------------------------------
+                 {"px":1,"py":2} | [{"px":1,"py":2}] | {"q":{"px":1,"py":2},"z":1} | 1""", "two", """
+                 p             | q             | weight
+                ----------------------------------------
+                 {"a":1,"b":2} | {"c":1,"d":2} | 1"""));
+    }
+
     /** A constant in GROUP BY or ORDER BY must be an integer */
     @Test
     public void issue8718() {

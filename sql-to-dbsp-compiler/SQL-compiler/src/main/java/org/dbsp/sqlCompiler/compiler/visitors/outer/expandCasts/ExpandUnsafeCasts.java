@@ -60,7 +60,7 @@ public class ExpandUnsafeCasts extends ExpressionTranslator {
         DBSPVariablePath var = source.ref().var();
         DBSPExpression convertValue = var.deref();
         // An identity cast leaves the bare element, which must be copied out of the reference
-        if (source.sameType(dest))
+        if (source.sameType(dest) && source.sameFieldNames(dest))
             return convertValue.applyCloneIfNeeded().closure(var);
         // The conversion takes the element by value; an array or a map element too
         DBSPType elementType = convertValue.getType();
@@ -238,7 +238,8 @@ public class ExpandUnsafeCasts extends ExpressionTranslator {
         } else if (sourceType.is(DBSPTypeArray.class)) {
             DBSPTypeArray sourceVecType = sourceType.to(DBSPTypeArray.class);
             // If the element type does not match, need to convert all elements
-            if (!type.getElementType().equals(sourceVecType.getElementType())) {
+            if (!type.getElementType().sameType(sourceVecType.getElementType())
+                    || !type.sameFieldNames(sourceVecType)) {
                 if (sourceVecType.getElementType().is(DBSPTypeAny.class)) {
                     if (source.is(DBSPArrayExpression.class)) {
                         DBSPArrayExpression arr = source.to(DBSPArrayExpression.class);
@@ -331,7 +332,7 @@ public class ExpandUnsafeCasts extends ExpressionTranslator {
         }
 
         Utilities.enforce(!castType.isSafe());
-        if (type.sameTypeIgnoringNullability(sourceType)) {
+        if (type.sameTypeIgnoringNullability(sourceType) && type.sameFieldNames(sourceType)) {
             if (type.sameType(sourceType)) {
                 result = expression.source;
             } else if (type.mayBeNull) {
