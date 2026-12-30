@@ -1095,6 +1095,49 @@ fn test_resume_from_deleted_offsets_resumes_earliest() {
     receiver.expect_buffering(5);
 }
 
+/// A checkpoint taken before the first message of a partition whose start
+/// retention moved past 0 records that start, so it can resume
+/// (feldera/cloud#2495).  Partition 0 still holds records; partition 1 is idle
+/// with all of its records deleted, so it never receives a message.
+#[test]
+fn test_checkpoint_before_first_message_resumes() {
+    init_test_logger();
+
+    let topic = "kafka_ft_checkpoint_before_first_message";
+    let kafka_resources = KafkaResources::create_topics(&[(topic, 2)]);
+    let producer = TestProducer::new();
+    producer.send_to_topic_partition(&vec![b"m".to_vec(); 10], topic, 0);
+    producer.send_to_topic_partition(&vec![b"m".to_vec(); 5], topic, 1);
+    producer.flush();
+    kafka_resources.delete_records(topic, 0, 5);
+    kafka_resources.delete_records(topic, 1, 5);
+
+    // Checkpoint a reader that never ran.
+    let (endpoint, receiver, reader) = create_reader(topic, None, false);
+    reader.queue(false);
+    let metadata = Metadata {
+        offsets: vec![5..5, 5..5],
+        shard: None,
+        partitions: None,
+    };
+    receiver.expect(vec![ConsumerCall::Extended {
+        num_records: 0,
+        metadata: serde_json::to_value(&metadata).unwrap(),
+    }]);
+    drop(endpoint);
+    drop(receiver);
+    drop(reader);
+
+    // Resume from that checkpoint and read the rest of both partitions.
+    let (_endpoint, receiver, reader) =
+        create_reader(topic, Some(serde_json::to_value(&metadata).unwrap()), false);
+    reader.extend();
+    receiver.expect_buffering(5);
+    producer.send_to_topic_partition(&[b"m".to_vec()], topic, 1);
+    producer.flush();
+    receiver.expect_buffering(1);
+}
+
 /// A replay that fails to flush a record reports a fatal error and stops,
 /// without flushing the records after it.
 #[test]
