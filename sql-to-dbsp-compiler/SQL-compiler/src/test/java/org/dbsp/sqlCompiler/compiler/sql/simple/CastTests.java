@@ -1239,4 +1239,18 @@ public class CastTests extends SqlIoTest {
                  13 | 12 |    | 1 | 7 |   | 1
                     |    |    |   |   |   | 1""");
     }
+
+    /** A CAST with a FORMAT is rejected for columns and for constants */
+    @Test
+    public void issue8631() {
+        for (String cast : List.of(
+                "CAST(d AS VARCHAR FORMAT 'DD/MM/YYYY')",
+                "CAST(s AS DATE FORMAT 'DD/MM/YYYY')",
+                "CAST(DATE '2024-07-09' AS VARCHAR FORMAT 'DD/MM/YYYY')"))
+            this.statementsFailingInCompilation("""
+                    CREATE TABLE t (d DATE, s VARCHAR);
+                    CREATE VIEW v AS SELECT %s AS x FROM t;""".formatted(cast), """
+                    CAST with a FORMAT is not supported.
+                    See https://docs.feldera.com/sql/unsupported-operations#cast-with-format""");
+    }
 }

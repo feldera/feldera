@@ -53,11 +53,15 @@ import java.util.function.UnaryOperator;
  *   <li>comparisons between a ROW value and a scalar sub-query.</li>
  * </ul>
  *
+ * <p>Rejects {@code CAST} with a {@code FORMAT}.
+ *
  * <p>Also rejects {@code SIMILAR TO}, {@code MODE(DISTINCT ...)}, {@code WITHIN DISTINCT},
  * window functions with {@code DISTINCT}, {@code ORDER BY}, or {@code FILTER} where a window does
  * not support them, data types with a charset other than UTF-8, and
  * operations that need the date of a TIME value. */
 public class FelderaSqlValidator extends SqlValidatorImpl {
+    public static final Documentation.Link CAST_FORMAT_DOCUMENTATION =
+            new Documentation.Link("sql/unsupported-operations", "cast-with-format");
     public static final Documentation.Link DISTINCT_WINDOW_DOCUMENTATION =
             new Documentation.Link("sql/unsupported-operations", "distinct-in-window-aggregates");
     public static final Documentation.Link WINDOW_CLAUSES_DOCUMENTATION =
@@ -255,6 +259,14 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
         }
     }
 
+    /** Throw if 'call' is a CAST with a FORMAT */
+    private void checkCastFormat(SqlCall call) {
+        // The operands are the value, the type, and the optional format
+        if (call.getKind() == SqlKind.CAST && call.operandCount() > 2)
+            throw new UnsupportedException("CAST with a FORMAT is not supported.\n" +
+                    CAST_FORMAT_DOCUMENTATION.citation(), this.getPositionRange(call));
+    }
+
     /** True if the type of 'node' is known, and it is TIME */
     private boolean isTime(SqlNode node) {
         RelDataType type = this.getValidatedNodeTypeIfKnown(node);
@@ -290,6 +302,7 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
         // After the derivation, which resolves the functions named in the call
         if (expr instanceof SqlCall call) {
             this.checkUnsupported(call);
+            this.checkCastFormat(call);
             this.checkTimeOperands(call);
         }
         return type;

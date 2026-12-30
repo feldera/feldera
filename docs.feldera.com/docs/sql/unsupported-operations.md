@@ -180,6 +180,13 @@ place of an ordering, and see
 [comparing `ROW` values](comparisons.md#comparing-row-values) for the
 accepted rewrite of each form.
 
+## `CAST` with `FORMAT`
+
+The `FORMAT` clause of a cast, as in `CAST(d AS VARCHAR FORMAT
+'DD/MM/YYYY')`, is not supported.  Use the functions that
+[format and parse dates and times](datetime.md#format_date), which have
+a different syntax for the format: `FORMAT_DATE('%d/%m/%Y', d)`.
+
 ## `TIME` with timezone
 
 The type `TIME WITH TIME ZONE` is not supported.
