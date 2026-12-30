@@ -1096,8 +1096,8 @@ fn test_resume_from_deleted_offsets_resumes_earliest() {
 }
 
 /// A checkpoint taken before the first message of a partition whose start
-/// retention moved past 0 records that start, so it can resume
-/// (feldera/cloud#2495).  Partition 0 still holds records; partition 1 is idle
+/// retention moved past 0 records that start, so it can resume.
+/// Partition 0 still holds records; partition 1 is idle
 /// with all of its records deleted, so it never receives a message.
 #[test]
 fn test_checkpoint_before_first_message_resumes() {
@@ -1136,6 +1136,43 @@ fn test_checkpoint_before_first_message_resumes() {
     producer.send_to_topic_partition(&[b"m".to_vec()], topic, 1);
     producer.flush();
     receiver.expect_buffering(1);
+}
+
+/// With `start_from: timestamp` and no match, a checkpoint taken before the
+/// first message records the end of the partition, and the reader then reads
+/// the records that follow it.
+#[test]
+fn test_checkpoint_before_first_message_timestamp_past_end() {
+    init_test_logger();
+
+    let topic = "kafka_ft_checkpoint_timestamp_past_end";
+    let _kafka_resources = KafkaResources::create_topics(&[(topic, 1)]);
+    let producer = TestProducer::new();
+    producer.send_to_topic_partition(&vec![b"m".to_vec(); 5], topic, 0);
+    producer.flush();
+
+    let future = Timestamp::now().to_millis().unwrap() + 3_600_000;
+    let (_endpoint, receiver, reader) = create_reader_config(
+        topic,
+        None,
+        false,
+        json!({"start_from": {"timestamp": future}}),
+    );
+    reader.queue(false);
+    let metadata = Metadata {
+        offsets: vec![5..5],
+        shard: None,
+        partitions: None,
+    };
+    receiver.expect(vec![ConsumerCall::Extended {
+        num_records: 0,
+        metadata: serde_json::to_value(&metadata).unwrap(),
+    }]);
+
+    reader.extend();
+    producer.send_to_topic_partition(&vec![b"m".to_vec(); 2], topic, 0);
+    producer.flush();
+    receiver.expect_buffering(2);
 }
 
 /// A replay that fails to flush a record reports a fatal error and stops,

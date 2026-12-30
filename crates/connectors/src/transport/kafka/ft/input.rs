@@ -656,6 +656,17 @@ impl KafkaFtInputReaderInner {
             })
             .collect::<AnyResult<Vec<_>>>()?;
 
+        // Start at the end that the checkpoint records.  librdkafka would look
+        // up `End` again later and skip the records that arrive in between.
+        let initial_offsets = initial_offsets
+            .into_iter()
+            .zip(&next_offsets)
+            .map(|(offset, next_offset)| match offset {
+                Offset::End => Offset::Offset(*next_offset),
+                offset => offset,
+            })
+            .collect::<Vec<_>>();
+
         let mut assignment = TopicPartitionList::new();
 
         for (partition, offset) in partitions.iter().zip(initial_offsets) {
