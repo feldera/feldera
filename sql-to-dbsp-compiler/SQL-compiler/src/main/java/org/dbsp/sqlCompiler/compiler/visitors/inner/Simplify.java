@@ -93,6 +93,7 @@ import javax.annotation.Nullable;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
+import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
@@ -360,8 +361,9 @@ public class Simplify extends ExpressionTranslator {
                         && Utilities.fractionalDigits(trimmed) <= 6) {
                     try {
                         TimestampString ts = new TimestampString(trimmed);
+                        new DateString(trimmed.substring(0, 10)); // requires a year from 0001 through 9999
                         result = new DBSPTimestampLiteral(lit.getNode(), type, ts);
-                    } catch (DateTimeParseException | IllegalArgumentException ex) {
+                    } catch (DateTimeException | IllegalArgumentException ex) {
                         this.compiler.reportWarning(expression.getSourcePosition(), "Not a TIMESTAMP",
                                 " String " + Utilities.singleQuote(text) +
                                         " cannot be interpreted as a timestamp");
