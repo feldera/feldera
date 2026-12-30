@@ -3,6 +3,7 @@
 
 use crate::{
     Date, MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SECOND, SqlDecimal,
+    SqlResult, SqlRuntimeError,
     operators::{eq, gt, gte, lt, lte, neq},
     plus_Date_Date_LongInterval__, plus_saturating_Date_Date_LongInterval__, sign,
     some_existing_operator, some_function1, some_function2, some_operator,
@@ -708,6 +709,44 @@ pub fn abs_LongInterval(value: LongInterval) -> LongInterval {
 }
 
 some_polymorphic_function1!(abs, LongInterval, LongInterval, LongInterval);
+
+/// Returns `value`, or an error if it is NULL or not positive.
+fn assert_positive_interval<T: Default + PartialOrd + fmt::Display>(
+    value: Option<T>,
+) -> SqlResult<T> {
+    match value {
+        Some(value) if value > T::default() => Ok(value),
+        Some(value) => Err(SqlRuntimeError::with_summary(
+            "Interval must be positive: [value withheld]",
+            format!("Interval must be positive: {value}"),
+        )),
+        None => Err(SqlRuntimeError::fixed("Interval must be positive: NULL")),
+    }
+}
+
+#[doc(hidden)]
+pub fn assert_positive_interval_ShortInterval(value: ShortInterval) -> SqlResult<ShortInterval> {
+    assert_positive_interval(Some(value))
+}
+
+#[doc(hidden)]
+pub fn assert_positive_interval_ShortIntervalN(
+    value: Option<ShortInterval>,
+) -> SqlResult<ShortInterval> {
+    assert_positive_interval(value)
+}
+
+#[doc(hidden)]
+pub fn assert_positive_interval_LongInterval(value: LongInterval) -> SqlResult<LongInterval> {
+    assert_positive_interval(Some(value))
+}
+
+#[doc(hidden)]
+pub fn assert_positive_interval_LongIntervalN(
+    value: Option<LongInterval>,
+) -> SqlResult<LongInterval> {
+    assert_positive_interval(value)
+}
 
 /// Multiply a `LongInterval` by an integer producing a `LongInterval`
 impl Mul<i32> for LongInterval {

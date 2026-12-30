@@ -110,12 +110,12 @@ public final class DBSPApplyExpression extends DBSPApplyBaseExpression {
 
     @Override
     public DBSPExpression deepCopy() {
-        return new DBSPApplyExpression(this.function.deepCopy(), this.getType(),
+        return new DBSPApplyExpression(this.getNode(), this.function.deepCopy(), this.getType(),
                 Linq.map(this.arguments, DBSPExpression::deepCopy, DBSPExpression.class));
     }
 
     public DBSPApplyExpression replaceArguments(DBSPExpression... arguments) {
-        return new DBSPApplyExpression(this.function, this.type, arguments);
+        return new DBSPApplyExpression(this.getNode(), this.function, this.type, arguments);
     }
 
     @Override

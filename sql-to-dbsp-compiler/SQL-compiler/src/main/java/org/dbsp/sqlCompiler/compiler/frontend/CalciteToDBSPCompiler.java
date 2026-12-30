@@ -133,6 +133,7 @@ import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ProgramIdentifier;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.RelColumnMetadata;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.SqlToRelCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlUserDefinedAggregationFunction;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer.SessionRewriteRule;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteEmptyRel;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteRelNode;
@@ -593,8 +594,9 @@ public class CalciteToDBSPCompiler extends RelVisitor
     }
 
     /** Compile an interval of a TUMBLE or HOP window, which must be a positive constant.
+     * The runtime checks the sign of a constant that is not a literal.
      * @param window  Kind of window, for error messages. */
-    DBSPShortIntervalLiteral compileWindowInterval(ExpressionCompiler compiler, RexNode operand, String window) {
+    DBSPExpression compileWindowInterval(ExpressionCompiler compiler, RexNode operand, String window) {
         DBSPExpression interval = compiler.compile(operand);
         Simplify simplify = new Simplify(this.compiler.compiler());
         interval = simplify.apply(interval).to(DBSPExpression.class);
@@ -604,9 +606,11 @@ public class CalciteToDBSPCompiler extends RelVisitor
                     interval.getNode());
         }
         if (!interval.is(DBSPShortIntervalLiteral.class)) {
-            throw new UnsupportedException(
-                    window + " window interval must be a constant",
-                    interval.getNode());
+            if (!SessionRewriteRule.isConstant(operand))
+                throw new UnsupportedException(
+                        window + " window interval must be a constant",
+                        interval.getNode());
+            return ExpressionCompiler.assertPositiveInterval(interval.getNode(), interval);
         }
         DBSPShortIntervalLiteral result = interval.to(DBSPShortIntervalLiteral.class);
         if (result.isNull() || !result.gt0()) {

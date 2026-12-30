@@ -60,6 +60,7 @@ import org.dbsp.sqlCompiler.compiler.errors.SourcePosition;
 import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRange;
 import org.dbsp.sqlCompiler.compiler.errors.UnimplementedException;
 import org.dbsp.sqlCompiler.compiler.errors.UnsupportedException;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.AssertPositiveIntervalFunction;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.ExternalFunction;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.NonBmpLiterals;
@@ -737,6 +738,14 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         DBSPExpression call = new DBSPApplyExpression(
                 node, functionName, resultType.withMayBeNull(false), operands);
         return call.castToNullable();
+    }
+
+    /** Returns {@code interval}; fails at runtime if it is NULL or not positive */
+    static DBSPExpression assertPositiveInterval(CalciteObject node, DBSPExpression interval) {
+        DBSPType type = interval.getType();
+        String functionName = AssertPositiveIntervalFunction.NAME + "_" +
+                type.to(DBSPTypeBaseType.class).shortName() + type.nullableSuffix();
+        return new DBSPApplyExpression(node, functionName, type.withMayBeNull(false), interval);
     }
 
     public static DBSPExpression compilePolymorphicFunction(
@@ -1585,6 +1594,8 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                 switch (opName) {
                     case "safe_cast":
                         return this.compileCast(node, type, ops.get(0), true);
+                    case AssertPositiveIntervalFunction.NAME:
+                        return assertPositiveInterval(node, ops.get(0));
                     case "xxhash": {
                         String opName1 = getCallName(call);
                         validateArgCount(node, opName1, ops.size(), 2);

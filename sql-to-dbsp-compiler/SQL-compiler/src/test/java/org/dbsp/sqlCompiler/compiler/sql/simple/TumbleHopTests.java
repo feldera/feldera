@@ -1,7 +1,12 @@
 package org.dbsp.sqlCompiler.compiler.sql.simple;
 
+import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
 import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 
 /** TUMBLE and HOP windows for timestamps before 1970 and before the window offset.
  * Expected window starts validated with Postgres `date_bin`. */
@@ -64,6 +69,56 @@ public class TumbleHopTests extends SqlIoTest {
                     ------------------------------
                      1970-01-01 00:00:00 | 1
                      1970-01-01 01:00:00 | 4""");
+        }
+    }
+
+    /** Sizes of one hour that the runtime computes */
+    @Test
+    public void computedWindowSizes() {
+        List<String> sizes = List.of(
+                "CAST('60' AS INTERVAL MINUTE)", "SAFE_CAST('60' AS INTERVAL MINUTE)",
+                "CAST('1:00' AS INTERVAL HOUR TO MINUTE)", "CAST(INTERVAL '60' MINUTE AS INTERVAL HOUR)",
+                "(TIMESTAMP '2020-01-01 01:00:00' - TIMESTAMP '2020-01-01 00:00:00') MINUTES",
+                "(TIME '02:00:00' - TIME '01:00:00') MINUTES", "ABS(INTERVAL '-60' MINUTE)",
+                "GREATEST(INTERVAL '60' MINUTE, INTERVAL '5' MINUTE)");
+        List<String> queries = new ArrayList<>();
+        for (String size : sizes)
+            for (String window : List.of("TUMBLE(TABLE T, DESCRIPTOR(ts), %1$s)",
+                    "HOP(TABLE T, DESCRIPTOR(ts), %1$s, %1$s)", "SESSION(TABLE T, DESCRIPTOR(ts), %1$s)"))
+                queries.add("SELECT window_start, window_end FROM TABLE(" + window.formatted(size) + ")");
+        queries.add("SELECT window_start, window_end FROM TABLE(" +
+                "SESSION(TABLE T, DESCRIPTOR(ts), (DATE '2020-02-01' - DATE '2020-01-01') MONTH))");
+        var ccs = this.getCCS("CREATE TABLE T (ts TIMESTAMP NOT NULL);\nCREATE VIEW V AS\n" +
+                String.join("\nUNION ALL\n", queries) + ";");
+        ccs.step("INSERT INTO T VALUES ('1970-01-01 01:30:00');", """
+                 window_start        | window_end          | weight
+                ----------------------------------------------------
+                 1970-01-01 01:00:00 | 1970-01-01 02:00:00 | 16
+                 1970-01-01 01:30:00 | 1970-01-01 02:30:00 | 8
+                 1970-01-01 01:30:00 | 1970-02-01 01:30:00 | 1""");
+    }
+
+    /** The runtime rejects a computed size that is not positive, and the compiler a size that is not constant */
+    @Test
+    public void illegalWindowSizes() {
+        String now = "(NOW() - TIMESTAMP '2020-01-01 00:00:00') MINUTE";
+        // The errors for TUMBLE and HOP point to the size, and the errors for SESSION to the call
+        record Window(String name, String call, int errorColumn) {}
+        for (Window window : List.of(
+                new Window("Tumbling", "TUMBLE(TABLE T, DESCRIPTOR(ts), %s)", 70),
+                new Window("Hopping", "HOP(TABLE T, DESCRIPTOR(ts), INTERVAL '5' MINUTE, %s)", 88),
+                new Window("Session", "SESSION(TABLE T, DESCRIPTOR(ts), %s)", 38))) {
+            String program = "CREATE TABLE T (ts TIMESTAMP NOT NULL);\n" +
+                    "CREATE VIEW V AS SELECT * FROM TABLE(" + window.call + ");";
+            this.statementsFailingInCompilation(program.formatted(now),
+                    window.name + " window interval must be a constant");
+            for (var size : Map.of("CAST('-5' AS INTERVAL MINUTE)", "-0 00:05:00",
+                    "SAFE_CAST('x' AS INTERVAL MINUTE)", "NULL").entrySet()) {
+                DBSPCompiler compiler = this.testCompiler();
+                compiler.submitStatementsForCompilation(program.formatted(size.getKey()));
+                this.runtimeFail(compiler, "INSERT INTO T VALUES ('1970-01-01 01:30:00');",
+                        "line 2 column " + window.errorColumn + ": Interval must be positive: " + size.getValue());
+            }
         }
     }
 
