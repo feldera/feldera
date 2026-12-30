@@ -153,7 +153,8 @@ sorted increasingly).
 SESSION(data, DESCRIPTOR(timecol) [, DESCRIPTOR(key) ], size)
 ```
 
-The type of the `timecol` has to be `TIMESTAMP`.
+The type of the `timecol` has to be `TIMESTAMP`.  The `size` must be a
+positive compile-time constant.
 
 Here is an example:
 

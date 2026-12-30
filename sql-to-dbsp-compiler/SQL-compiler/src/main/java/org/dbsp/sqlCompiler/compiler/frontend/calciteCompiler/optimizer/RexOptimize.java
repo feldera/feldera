@@ -19,6 +19,7 @@ import org.apache.calcite.util.NlsString;
 import org.apache.calcite.util.TimeString;
 import org.apache.calcite.util.TimestampString;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlSafeCastFunction;
+import org.dbsp.util.Linq;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 import java.math.BigDecimal;
@@ -238,7 +239,12 @@ public class RexOptimize extends RexShuttle {
     /** Constant fold interval computations, with the semantics of the runtime */
     RexNode optimizeInterval(RexCall call) {
         RelDataType resultType = call.getType();
+        boolean arithmetic = call.isA(SqlKind.BINARY_ARITHMETIC) || call.isA(SqlKind.CHECKED_ARITHMETIC)
+                || call.isA(SqlKind.MINUS_PREFIX);
+        if (arithmetic && Linq.any(call.getOperands(), RexLiteral::isNullLiteral))
+            return this.builder.makeNullLiteral(resultType);
         switch (call.getKind()) {
+            case CHECKED_MINUS_PREFIX:
             case MINUS_PREFIX: {
                 RexNode op = call.getOperands().get(0);
                 if (op instanceof RexLiteral lit) {

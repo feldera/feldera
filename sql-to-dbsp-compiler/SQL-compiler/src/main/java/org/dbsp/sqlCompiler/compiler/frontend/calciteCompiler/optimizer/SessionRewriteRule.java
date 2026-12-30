@@ -8,8 +8,8 @@ import org.apache.calcite.rel.logical.LogicalTableFunctionScan;
 import org.apache.calcite.rel.rules.TransformationRule;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexInputRef;
+import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
-import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.rex.RexWindowBounds;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlWindowTableFunction;
@@ -18,8 +18,11 @@ import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.util.ImmutableBitSet;
+import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRange;
+import org.dbsp.sqlCompiler.compiler.errors.UnsupportedException;
 
 import javax.annotation.Nullable;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -33,6 +36,7 @@ import java.util.List;
  * row, window_start is the session's first timestamp and window_end is its
  * last timestamp plus gap.  The key descriptor is optional; without it all
  * rows share one session timeline.  Rows with a NULL timestamp are dropped.
+ * A gap that is not a positive constant is an error.
  *
  * <pre>
  * LogicalTableFunctionScan(SESSION(DESCRIPTOR($ts), DESCRIPTOR($k), gap))
@@ -84,6 +88,15 @@ public class SessionRewriteRule
         return result;
     }
 
+    /** Throw if the gap of the SESSION call at position 'pos' is not a positive constant */
+    static void checkGap(RexNode gap, SqlParserPos pos) {
+        if (!(gap instanceof RexLiteral literal))
+            throw new UnsupportedException("Session window interval must be a constant", new SourcePositionRange(pos));
+        BigDecimal value = literal.getValueAs(BigDecimal.class);
+        if (value == null || value.signum() <= 0)
+            throw new UnsupportedException("Session window interval must be positive", new SourcePositionRange(pos));
+    }
+
     @Override
     public void onMatch(RelOptRuleCall call) {
         final LogicalTableFunctionScan scan = call.rel(0);
@@ -112,8 +125,11 @@ public class SessionRewriteRule
             keys = ImmutableBitSet.of(keyColumns);
         }
         final RexNode gap = operands.get(operands.size() - 1);
-        if (!SqlTypeUtil.isInterval(gap.getType()) || RexUtil.containsInputRef(gap))
+        if (!SqlTypeUtil.isInterval(gap.getType()))
             return;
+        // The calls that implement SESSION get the source position of the SESSION call
+        final SqlParserPos pos = invocation.getParserPosition();
+        checkGap(gap, pos);
 
         final RelBuilder b = call.builder();
         final RelNode input = scan.getInput(0);
@@ -122,8 +138,6 @@ public class SessionRewriteRule
         if (input.getRowType().getFieldList().get(tsIndex).getType().isNullable())
             b.filter(b.isNotNull(b.field(tsIndex)));
 
-        // The calls that implement SESSION get the source position of the SESSION call
-        final SqlParserPos pos = invocation.getParserPosition();
         // prev = LAG(ts) OVER w, appended as field $n
         final List<Integer> keyList = keys.toList();
         b.projectPlus(

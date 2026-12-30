@@ -4,6 +4,8 @@ import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
 import org.junit.Test;
 
+import java.util.List;
+
 // Based on stream.iq from Calcite
 public class SessionTests extends SqlIoTest {
     @Override
@@ -203,6 +205,23 @@ public class SessionTests extends SqlIoTest {
                 CREATE VIEW V AS SELECT * FROM TABLE(
                   SESSION(TABLE ORDERS, DESCRIPTOR(ROWTIME)))""",
                 "Invalid number of arguments");
+    }
+
+    /** The size of a SESSION window must be a positive constant */
+    @Test
+    public void issue8648() {
+        String view = """
+                CREATE VIEW V AS SELECT * FROM TABLE(
+                  SESSION(TABLE ORDERS, DESCRIPTOR(ROWTIME), %s))""";
+        for (String size : List.of("INTERVAL '-5' MINUTE", "INTERVAL '0' MINUTE", "INTERVAL '-1' MONTH",
+                "-INTERVAL '5' MINUTE", "INTERVAL '5' MINUTE - INTERVAL '10' MINUTE",
+                "CAST(NULL AS INTERVAL MINUTE)", "-CAST(NULL AS INTERVAL MINUTE)",
+                "CAST(NULL AS INTERVAL MINUTE) + INTERVAL '5' MINUTE"))
+            this.statementsFailingInCompilation(view.formatted(size), "Session window interval must be positive");
+        this.statementsFailingInCompilation(view.formatted("(NOW() - TIMESTAMP '2020-01-01 00:00:00') MINUTE"),
+                "Session window interval must be a constant");
+        for (String size : List.of("INTERVAL '1' MONTH", "INTERVAL '5' MINUTE * 2", "-INTERVAL '-5' MINUTE"))
+            this.getCC(view.formatted(size));
     }
 
     // Aggregation on top of SESSION, the typical use of the table function.
