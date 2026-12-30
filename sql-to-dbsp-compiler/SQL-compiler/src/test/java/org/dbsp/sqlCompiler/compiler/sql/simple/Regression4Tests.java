@@ -20,6 +20,20 @@ import java.util.List;
 import java.util.Map;
 
 public class Regression4Tests extends SqlIoTest {
+    /** A constant BIGINT UNSIGNED converted to DECIMAL keeps all its digits */
+    @Test
+    public void issue8626() {
+        // Validated on Postgres, with BIGINT UNSIGNED as NUMERIC(20, 0)
+        this.getCCS("""
+                CREATE VIEW v AS SELECT CAST(m AS DECIMAL(20, 0)) AS c,
+                CAST(CAST('18446744073709551615' AS BIGINT UNSIGNED) AS DECIMAL(20, 0)) AS u,
+                m + 0.5 AS a, m * 1.5 AS p, COALESCE(m, 1.5) AS o, m = 9007199254740992.0 AS e
+                FROM (SELECT CAST('9007199254740993' AS BIGINT UNSIGNED) AS m);""").step("", """
+                 c                | u                    | a                  | p                  | o                | e     | weight
+                ----------------------------------------------------------------------------------------------------------------
+                 9007199254740993 | 18446744073709551615 | 9007199254740993.5 | 13510798882111489.5 | 9007199254740993 | false | 1""");
+    }
+
     /** CONCAT_WS of constants ignores a NULL argument in any position */
     @Test
     public void issue8624() {

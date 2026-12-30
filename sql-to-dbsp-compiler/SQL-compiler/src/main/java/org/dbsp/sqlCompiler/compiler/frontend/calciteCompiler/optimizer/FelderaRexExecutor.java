@@ -15,6 +15,7 @@ import org.apache.calcite.sql.fun.SqlLibraryOperators;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlSafeCastFunction;
+import org.dbsp.util.Linq;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -80,6 +81,12 @@ public class FelderaRexExecutor extends RexExecutorImpl {
                 && (from == SqlTypeName.DECIMAL || SqlTypeName.APPROX_TYPES.contains(from));
     }
 
+    /** True if the result or an operand of the call is a DECIMAL */
+    static boolean hasDecimal(RexCall call) {
+        return call.getType().getSqlTypeName() == SqlTypeName.DECIMAL
+                || Linq.any(call.getOperands(), o -> o.getType().getSqlTypeName() == SqlTypeName.DECIMAL);
+    }
+
     /** True if Calcite evaluates the call differently from Feldera, given the values of its operands */
     static boolean callNotEvaluated(RexCall call) {
         if (notEvaluated(call.getType().getSqlTypeName()))
@@ -113,6 +120,11 @@ public class FelderaRexExecutor extends RexExecutorImpl {
             // and Feldera stores -0 as +0 and treats all NaNs as equal: e.g., Calcite
             // evaluates 1e0 / -0e0 to -Infinity, and Feldera to Infinity
             if (SqlTypeName.APPROX_TYPES.contains(operandType))
+                return true;
+            // Calcite converts a BIGINT UNSIGNED to DOUBLE and then to DECIMAL: e.g., it
+            // converts 9007199254740993 to 9007199254740992
+            // TODO: remove this check when https://issues.apache.org/jira/browse/CALCITE-8125 is fixed
+            if (operandType == SqlTypeName.UBIGINT && hasDecimal(call))
                 return true;
         }
         return castNotEvaluated(call);
