@@ -145,6 +145,7 @@ import org.dbsp.sqlCompiler.compiler.errors.SourcePosition;
 import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRange;
 import org.dbsp.sqlCompiler.compiler.errors.UnimplementedException;
 import org.dbsp.sqlCompiler.compiler.errors.UnsupportedException;
+import org.dbsp.sqlCompiler.compiler.frontend.TypeCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.CalciteToDBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.ExtendedSqlParserPos;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CalciteFunctions;
@@ -1087,6 +1088,11 @@ public class SqlToRelCompiler implements IWritesLogs {
         return rel;
     }
 
+    /** The position of 'node' in the program that the user wrote */
+    private SourcePositionRange getPositionRange(SqlNode node) {
+        return new SourcePositionRange(this.sourcePositionRemap.apply(node.getParserPosition()));
+    }
+
     private RelDataType createNullableType(RelDataType type) {
         return this.typeFactory.enforceTypeWithNullability(type, true);
     }
@@ -1177,6 +1183,7 @@ public class SqlToRelCompiler implements IWritesLogs {
         RelDataType result;
 
         result = this.deriveType(spec);
+        TypeCompiler.checkRowFields(result, this.getPositionRange(spec));
         if (neverNullable) {
             result = this.typeFactory.createTypeWithNullability(result, false);
         }
@@ -2859,6 +2866,7 @@ public class SqlToRelCompiler implements IWritesLogs {
         UsedDeclarations.Declaration declaration = this.usedDeclarations.start(
                 UsedDeclarations.DeclarationKind.TYPE, ct.name);
         RelDataType relDataType = proto.apply(this.typeFactory);
+        TypeCompiler.checkRowFields(relDataType, this.getPositionRange(ct));
         this.usedDeclarations.end();
         // Calcite applies the proto to resolve the type name in a query
         this.rootSchema.add(typeName.name(), factory -> {

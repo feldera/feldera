@@ -59,6 +59,9 @@ The compiler supports the following SQL data types:
 
 - `VARIANT` is used to implement JSON.  See [JSON support](json.md)
 
+- The names of the fields of a `ROW` type or of a user-defined type must
+  differ in more than case: `ROW("a" INT, "A" INT)` is an error.
+
 - <a id="row_constructor"></a>Values of type `ROW` can be constructed
   using the `ROW(x, y, z)` syntax, or, when not ambiguous, using the
   tuple syntax `(x, y, z)`, where `x`, `y`, and `z` are expressions.

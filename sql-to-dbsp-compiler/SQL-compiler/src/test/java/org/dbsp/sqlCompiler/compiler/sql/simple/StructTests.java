@@ -19,6 +19,8 @@ import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeString;
 import org.dbsp.util.Linq;
 import org.junit.Test;
 
+import java.util.List;
+
 public class StructTests extends SqlIoTest {
     @Test
     public void issue3262() {
@@ -446,5 +448,25 @@ public class StructTests extends SqlIoTest {
                 --------------------------------------------
                  1  | 5 | 5      | 5          | pen  | 7
                  2  |   |        |            |NULL  |""");
+    }
+
+    /** The names of the fields of a ROW must differ in more than case, like in DuckDB */
+    @Test
+    public void rowFieldsWithTheSameName() {
+        String error = "ROW type with two fields named 'A'; the names must differ in more than case";
+        for (String type : List.of("ROW(\"a\" INT, \"A\" INT)", "ROW(\"a\" INT, \"A\" INT) ARRAY",
+                "MAP<INT, ROW(x ROW(\"a\" INT, \"A\" INT))>")) {
+            this.statementsFailingInCompilation("CREATE TABLE t (r " + type + ")", error);
+            this.statementsFailingInCompilation("CREATE VIEW v AS SELECT CAST(NULL AS " + type + ") AS r", error);
+            this.statementsFailingInCompilation("CREATE VIEW v AS SELECT SAFE_CAST(NULL AS " + type + ") AS r", error);
+        }
+        this.statementsFailingInCompilation("CREATE TYPE q AS (\"a\" INT, \"A\" INT)", error);
+        this.statementsFailingInCompilation("CREATE VIEW v AS SELECT ROW(1 AS \"a\", 2 AS \"A\") AS r", error);
+        this.statementsFailingInCompilation("CREATE TABLE t (r ROW(a INT, A INT))",
+                "ROW type with two fields named 'a'");
+        // The columns of tables and views have no such limit
+        this.getCC("""
+                CREATE TABLE t ("a" INT, "A" INT);
+                CREATE VIEW v AS SELECT ROW("a", "A") AS r, "a", "A" FROM t;""");
     }
 }
