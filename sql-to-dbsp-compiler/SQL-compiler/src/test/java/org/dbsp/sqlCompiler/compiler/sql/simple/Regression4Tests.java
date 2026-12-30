@@ -9,6 +9,42 @@ import java.util.List;
 import java.util.Map;
 
 public class Regression4Tests extends SqlIoTest {
+    /** The common type of a BIGINT UNSIGNED and a DECIMAL holds all the values of BIGINT UNSIGNED */
+    @Test
+    public void issue8700() {
+        // Validated on Postgres, with u as NUMERIC(20, 0)
+        var ccs = this.getCCS("""
+                CREATE TABLE t (id INT, u BIGINT UNSIGNED, d DECIMAL(5, 1), e DECIMAL(38, 30));
+                CREATE VIEW compare AS SELECT id, u > 0.5 AS gt, u = d AS eq, u IN (0.5, 7) AS isin FROM t;
+                CREATE VIEW scale AS SELECT id, u = e AS eq, u < e AS lt FROM t WHERE id <> 1;
+                CREATE VIEW common AS SELECT id, COALESCE(u, 0.5) AS ud, COALESCE(d, u) AS du,
+                CASE WHEN id = 1 THEN u ELSE d END AS c FROM t;
+                CREATE VIEW all_rows AS SELECT u FROM t UNION ALL SELECT 0.5 FROM t WHERE id = 1;""");
+        ccs.stepMultiView("""
+                INSERT INTO t VALUES (1, 18446744073709551615, 1.5, NULL),
+                (2, 7, NULL, 7.000000000000000000000000000001), (3, NULL, 2.5, NULL);""", Map.of("compare", """
+                 id | gt | eq | isin | weight
+                -------------------------------
+                  1 | true | false | false | 1
+                  2 | true |       | true  | 1
+                  3 |      |       |       | 1""", "scale", """
+                 id | eq    | lt   | weight
+                ----------------------------
+                  2 | false | true | 1
+                  3 |       |      | 1""", "common", """
+                 id | ud                     | du  | c                      | weight
+                ---------------------------------------------------------------------
+                  1 | 18446744073709551615.0 | 1.5 | 18446744073709551615.0 | 1
+                  2 | 7.0                    | 7.0 |                        | 1
+                  3 | 0.5                    | 2.5 | 2.5                    | 1""", "all_rows", """
+                 u                      | weight
+                ---------------------------------
+                 18446744073709551615.0 | 1
+                 7.0                    | 1
+                                        | 1
+                 0.5                    | 1"""));
+    }
+
     /** The type coercion of a set operation casts a NULL literal to a ROW or MAP type */
     @Test
     public void issue8458SetOpNullRow() {
