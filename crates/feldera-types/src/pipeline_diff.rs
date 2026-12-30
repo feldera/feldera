@@ -684,7 +684,7 @@ pub fn compute_pipeline_diff(
                     .get(*k)
                     .unwrap()
                     .connector_config
-                    .equal_modulo_paused(&v.connector_config)
+                    .equal_for_output_checkpoint_replay(&v.connector_config)
         })
         .map(|(k, _)| k.to_string())
         .collect::<Vec<_>>();

@@ -72,7 +72,7 @@ The specific behavior of this transformation depends on the data format and tran
   tolerance](/connectors/sinks/kafka#message-keys-with-exactly-once-fault-tolerance)).
 - Kafka output connectors configured with the [JSON
   format](/formats/json#the-debezium-format) and `"update_format": "debezium"`.
-  With exactly once fault tolerance, set `"tombstones_on_delete": false`.
+  With exactly once fault tolerance, the connector writes no tombstones.
 - Kafka output connectors configured with the [JSON
   format](/formats/json#output-with-an-index) and
   `"update_format": "insert_delete"`.

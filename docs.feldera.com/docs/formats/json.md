@@ -305,9 +305,8 @@ message with a null value, set `"tombstones_on_delete": false` in the format
 configuration. This option is valid only with an `index`.
 
 A Kafka output connector in a pipeline with exactly-once fault tolerance does
-not write tombstones. If `tombstones_on_delete` is not `false`, the connector
-writes each `d` event, and then reports an error for its tombstone. In such a
-pipeline, set `"tombstones_on_delete": false`. A compacted topic then keeps the
+not write tombstones, so there `tombstones_on_delete` defaults to `false`, and
+`true` is an error when the pipeline starts. A compacted topic then keeps the
 last `d` event of each deleted key. See [Message keys with exactly-once fault
 tolerance](/connectors/sinks/kafka#message-keys-with-exactly-once-fault-tolerance).
 

@@ -853,6 +853,18 @@ pub enum ControllerError {
         error: String,
     },
 
+    /// An output endpoint reported `error`, and the pipeline is configured to
+    /// fail on an error from that endpoint (see `fail_on_output_error` and
+    /// `fail_pipeline_on_error`).  The pipeline cannot continue.
+    OutputEndpointFailure {
+        endpoint_name: String,
+        error: String,
+        /// The text of `error` for a log at the `info` level and above (see
+        /// [`DetailedError::log_message`]). Not in the API.
+        #[serde(skip_serializing)]
+        log_error: String,
+    },
+
     /// Error evaluating the DBSP circuit, from the engine that runs it.
     DbspError {
         error: Box<dyn EngineError>,
@@ -1092,6 +1104,7 @@ impl DetailedError for ControllerError {
     /// | Parse error | The endpoint and the event number ([`ParseError::log_message`]) |
     /// | Encode error, command error | The endpoint |
     /// | Transport error | The endpoint; the text only if the transport allows it ([`Self::with_text_in_log`]) |
+    /// | Output endpoint failure | The endpoint; the text of the endpoint's error as that error gives it for the log |
     /// | Circuit error | What the engine gives ([`EngineError::log_message`]) |
     /// | Errors that decode stored state (checkpoint, step file, JSON in storage) | The kind of error: the decoder can quote the state |
     /// | Errors of the checkpoint synchronizer, and free texts of unknown origin | The kind of error |
@@ -1132,6 +1145,13 @@ impl DetailedError for ControllerError {
                 error,
                 ..
             } => withheld_transport_error("output", endpoint_name, *fatal, error),
+            Self::OutputEndpointFailure {
+                endpoint_name,
+                log_error,
+                ..
+            } => format!(
+                "the pipeline failed because output endpoint '{endpoint_name}' reported an error, and the pipeline is configured to fail on errors from this endpoint ('fail_on_output_error' or 'fail_pipeline_on_error'): {log_error}"
+            ),
             Self::DbspError { error } => format!("DBSP error: {}", error.log_message()),
             Self::CheckpointParseError { .. } => withheld("Error parsing checkpoint file"),
             Self::StepError(error) => match error {
@@ -1227,6 +1247,7 @@ impl DetailedError for ControllerError {
             Self::InputTransportError { .. } => Cow::from("InputTransportError"),
             Self::OutputTransportError { .. } => Cow::from("OutputTransportError"),
             Self::CommandError { .. } => Cow::from("CommandError"),
+            Self::OutputEndpointFailure { .. } => Cow::from("OutputEndpointFailure"),
             Self::PrometheusError { .. } => Cow::from("PrometheusError"),
             Self::DbspError { error } => error.error_code(),
             Self::DbspPanic => Cow::from("DbspPanic"),
@@ -1382,6 +1403,16 @@ impl Display for ControllerError {
                 write!(
                     f,
                     "parse error on input endpoint '{endpoint_name}': {error}"
+                )
+            }
+            Self::OutputEndpointFailure {
+                endpoint_name,
+                error,
+                ..
+            } => {
+                write!(
+                    f,
+                    "the pipeline failed because output endpoint '{endpoint_name}' reported an error, and the pipeline is configured to fail on errors from this endpoint ('fail_on_output_error' or 'fail_pipeline_on_error'): {error}"
                 )
             }
             Self::EncodeError {
@@ -1840,6 +1871,14 @@ impl ControllerError {
         self
     }
 
+    pub fn output_endpoint_failure(endpoint_name: &str, error: &ControllerError) -> Self {
+        Self::OutputEndpointFailure {
+            endpoint_name: endpoint_name.to_owned(),
+            error: error.to_string(),
+            log_error: error.log_message(),
+        }
+    }
+
     pub fn command_error(endpoint_name: &str, error: &str) -> Self {
         Self::CommandError {
             endpoint_name: endpoint_name.to_owned(),
@@ -1931,6 +1970,7 @@ impl ControllerError {
             | Self::EncodeError { .. }
             | Self::InputTransportError { .. }
             | Self::OutputTransportError { .. }
+            | Self::OutputEndpointFailure { .. }
             | Self::CommandError { .. }
             | Self::PrometheusError { .. }
             | Self::DbspPanic
@@ -2278,6 +2318,36 @@ mod log_message_test {
         let json = serde_json::to_value(&transport).unwrap();
         assert!(json.get("text_in_log").is_none(), "{json}");
         assert_eq!(json["error"], "broker unreachable");
+    }
+
+    /// An output endpoint failure gives the log only what the endpoint's error
+    /// gives it.  The API keeps the full text.
+    #[test]
+    fn output_endpoint_failure_keeps_data_out_of_the_log() {
+        let transport = ControllerError::output_transport_error(
+            "orders.kafka",
+            true,
+            anyhow!("could not write {RECORD}"),
+        );
+        let failure = ControllerError::output_endpoint_failure("orders.kafka", &transport);
+        let text = failure.log_message();
+        assert!(!text.contains(RECORD), "{text}");
+        assert!(text.contains(crate::format::DATA_WITHHELD), "{text}");
+        assert!(text.contains("'orders.kafka'"), "{text}");
+        assert!(failure.to_string().contains(RECORD));
+        let json = serde_json::to_value(&failure).unwrap();
+        assert!(json.get("log_error").is_none(), "{json}");
+        assert!(json["error"].as_str().unwrap().contains(RECORD), "{json}");
+
+        // A transport that allows its text gives it to the log.
+        let transport = ControllerError::output_transport_error(
+            "orders.kafka",
+            true,
+            anyhow!("broker unreachable"),
+        )
+        .with_text_in_log(true);
+        let failure = ControllerError::output_endpoint_failure("orders.kafka", &transport);
+        assert!(failure.log_message().contains("broker unreachable"));
     }
 
     /// The errors whose text decodes stored state or comes from a client

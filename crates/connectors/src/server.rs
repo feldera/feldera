@@ -1575,6 +1575,7 @@ fn is_fatal_controller_error(error: &ControllerError) -> bool {
         ControllerError::DbspError { .. }
             | ControllerError::DbspPanic
             | ControllerError::ControllerPanic
+            | ControllerError::OutputEndpointFailure { .. }
     )
 }
 
@@ -5557,6 +5558,9 @@ async fn output_endpoint(
         )
         .with_max_queued_records(HttpOutputTransport::default_max_buffered_records());
         connector_config.send_snapshot = args.send_snapshot;
+        // An HTTP client that reads a view is not a sink of the pipeline, so
+        // `fail_on_output_error` does not apply to it.
+        connector_config.fail_pipeline_on_error = Some(false);
         connector_config
     };
     let config = OutputEndpointConfig::new(table_name, connector_config);
@@ -8090,6 +8094,82 @@ pub mod test_http {
             let stats = status_connector_stats(&server).await;
             assert_eq!(stats.failed, ["test_output1.fails"]);
             assert_eq!(stats.unhealthy, ["test_output1.retries"]);
+        });
+    }
+
+    /// With `fail_on_output_error`, an error from an output connector moves the
+    /// pipeline to the failed state and stops its controller.  An `/egress`
+    /// client is not a sink of the pipeline, so its errors do not.
+    #[engine_test]
+    pub fn output_error_fails_server_pipeline(engine: &dyn PipelineTestEngine) {
+        actix_web::rt::System::new().block_on(async {
+            ensure_default_crypto_provider();
+            let (server, state) = start_test_server_with_state(
+                engine,
+                &json!({
+                    "name": "test",
+                    "fail_on_output_error": true,
+                    "inputs": {},
+                    "outputs": {},
+                }),
+                Uuid::new_v4(),
+                BootstrapConfig::from(BootstrapPolicy::Allow),
+                &[Some("v0")],
+                None,
+            )
+            .await;
+            start_pipeline(&server).await;
+
+            let controller = state.controller().unwrap();
+            let response = server
+                .post("/egress/test_output1?format=csv")
+                .send()
+                .await
+                .unwrap();
+            assert!(response.status().is_success());
+            let egress: Vec<_> = controller
+                .status()
+                .output_status()
+                .keys()
+                .copied()
+                .collect();
+            assert_eq!(egress.len(), 1);
+            assert!(!controller.status().output_error_fails_pipeline(egress[0]));
+
+            let config: feldera_types::config::OutputEndpointConfig =
+                serde_json::from_value(json!({
+                    "stream": "test_output1",
+                    "transport": {"name": "file_output", "config": {"path": "unused"}},
+                    "format": {"name": "csv", "config": {}},
+                }))
+                .unwrap();
+            let callbacks = Arc::new(Mutex::new(None));
+            controller
+                .add_output_endpoint(
+                    "test_output1.fails",
+                    &config,
+                    Box::new(CallbackOutputEndpoint {
+                        callbacks: callbacks.clone(),
+                    }),
+                    None,
+                )
+                .unwrap();
+            let callbacks = callbacks.lock().unwrap().clone().unwrap();
+
+            // Some sinks report from a task of the async runtime.
+            feldera_storage::tokio::TOKIO
+                .spawn(async move { callbacks.error(false, anyhow::anyhow!("lost a batch"), None) })
+                .await
+                .unwrap();
+
+            match state.phase() {
+                PipelinePhase::Failed(error) => assert!(
+                    matches!(&*error, ControllerError::OutputEndpointFailure { .. }),
+                    "{error}"
+                ),
+                _ => panic!("the output error did not fail the pipeline"),
+            }
+            assert!(controller.shutdown_token().is_cancelled());
         });
     }
 

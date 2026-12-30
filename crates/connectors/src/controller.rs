@@ -4790,6 +4790,14 @@ impl CircuitThread {
     /// restart would read their input again.  The transaction stays open, as
     /// at any stop that comes before a commit.
     ///
+    /// The commit also cannot start after an output endpoint error that fails
+    /// the pipeline (see `ControllerStatus::output_failure`): the committed
+    /// state is the pipeline's checkpoint, and it could cover the output that
+    /// the endpoint lost.  This does not protect a transaction that committed
+    /// before the error, because the endpoints send a transaction's output
+    /// after it commits.  A driver that must not lose that output has to
+    /// keep the commit until the output is sent.
+    ///
     /// # Arguments
     ///
     /// * `total_consumed` - The input that this step fed, which is the last
@@ -4805,6 +4813,9 @@ impl CircuitThread {
     ) -> Option<Option<TransactionCommitMetadata>> {
         if !self.circuit.takes_commit_state() {
             return Some(None);
+        }
+        if self.controller.status.output_failure().is_some() {
+            return None;
         }
         let commit = self.get_commit_metadata(total_consumed)?;
         self.committing_state = Some(commit.state.clone());
@@ -5432,8 +5443,13 @@ impl CircuitThread {
             return;
         }
 
+        // A commit that came before the error is no checkpoint either: it
+        // could cover the output that the endpoint lost.
         let result = match self.controller.can_checkpoint_at_commit() {
             Err(error) => Err(Arc::new(ControllerError::from(error))),
+            Ok(()) if let Some(error) = self.controller.status.output_failure() => {
+                Err(Arc::new(error))
+            }
             Ok(()) => match &self.committed_state {
                 Some(state) => Ok(Checkpoint::clone(state)),
                 None => {
@@ -7654,6 +7670,7 @@ impl ControllerInit {
                 io_workers: config.global.io_workers,
                 env: config.global.env.clone(),
                 dev_tweaks: config.global.dev_tweaks.clone(),
+                fail_on_output_error: config.global.fail_on_output_error,
                 logging: config.global.logging,
                 pipeline_template_configmap: config.global.pipeline_template_configmap.clone(),
             },
@@ -7664,7 +7681,10 @@ impl ControllerInit {
                 &pipeline_diff,
             ),
             outputs: if !modified {
-                checkpoint_config.outputs
+                Self::checkpoint_outputs_with_replay_safe_config(
+                    checkpoint_config.outputs,
+                    &config.outputs,
+                )
             } else {
                 config.outputs
             },
@@ -7745,6 +7765,23 @@ impl ControllerInit {
             // inputs after a program-diff bootstrap.
             config_inputs
         }
+    }
+
+    /// The checkpointed output connectors, with the settings from
+    /// `new_outputs` that take effect on resume (see
+    /// `ConnectorConfig::apply_output_checkpoint_replay_config_from`).
+    fn checkpoint_outputs_with_replay_safe_config(
+        mut checkpoint_outputs: BTreeMap<Cow<'static, str>, OutputEndpointConfig>,
+        new_outputs: &BTreeMap<Cow<'static, str>, OutputEndpointConfig>,
+    ) -> BTreeMap<Cow<'static, str>, OutputEndpointConfig> {
+        for (connector_name, checkpoint_output) in checkpoint_outputs.iter_mut() {
+            if let Some(new_output) = new_outputs.get(connector_name) {
+                checkpoint_output
+                    .connector_config
+                    .apply_output_checkpoint_replay_config_from(&new_output.connector_config);
+            }
+        }
+        checkpoint_outputs
     }
 
     fn checkpoint_inputs_with_replay_safe_config(
@@ -8607,6 +8644,52 @@ fn exactly_once_output_buffer_config(
         }
     } else {
         config.clone()
+    }
+}
+
+/// Sets the default of `tombstones_on_delete` for an exactly-once Kafka sink.
+///
+/// Exactly-once Kafka output refuses a tombstone, which is a keyed message
+/// without a value, because log compaction can remove it (see
+/// `OutputPosition::substep` in the Kafka output transport). The JSON format
+/// with an `index` writes tombstones by default with the `debezium` update
+/// format, so each delete would report an error. Thus, for
+/// `exactly_once_sink`, the default is `false`, and `true` is an error.
+fn exactly_once_tombstones(
+    endpoint_name: &str,
+    config: &mut ConnectorConfig,
+    exactly_once_sink: bool,
+) -> Result<(), ControllerError> {
+    if !exactly_once_sink
+        || config.index.is_none()
+        || !matches!(config.transport, TransportConfig::KafkaOutput(_))
+    {
+        return Ok(());
+    }
+    let Some(format) = config
+        .format
+        .as_mut()
+        .filter(|format| format.name == "json")
+    else {
+        return Ok(());
+    };
+    if format.config.is_null() {
+        format.config = serde_json::json!({});
+    }
+    let Some(format_config) = format.config.as_object_mut() else {
+        // The encoder reports the error.
+        return Ok(());
+    };
+    match format_config.get("tombstones_on_delete") {
+        None => {
+            format_config.insert("tombstones_on_delete".into(), false.into());
+            Ok(())
+        }
+        Some(serde_json::Value::Bool(true)) => Err(ControllerError::invalid_encoder_configuration(
+            endpoint_name,
+            "a Kafka output connector with exactly-once fault tolerance cannot write tombstones: set 'tombstones_on_delete' to false or remove it",
+        )),
+        Some(_) => Ok(()),
     }
 }
 
@@ -11080,7 +11163,7 @@ impl ControllerInner {
         if in_process {
             check_process_output(endpoint_name, &endpoint_config.connector_config)?;
         }
-        let resolved_connector_config = resolve_connector_config(
+        let mut resolved_connector_config = resolve_connector_config(
             &self.secrets_dir,
             endpoint_name,
             &endpoint_config.connector_config,
@@ -11095,12 +11178,18 @@ impl ControllerInner {
             ));
         }
 
+        let exactly_once_sink = self.fault_tolerance == Some(FtModel::ExactlyOnce)
+            && endpoint.as_ref().is_some_and(|e| e.is_fault_tolerant());
         let output_buffer_config = exactly_once_output_buffer_config(
             endpoint_name,
             &endpoint_config.connector_config.output_buffer_config,
-            self.fault_tolerance == Some(FtModel::ExactlyOnce)
-                && endpoint.as_ref().is_some_and(|e| e.is_fault_tolerant()),
+            exactly_once_sink,
         );
+        exactly_once_tombstones(
+            endpoint_name,
+            &mut resolved_connector_config,
+            exactly_once_sink,
+        )?;
 
         // Create output pipeline, consisting of an encoder, output probe and
         // transport endpoint; run the pipeline in a separate thread.
@@ -12007,10 +12096,40 @@ impl ControllerInner {
     ) {
         self.status.encode_error(endpoint_id, tag, &error);
         let tag = tag.map(|tag| format!("{endpoint_name}-{tag}"));
-        self.error(
-            Arc::new(ControllerError::encode_error(endpoint_name, error)),
+        self.output_error(
+            endpoint_id,
+            endpoint_name,
+            ControllerError::encode_error(endpoint_name, error),
             tag,
         );
+    }
+
+    /// Reports `error` from output endpoint `endpoint_id`.  If an error from
+    /// this endpoint fails the pipeline, blocks checkpoints (see
+    /// `ControllerStatus::output_failure`), and then reports an error that
+    /// fails the pipeline.
+    ///
+    /// An error during a stop still blocks checkpoints, but it does not fail
+    /// the pipeline: some sinks report the output that they give up on the
+    /// way down, and a stop that the user asked for must not end as a failure.
+    fn output_error(
+        &self,
+        endpoint_id: EndpointId,
+        endpoint_name: &str,
+        error: ControllerError,
+        tag: Option<String>,
+    ) {
+        let error = if self.status.output_error_fails_pipeline(endpoint_id) {
+            self.status.set_output_failure(endpoint_name, &error);
+            if self.shutdown_token().is_cancelled() {
+                error
+            } else {
+                ControllerError::output_endpoint_failure(endpoint_name, &error)
+            }
+        } else {
+            error
+        };
+        self.error(Arc::new(error), tag);
     }
 
     /// Process an output transport error.
@@ -12055,11 +12174,11 @@ impl ControllerInner {
         self.status
             .output_transport_error(endpoint_id, fatal, tag, &error);
         let tag = tag.map(|tag| format!("{endpoint_name}-{tag}"));
-        self.error(
-            Arc::new(
-                ControllerError::output_transport_error(endpoint_name, fatal, error)
-                    .with_text_in_log(text_in_log),
-            ),
+        self.output_error(
+            endpoint_id,
+            endpoint_name,
+            ControllerError::output_transport_error(endpoint_name, fatal, error)
+                .with_text_in_log(text_in_log),
             tag,
         );
     }
@@ -13510,7 +13629,7 @@ impl CheckpointThread {
             // Read the token before the count, so that output that an endpoint
             // counted before the stop does not cancel the checkpoint.
             let stopped = shutdown.is_cancelled();
-            let completed = status.num_total_completed_records();
+            let completed = status.num_checkpoint_completed_records();
             if completed >= threshold {
                 if long_wait.elapsed() > Duration::from_secs(10) {
                     info!(
@@ -13577,6 +13696,18 @@ impl CheckpointThread {
             self.checkpoint.processed_records,
             &self.shutdown,
         )?;
+
+        // An output endpoint whose error fails the pipeline may have lost
+        // output that this checkpoint covers.  The endpoint reported the error
+        // before its progress reached the checkpoint, so the wait above sees
+        // it.  Do not save the checkpoint: a restart from the previous one
+        // writes the lost output again.
+        if let Some(error) = self.status.output_failure() {
+            info!(
+                "Checkpoint cancelled: an output endpoint reported an error that fails the pipeline, so the checkpoint could cover output that the endpoint lost. The checkpoint is not published; the last published checkpoint, if there is one, stays the one that a restart uses."
+            );
+            return Err(error);
+        }
 
         // Every endpoint has now transmitted the output this checkpoint covers
         // and recorded what that came to. Those readings are the endpoint

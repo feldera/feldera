@@ -10,6 +10,30 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Output connectors: a new setting fails the pipeline when an output
+  connector reports an error, fatal or not
+  ([#8310](https://github.com/feldera/feldera/issues/8310)).  Set
+  `fail_on_output_error` in the runtime configuration for all output
+  connectors, or `fail_pipeline_on_error` on one output connector to
+  override it.  The pipeline saves no checkpoint after such an error, so a
+  restart writes the lost output again.  The default is off, so nothing
+  changes for existing pipelines.
+
+- Kafka output: with exactly-once fault tolerance, a JSON output connector
+  with an `index` now writes no tombstones by default, and
+  `"tombstones_on_delete": true` is an error when the pipeline starts.
+  Before, the `debezium` format wrote a tombstone after each delete by
+  default, and the connector reported an error for each tombstone.
+
+- Checkpoints: a checkpoint now waits until each output connector has
+  written an initial snapshot (`send_snapshot`) or a bootstrap re-emission
+  that the checkpoint covers.  Before, a checkpoint did not wait for that
+  output if the pipeline had read no new input since the connector
+  started.  If the pipeline then stopped before the connector wrote it, a
+  restart from the checkpoint did not send it again, and the output was
+  lost.  A checkpoint can now take longer while a connector writes a large
+  snapshot or re-emission.
+
 - Incompatible change (REST API, HTTP input connector): the pipeline now
   refuses an `/ingress` request when input to the table stays on hold for
   about 20 seconds and the pipeline accepted no data from the request.
