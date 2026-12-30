@@ -117,6 +117,7 @@ import org.apache.calcite.sql.type.IntervalSqlType;
 import org.apache.calcite.sql.type.MapSqlType;
 import org.apache.calcite.sql.type.SqlTypeFactoryImpl;
 import org.apache.calcite.sql.type.SqlTypeFamily;
+import org.apache.calcite.sql.type.SqlTypeMappingRule;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.sql.util.SqlBasicVisitor;
@@ -127,6 +128,7 @@ import org.apache.calcite.sql.validate.SqlConformanceEnum;
 import org.apache.calcite.sql.validate.SqlDelegatingConformance;
 import org.apache.calcite.sql.validate.SqlValidator;
 import org.apache.calcite.sql.validate.SqlValidatorUtil;
+import org.apache.calcite.sql.validate.implicit.TypeCoercionImpl;
 import org.apache.calcite.sql2rel.ConvertToChecked;
 import org.apache.calcite.sql2rel.SqlToRelConverter;
 import org.apache.calcite.tools.RelBuilder;
@@ -512,6 +514,8 @@ public class SqlToRelCompiler implements IWritesLogs {
 
     /** A TypeFactory which has a custom id, which is used to generate some unique type names */
     public static class CustomTypeFactory extends SqlTypeFactoryImpl {
+        /** Number of digits of the largest BIGINT UNSIGNED value */
+        static final int UBIGINT_DIGITS = 20;
         static int currentId = 0;
         public final int id;
 
@@ -544,6 +548,19 @@ public class SqlToRelCompiler implements IWritesLogs {
             return new FieldInfoBuilder(this).kind(StructKind.PEEK_FIELDS_NO_EXPAND);
         }
 
+        // TODO: fix in Calcite, which gives BIGINT UNSIGNED 19 digits, then remove this method
+        // and CustomTypeCoercion; see https://github.com/feldera/feldera/issues/8700
+        @Override
+        @Nullable
+        public RelDataType leastRestrictive(List<RelDataType> types, SqlTypeMappingRule mappingRule) {
+            if (Linq.any(types, t -> t.getSqlTypeName() == SqlTypeName.DECIMAL)) {
+                RelDataType decimal = this.createSqlType(SqlTypeName.DECIMAL, UBIGINT_DIGITS, 0);
+                types = Linq.map(types, t -> t.getSqlTypeName() == SqlTypeName.UBIGINT ?
+                        this.createTypeWithNullability(decimal, t.isNullable()) : t);
+            }
+            return super.leastRestrictive(types, mappingRule);
+        }
+
         @Override
         public RelDataType enforceTypeWithNullability(RelDataType type, boolean nullable) {
             if (type.isNullable() == nullable)
@@ -574,6 +591,29 @@ public class SqlToRelCompiler implements IWritesLogs {
             }
 
             return this.canonize(newType);
+        }
+    }
+
+    /** Chooses the types to which implicit casts convert */
+    static class CustomTypeCoercion extends TypeCoercionImpl {
+        CustomTypeCoercion(RelDataTypeFactory typeFactory, SqlValidator validator) {
+            super(typeFactory, validator);
+        }
+
+        /** The type in which the comparison of two values is computed.
+         * A DECIMAL type compared with BIGINT UNSIGNED has enough digits for all BIGINT UNSIGNED values. */
+        @Override
+        @Nullable
+        public RelDataType commonTypeForBinaryComparison(@Nullable RelDataType left, @Nullable RelDataType right) {
+            RelDataType result = super.commonTypeForBinaryComparison(left, right);
+            if (result == null || result.getSqlTypeName() != SqlTypeName.DECIMAL
+                    || !Linq.any(List.of(left, right), t -> t.getSqlTypeName() == SqlTypeName.UBIGINT))
+                return result;
+            int scale = result.getScale();
+            int integerDigits = Math.max(CustomTypeFactory.UBIGINT_DIGITS, result.getPrecision() - scale);
+            // createSqlType limits the precision to the maximum
+            RelDataType decimal = this.factory.createSqlType(SqlTypeName.DECIMAL, integerDigits + scale, scale);
+            return this.factory.createTypeWithNullability(decimal, result.isNullable());
         }
     }
 
@@ -790,6 +830,7 @@ public class SqlToRelCompiler implements IWritesLogs {
                 .withIdentifierExpansion(true)
                 .withDefaultNullCollation(NULL_COLLATION)
                 .withCallRewrite(false)
+                .withTypeCoercionFactory(CustomTypeCoercion::new)
                 ;
         validatorConfig = validatorConfig.withConformance(new Conformance(validatorConfig.conformance()));
         Prepare.CatalogReader catalogReader = new CalciteCatalogReader(
