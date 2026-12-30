@@ -981,4 +981,19 @@ public class Regression4Tests extends SqlIoTest {
                 ---------------------
                  0.6 | 0.25 | 1"""));
     }
+
+    /** The sum computed by a window AVG can be too large for the type of the result */
+    @Test
+    public void issue8632() {
+        // Validated on Postgres
+        this.getCCS("""
+                CREATE TABLE t (i TINYINT, d DECIMAL(4, 2), e DECIMAL(20, 7), r REAL);
+                CREATE VIEW v AS SELECT i, AVG(i) OVER () AS ai, AVG(d) OVER () AS ad,
+                AVG(e) OVER () AS ae, AVG(r) OVER () AS ar FROM t;""")
+                .step("INSERT INTO t VALUES (100, 99.5, 0.0000003, 2e38), (102, 99, 0.0000005, 2e38);", """
+                 i   | ai  | ad    | ae        | ar   | weight
+                -----------------------------------------------
+                 100 | 101 | 99.25 | 0.0000004 | 2e38 | 1
+                 102 | 101 | 99.25 | 0.0000004 | 2e38 | 1""");
+    }
 }
