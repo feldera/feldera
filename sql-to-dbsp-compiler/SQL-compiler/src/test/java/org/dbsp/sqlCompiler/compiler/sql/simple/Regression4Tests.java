@@ -9,6 +9,28 @@ import java.util.List;
 import java.util.Map;
 
 public class Regression4Tests extends SqlIoTest {
+    /** A query with a CTE that the compiler cannot decorrelate reports that error */
+    @Test
+    public void issue8719() {
+        String tables = """
+                CREATE TABLE box (id INT, n INT, parts INT ARRAY);
+                CREATE TABLE label (part INT, name VARCHAR);
+                """;
+        String error = "Not yet implemented: It looks like the compiler could not decorrelate this query.";
+        this.statementsFailingInCompilation(tables + """
+                CREATE VIEW v AS
+                WITH c AS (SELECT id, parts FROM box)
+                SELECT c.id, (SELECT MAX(label.name) FROM label JOIN UNNEST(c.parts) AS u (part)
+                              ON label.part = u.part) AS name
+                FROM c ORDER BY c.id;""", error);
+        this.statementsFailingInCompilation(tables + """
+                CREATE VIEW v AS
+                WITH c AS (SELECT id, n, parts FROM box)
+                SELECT c.n, 1 AS n, COUNT(t.w) AS k
+                FROM c LEFT JOIN LATERAL (SELECT DISTINCT w FROM UNNEST(c.parts) AS u (w)) AS t ON TRUE
+                GROUP BY c.id, c.n ORDER BY c.id;""", error);
+    }
+
     /** A scalar subquery can select NULL */
     @Test
     public void issue8675() {
