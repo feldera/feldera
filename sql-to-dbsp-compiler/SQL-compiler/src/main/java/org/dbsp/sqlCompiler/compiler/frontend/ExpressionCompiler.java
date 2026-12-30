@@ -2256,7 +2256,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                                     "Illegal type",
                                     "Illegal type for 'seconds' argument to MAKE_TIME: " + secType.asSqlString());
                         }
-                        return compilePolymorphicFunction(false, call, node, type, ops, 3);
+                        return compilePolymorphicFunction(false, "make_time_hms", node, type, ops, 3);
                     }
                     case "make_timestamp": {
                         validateArgCount(node, operationName, ops.size(), 6);
@@ -2280,7 +2280,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                         // These three all return NULL for out-of-range non-NULL arguments
                         var date = compileFunction(false, "make_date", node,
                                 DBSPTypeDate.NULLABLE_INSTANCE, Linq.list(ops.get(0), ops.get(1), ops.get(2)), 3);
-                        var time = compilePolymorphicFunction(false, "make_time", node,
+                        var time = compilePolymorphicFunction(false, "make_time_hms", node,
                                 DBSPTypeTime.NULLABLE_INSTANCE, Linq.list(ops.get(3), ops.get(4), ops.get(5)), 3);
                         return compileFunction(false, "make_timestamp", node, type, Linq.list(date, time), 2);
                     }
