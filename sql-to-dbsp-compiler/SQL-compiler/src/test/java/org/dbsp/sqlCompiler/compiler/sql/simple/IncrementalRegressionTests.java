@@ -3250,4 +3250,31 @@ public class IncrementalRegressionTests extends SqlIoTest {
                  2    | 1 |NULL |NULL | 1
                  2    | 2 |NULL |NULL | 1""");
     }
+
+    /** AVG over a frame that changes when a row is deleted, and over a frame that has only NULLs */
+    @Test
+    public void issue8632() {
+        // Validated on Postgres, with the averages of integers and DECIMALs truncated
+        var ccs = this.getCCS("""
+                CREATE TABLE t (g INT, o INT NOT NULL, i TINYINT, u BIGINT UNSIGNED, b BIGINT, d DECIMAL(4, 2), f DOUBLE, r REAL);
+                CREATE VIEW v AS SELECT g, o, AVG(i) OVER w AS ai, AVG(u) OVER w AS au, AVG(b) OVER w AS ab,
+                AVG(d) OVER w AS ad, AVG(f) OVER w AS af, AVG(r) OVER w AS ar, SUM(r) OVER w AS sr
+                FROM t WINDOW w AS (PARTITION BY g ORDER BY o RANGE BETWEEN 1 PRECEDING AND CURRENT ROW);""");
+        ccs.step("""
+                INSERT INTO t VALUES (1, 1, 100, 18446744073709551615, 9223372036854775807, 99.99, 1, 1),
+                (1, 2, 101, 18446744073709551613, 9223372036854775805, 99.96, 2, 2),
+                (1, 3, NULL, NULL, NULL, NULL, NULL, NULL), (1, 4, NULL, NULL, NULL, NULL, NULL, NULL);""", """
+                 g | o | ai  | au                   | ab                  | ad    | af  | ar  | sr | weight
+                -----------------------------------------------------------------------------------------
+                 1 | 1 | 100 | 18446744073709551615 | 9223372036854775807 | 99.99 | 1   | 1   | 1  | 1
+                 1 | 2 | 100 | 18446744073709551614 | 9223372036854775806 | 99.97 | 1.5 | 1.5 | 3  | 1
+                 1 | 3 | 101 | 18446744073709551613 | 9223372036854775805 | 99.96 | 2   | 2   | 2  | 1
+                 1 | 4 |     |                      |                     |       |     |     |    | 1""");
+        ccs.step("REMOVE FROM t VALUES (1, 1, 100, 18446744073709551615, 9223372036854775807, 99.99, 1, 1);", """
+                 g | o | ai  | au                   | ab                  | ad    | af  | ar  | sr | weight
+                -----------------------------------------------------------------------------------------
+                 1 | 1 | 100 | 18446744073709551615 | 9223372036854775807 | 99.99 | 1   | 1   | 1  | -1
+                 1 | 2 | 100 | 18446744073709551614 | 9223372036854775806 | 99.97 | 1.5 | 1.5 | 3  | -1
+                 1 | 2 | 101 | 18446744073709551613 | 9223372036854775805 | 99.96 | 2   | 2   | 2  | 1""");
+    }
 }
