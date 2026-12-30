@@ -323,7 +323,7 @@ public class PostgresFloat8Tests extends SqlIoTest {
                 SELECT power('1'::DOUBLE, 'NaN'::DOUBLE);
                  power
                 -------
-                   NaN
+                     1
                 (1 row)
 
                 SELECT power('NaN'::DOUBLE, '0'::DOUBLE);

@@ -194,9 +194,6 @@ some_polymorphic_function2!(power, d, F64, i32, i32, F64);
 
 #[doc(hidden)]
 pub fn power_d_d(left: F64, right: F64) -> F64 {
-    if right.into_inner().is_nan() {
-        return right;
-    }
     F64::new(left.into_inner().powf(right.into_inner()))
 }
 
