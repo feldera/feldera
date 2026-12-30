@@ -20,6 +20,30 @@ import java.util.List;
 import java.util.Map;
 
 public class Regression4Tests extends SqlIoTest {
+    /** A window function over a single row is not moved to the other input of a join */
+    @Test
+    public void issue8536() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (k INT);
+                CREATE VIEW v AS SELECT k, (SELECT ROW_NUMBER() OVER ()) AS r FROM t;
+                CREATE VIEW l AS SELECT k, c FROM (SELECT COUNT(*) OVER () AS c) AS o, t;
+                CREATE VIEW r AS SELECT k, c FROM t, (SELECT SUM(a) OVER () + 1 AS c FROM (VALUES (5)) AS u(a)) AS o;""");
+        ccs.stepMultiView("INSERT INTO t VALUES (1), (7);", Map.of("v", """
+                 k | r | weight
+                ----------------
+                 1 | 1 | 1
+                 7 | 1 | 1""", "l", """
+                 k | c | weight
+                ----------------
+                 1 | 1 | 1
+                 7 | 1 | 1""", "r", """
+                 k | c | weight
+                ----------------
+                 1 | 6 | 1
+                 7 | 6 | 1"""));
+    }
+
     /** A LEFT JOIN uses a subquery over its left input in the ON condition */
     @Test
     public void issue8620() {

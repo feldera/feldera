@@ -1,6 +1,7 @@
 package org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer;
 
 import org.apache.calcite.plan.RelOptRule;
+import org.apache.calcite.plan.RelRule;
 import org.apache.calcite.plan.hep.HepMatchOrder;
 import org.apache.calcite.plan.hep.HepPlanner;
 import org.apache.calcite.plan.hep.HepProgram;
@@ -11,7 +12,9 @@ import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.core.Correlate;
 import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.JoinRelType;
+import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.Uncollect;
+import org.apache.calcite.rel.core.Values;
 import org.apache.calcite.rel.hint.Hintable;
 import org.apache.calcite.rel.hint.RelHint;
 import org.apache.calcite.rel.rules.CoreRules;
@@ -108,6 +111,32 @@ public class CalciteOptimizer implements IWritesLogs {
                     .withOperandSupplier(b -> b.operand(Join.class)
                             .predicate(join -> join.getJoinType() == JoinRelType.INNER)
                             .anyInputs())
+                    .toRule();
+
+    /** True if the projection computes no window function. */
+    static boolean noWindow(Project project) {
+        return !project.containsOver();
+    }
+
+    // Bug in the Calcite rules JOIN_LEFT_PROJECT_INSTANCE and JOIN_RIGHT_PROJECT_INSTANCE:
+    //     Join(t, Project[f](single row))  =>  Project[t.*, f](t)
+    // is wrong if f is a window function: after the rewrite the window contains all rows of t.
+    // The next two rules are the Calcite rules restricted to projections without window functions.
+    // TODO: use the Calcite rules when https://issues.apache.org/jira/browse/CALCITE-8106 is fixed
+    static final RelOptRule JOIN_LEFT_SINGLE_ROW_PROJECT =
+            ((RelRule<?>) SingleValuesOptimizationRules.JOIN_LEFT_PROJECT_INSTANCE).config
+                    .withOperandSupplier(b -> b.operand(Join.class).inputs(
+                            left -> left.operand(Project.class).predicate(CalciteOptimizer::noWindow).inputs(
+                                    values -> values.operand(Values.class).predicate(Values::isSingleValue).noInputs()),
+                            right -> right.operand(RelNode.class).anyInputs()))
+                    .toRule();
+
+    static final RelOptRule JOIN_RIGHT_SINGLE_ROW_PROJECT =
+            ((RelRule<?>) SingleValuesOptimizationRules.JOIN_RIGHT_PROJECT_INSTANCE).config
+                    .withOperandSupplier(b -> b.operand(Join.class).inputs(
+                            left -> left.operand(RelNode.class).anyInputs(),
+                            right -> right.operand(Project.class).predicate(CalciteOptimizer::noWindow).inputs(
+                                    values -> values.operand(Values.class).predicate(Values::isSingleValue).noInputs())))
                     .toRule();
 
     public interface CalciteOptimizerStep {
@@ -360,8 +389,8 @@ public class CalciteOptimizer implements IWritesLogs {
                 CoreRules.COERCE_INPUTS,
                 SingleValuesOptimizationRules.JOIN_LEFT_INSTANCE,
                 SingleValuesOptimizationRules.JOIN_RIGHT_INSTANCE,
-                SingleValuesOptimizationRules.JOIN_LEFT_PROJECT_INSTANCE,
-                SingleValuesOptimizationRules.JOIN_RIGHT_PROJECT_INSTANCE,
+                JOIN_LEFT_SINGLE_ROW_PROJECT,
+                JOIN_RIGHT_SINGLE_ROW_PROJECT,
                 ReduceExpressionsRule.FILTER_REDUCE_EXPRESSIONS,
                 ReduceExpressionsRule.PROJECT_REDUCE_EXPRESSIONS,
                 ReduceExpressionsRule.JOIN_REDUCE_EXPRESSIONS,
