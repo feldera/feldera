@@ -20,6 +20,38 @@ import java.util.List;
 import java.util.Map;
 
 public class Regression4Tests extends SqlIoTest {
+    /** A LEFT JOIN uses a subquery over its left input in the ON condition */
+    @Test
+    public void issue8620() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE orders (id INT);
+                CREATE TABLE payments (id INT);
+                CREATE TABLE approved (id INT);
+                CREATE VIEW a AS SELECT o.id AS o, p.id AS p FROM orders o LEFT JOIN payments p
+                   ON o.id = p.id AND o.id IN (SELECT id FROM approved);
+                CREATE VIEW n AS SELECT o.id AS o, p.id AS p FROM orders o LEFT JOIN payments p
+                   ON o.id = p.id AND o.id NOT IN (SELECT id FROM approved);
+                CREATE VIEW e AS SELECT o.id AS o, p.id AS p FROM orders o LEFT JOIN payments p
+                   ON o.id = p.id AND EXISTS (SELECT 1 FROM approved a WHERE a.id = o.id);""");
+        ccs.stepMultiView("""
+                INSERT INTO orders VALUES (1), (3);
+                INSERT INTO payments VALUES (1), (3);
+                INSERT INTO approved VALUES (3), (7);""", Map.of("a", """
+                 o | p | weight
+                ----------------
+                 1 |   | 1
+                 3 | 3 | 1""", "n", """
+                 o | p | weight
+                ----------------
+                 1 | 1 | 1
+                 3 |   | 1""", "e", """
+                 o | p | weight
+                ----------------
+                 1 |   | 1
+                 3 | 3 | 1"""));
+    }
+
     /** A constant BIGINT UNSIGNED converted to DECIMAL keeps all its digits */
     @Test
     public void issue8626() {

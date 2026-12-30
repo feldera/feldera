@@ -615,7 +615,9 @@ public class CalciteOptimizer implements IWritesLogs {
                 new AntiJoinDistinctRemoveRule(),
                 CoreRules.UNION_REMOVE,
                 CoreRules.PROJECT_REMOVE,
-                CoreRules.PROJECT_JOIN_JOIN_REMOVE,
+                // Rule is unsound: it can remove a join that the condition of another join uses
+                // (https://issues.apache.org/jira/browse/CALCITE-8126)
+                // CoreRules.PROJECT_JOIN_JOIN_REMOVE,
                 CoreRules.PROJECT_JOIN_REMOVE
         ));
         this.addStep(new RexShuttleStep("SEARCH to ARRAY_CONTAINS",
