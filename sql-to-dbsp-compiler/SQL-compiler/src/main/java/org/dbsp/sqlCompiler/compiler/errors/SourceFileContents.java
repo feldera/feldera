@@ -5,13 +5,13 @@ import org.dbsp.util.IIndentStream;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
-import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Keep track of the contents of the source file supplied to the compiler. */
 public class SourceFileContents {
@@ -19,14 +19,22 @@ public class SourceFileContents {
      * support something like #include.  This is null if the data does not come from a file. */
     public @Nullable String sourceFileName;
     final List<String> lines = new ArrayList<>();
+    /** The line end that follows each line in {@link #lines}, or an empty string */
+    final List<String> lineEnds = new ArrayList<>();
     final StringBuilder builder = new StringBuilder();
 
     public SourceFileContents() {
         this.sourceFileName = null;
     }
 
+    void addLine(String line, String end) {
+        this.lines.add(line);
+        this.lineEnds.add(end);
+    }
+
     public void append(String code) {
-        this.lines.addAll(Arrays.asList(code.split("\n")));
+        for (String line : code.split("\n"))
+            this.addLine(line, "\n");
         this.builder.append(code);
     }
 
@@ -145,8 +153,8 @@ public class SourceFileContents {
                         line = this.multiLineClip(i, startLine, startCol, endLine, endCol);
                     }
                     result.append(this.lineNo(i, decorated))
-                            .append(line);
-                    result.append(SourceFileContents.newline());
+                            .append(line)
+                            .append(decorated ? SourceFileContents.newline() : this.lineEnds.get(i));
                 }
             } else {
                 result.append(this.lineNo(startLine, decorated))
@@ -183,15 +191,22 @@ public class SourceFileContents {
         return this.sourceFileName == null ? "(no input file)" : this.sourceFileName;
     }
 
+    /** The line ends that the parser recognizes */
+    static final Pattern LINE_END = Pattern.compile("\\r\\n|\\r|\\n");
+
     public void setEntireInput(@Nullable String sourceFileName, InputStream stream) throws IOException {
         this.sourceFileName = sourceFileName;
-        BufferedReader br = new BufferedReader(new InputStreamReader(stream));
-        String line;
-        while ((line = br.readLine()) != null) {
-            this.lines.add(line);
-            this.builder.append(line)
-                    .append(SourceFileContents.newline());
+        String program = new String(stream.readAllBytes(), StandardCharsets.UTF_8);
+        // Keep the line ends of the program, which can be part of string literals
+        this.builder.append(program);
+        Matcher end = LINE_END.matcher(program);
+        int start = 0;
+        while (end.find()) {
+            this.addLine(program.substring(start, end.start()), end.group());
+            start = end.end();
         }
+        if (start < program.length())
+            this.addLine(program.substring(start), "");
     }
 
     public void writeAsJson(IIndentStream stream) {

@@ -1,14 +1,50 @@
 package org.dbsp.sqlCompiler.compiler.sql.simple;
 
+import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
+import org.dbsp.sqlCompiler.compiler.sql.tools.Change;
+import org.dbsp.sqlCompiler.compiler.sql.tools.InputOutputChange;
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
+import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPBoolLiteral;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI32Literal;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPStringLiteral;
 import org.dbsp.util.Linq;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 
 public class Regression4Tests extends SqlIoTest {
+    /** A string literal keeps the line ends of the program, also in the body of a function */
+    @Test
+    public void issue8652() throws IOException {
+        // Validated on Postgres
+        String program = """
+                CREATE TABLE messages (id INT, body VARCHAR);
+                CREATE FUNCTION f(x INT) RETURNS INT AS CHAR_LENGTH('a%1$sb') + x;
+                CREATE VIEW v AS SELECT CHAR_LENGTH('a%1$sb') AS len, body = 'a%1$sb' AS same, f(id) AS f FROM messages;
+                """;
+        for (String lineEnd : List.of("\n", "\r", "\r\n")) {
+            DBSPCompiler compiler = this.testCompiler();
+            String sql = String.format(program.replace("\n", lineEnd), lineEnd);
+            compiler.setEntireInput("program.sql", new ByteArrayInputStream(sql.getBytes(StandardCharsets.UTF_8)));
+            compiler.compileInput();
+            String text = "a" + lineEnd + "b";
+            var input = new DBSPZSetExpression(new DBSPTupleExpression(
+                    new DBSPI32Literal(0, true), new DBSPStringLiteral(text, true)));
+            var output = new DBSPZSetExpression(new DBSPTupleExpression(
+                    new DBSPI32Literal(text.length()), new DBSPBoolLiteral(true, true),
+                    new DBSPI32Literal(text.length(), true)));
+            this.getCCS(compiler, new InputOutputChange(
+                    new Change("messages", input), new Change("v", output)).toStream());
+        }
+    }
+
     /** A cast to a ROW type that changes only the names of the fields keeps the new names */
     @Test
     public void issue8645() {
