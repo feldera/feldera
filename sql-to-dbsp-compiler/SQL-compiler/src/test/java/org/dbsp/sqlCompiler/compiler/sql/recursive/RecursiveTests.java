@@ -661,4 +661,36 @@ public class RecursiveTests extends BaseSQLTests {
                 SELECT T.id, T.ts FROM T LEFT ASOF JOIN V MATCH_CONDITION (V.ts <= T.ts) ON T.id = V.id;""";
         this.statementsFailingInCompilation(sql, "Unsupported operation 'ASOF JOIN' in recursive code");
     }
+
+    @Test
+    public void issue8647() {
+        // Validated on DuckDB
+        var ccs = this.getCCS("""
+                CREATE TYPE point AS (x INT, y INT);
+                CREATE TABLE roads (a INT, b INT);
+                DECLARE RECURSIVE VIEW trips (
+                    steps INT,
+                    start ROW(x INT NULL, r ROW(z INT NULL) NULL),
+                    stops ROW(x INT NULL) ARRAY,
+                    p point);
+                CREATE LOCAL VIEW trips AS
+                SELECT 1 AS steps,
+                       CAST(ROW(a, ROW(b)) AS ROW(x INT NULL, r ROW(z INT NULL) NULL)) AS start,
+                       ARRAY[CAST(ROW(a) AS ROW(x INT NULL))] AS stops,
+                       CAST(ROW(a, b) AS point) AS p
+                FROM roads
+                UNION
+                SELECT steps + 1, start, stops, p FROM trips WHERE steps < 3;
+                CREATE VIEW v AS
+                SELECT steps, trips.start.r.z AS z, trips.stops[1].x AS x, trips.p.y AS y FROM trips;""");
+        ccs.stepWeightOne("INSERT INTO roads VALUES (1, 2), (NULL, 3)", """
+                 steps | z | x | y
+                -------------------
+                 1     | 2 | 1 | 2
+                 1     | 3 |   | 3
+                 2     | 2 | 1 | 2
+                 2     | 3 |   | 3
+                 3     | 2 | 1 | 2
+                 3     | 3 |   | 3""");
+    }
 }
