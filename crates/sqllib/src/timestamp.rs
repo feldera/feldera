@@ -4266,7 +4266,7 @@ some_operator!(gte, Time, Time, bool);
 some_operator!(lte, Time, Time, bool);
 
 #[doc(hidden)]
-pub fn make_time_i32_i32_i32(hour: i32, minute: i32, second: i32) -> Option<Time> {
+pub fn make_time_hms_i32_i32_i32(hour: i32, minute: i32, second: i32) -> Option<Time> {
     if hour < 0 || minute < 0 || second < 0 {
         return None;
     }
@@ -4274,10 +4274,10 @@ pub fn make_time_i32_i32_i32(hour: i32, minute: i32, second: i32) -> Option<Time
     Some(Time::from_civil(result))
 }
 
-some_polymorphic_null_function3!(make_time, i32, i32, i32, i32, i32, i32, Time);
+some_polymorphic_null_function3!(make_time_hms, i32, i32, i32, i32, i32, i32, Time);
 
 #[doc(hidden)]
-pub fn make_time_i32_i32_d(hour: i32, minute: i32, second: F64) -> Option<Time> {
+pub fn make_time_hms_i32_i32_d(hour: i32, minute: i32, second: F64) -> Option<Time> {
     let second = second.into_inner();
     if !(0..=23).contains(&hour) {
         return None;
@@ -4289,18 +4289,17 @@ pub fn make_time_i32_i32_d(hour: i32, minute: i32, second: F64) -> Option<Time> 
         return None;
     }
 
-    // Split seconds into integer + fractional nanoseconds
-    let sec_int = second.trunc() as u32;
-    let nanos = ((second - second.trunc()) * 1_000_000_000.0).trunc() as u32;
-
-    let result = datetime::Time::new(hour as u32, minute as u32, sec_int, nanos)?;
-    Some(Time::from_civil(result))
+    // Seconds just below 60 can round up to the next minute, but not to the next day
+    let seconds = (second * BILLION as f64).round() as u64;
+    let minutes = (hour as u64 * 60 + minute as u64) * 60 * BILLION;
+    let last = Time::ONE_DAY.nanoseconds - 1;
+    Some(Time::from_nanoseconds((minutes + seconds).min(last)))
 }
 
-some_polymorphic_null_function3!(make_time, i32, i32, i32, i32, d, F64, Time);
+some_polymorphic_null_function3!(make_time_hms, i32, i32, i32, i32, d, F64, Time);
 
 #[doc(hidden)]
-pub fn make_time_i32_i32_SqlDecimal<const P: usize, const S: usize>(
+pub fn make_time_hms_i32_i32_SqlDecimal<const P: usize, const S: usize>(
     hour: i32,
     minute: i32,
     second: SqlDecimal<P, S>,
@@ -4326,7 +4325,7 @@ pub fn make_time_i32_i32_SqlDecimal<const P: usize, const S: usize>(
     Some(Time::from_civil(result))
 }
 
-some_polymorphic_null_function3!(make_time [const P: usize, const S: usize], i32, i32, i32, i32, SqlDecimal, SqlDecimal<P, S>, Time);
+some_polymorphic_null_function3!(make_time_hms [const P: usize, const S: usize], i32, i32, i32, i32, SqlDecimal, SqlDecimal<P, S>, Time);
 
 #[doc(hidden)]
 pub fn floor_millennium_Time(value: Time) -> Time {

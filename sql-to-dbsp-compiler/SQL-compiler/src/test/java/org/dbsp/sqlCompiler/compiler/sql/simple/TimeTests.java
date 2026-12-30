@@ -310,4 +310,25 @@ public class TimeTests extends SqlIoTest {
                 ---
                  01:02:03.123456789""");
     }
+
+    @Test
+    public void issue8651() {
+        // Validated on Postgres, which gives the time 24:00:00 for the last row
+        var ccs = this.getCCS("""
+                CREATE TABLE T(id INT, h INT, m INT, s DOUBLE);
+                CREATE VIEW V AS SELECT
+                  id, MAKE_TIME(h, m, s) AS t, MAKE_TIMESTAMP(2024, 5, 6, h, m, s) AS ts
+                FROM T;""");
+        ccs.stepWeightOne("""
+                INSERT INTO T VALUES
+                  (1, 6, 30, 45.678), (2, 6, 30, 19.87), (3, 6, 30, 45.99999999999),
+                  (4, 6, 30, 59.99999999999), (5, 23, 59, 59.99999999999);""", """
+                 id | t                  | ts
+                ----------------------------------------------------
+                 1  | 06:30:45.678       | 2024-05-06 06:30:45.678
+                 2  | 06:30:19.87        | 2024-05-06 06:30:19.87
+                 3  | 06:30:46           | 2024-05-06 06:30:46
+                 4  | 06:31:00           | 2024-05-06 06:31:00
+                 5  | 23:59:59.999999999 | 2024-05-07 00:00:00""");
+    }
 }
