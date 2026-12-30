@@ -1822,6 +1822,7 @@ pub fn test_trace_sampling<T: Trace<Time = ()>>(trace: &T) {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{Extreme, filter, retain_n_unsatisfying};
     use crate::dynamic::{DowncastTrait, DynData, Erase, WithFactory};

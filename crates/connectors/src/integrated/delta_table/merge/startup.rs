@@ -394,6 +394,7 @@ fn partition_key_columns(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::*;
     use crate::integrated::delta_table::merge::test::{
@@ -561,6 +562,7 @@ mod test {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod stats_config_test {
     use super::*;
     use deltalake::kernel::{ArrayType, DataType as DeltaDataType, PrimitiveType, StructType};

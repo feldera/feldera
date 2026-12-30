@@ -235,6 +235,7 @@ fn checked_end(len: usize, added: usize) -> AnyResult<u32> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::*;
     use arrow::array::{ArrayRef, Int64Array};

@@ -18,6 +18,7 @@ pub mod memory_impl;
 pub mod posixio_impl;
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests;
 
 pub use feldera_storage::{

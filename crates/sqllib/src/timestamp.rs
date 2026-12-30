@@ -926,6 +926,7 @@ impl Zone {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 
@@ -4686,6 +4687,7 @@ pub fn parse_timeNN(format: Option<SqlString>, st: Option<SqlString>) -> Option<
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use feldera_datetime as datetime;
     use std::sync::LazyLock;
@@ -5590,6 +5592,7 @@ crate::hash_repr::hash_repr_struct! {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod saturating_test {
     use super::*;
     use feldera_datetime as datetime;

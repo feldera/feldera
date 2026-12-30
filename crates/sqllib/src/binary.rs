@@ -219,6 +219,7 @@ impl<'de, AUX> DeserializeWithContext<'de, SqlSerdeConfig, AUX> for ByteArray {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test_binary_deserializer {
     use feldera_types::{
         format::json::JsonFlavor,
@@ -260,6 +261,7 @@ mod test_binary_deserializer {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test_binary_size_of {
     use super::{ByteArray, THRESHOLD};
     use size_of::SizeOf;
@@ -299,6 +301,7 @@ mod test_binary_size_of {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test_binary_rkyv {
     use super::{ByteArray, THRESHOLD};
 
@@ -721,6 +724,7 @@ pub fn binary_to_u128(b: ByteArray) -> u128 {
 }
 
 #[test]
+#[deny(clippy::disallowed_methods)]
 pub fn testBinaryToInteger() {
     let bin = ByteArray::new(&[0x12, 0x34]);
     assert_eq!(0x1234, binary_to_u16(bin.clone()));
@@ -771,6 +775,7 @@ pub fn u128_to_bytes_N_(u: Option<u128>, precision: i32) -> Option<ByteArray> {
 }
 
 #[test]
+#[deny(clippy::disallowed_methods)]
 pub fn test_binary_to_range_key() {
     for bin in [ByteArray::new(&[0x12, 0x34]), ByteArray::new(&[0x00, 0x00])] {
         let u = bytes_to_u64_(bin.clone());
@@ -792,6 +797,7 @@ pub fn test_binary_to_range_key() {
 }
 
 #[test]
+#[deny(clippy::disallowed_methods)]
 pub fn test_binary_substring() {
     let b = ByteArray::new(&[10, 20, 30, 40, 50, 60]);
 

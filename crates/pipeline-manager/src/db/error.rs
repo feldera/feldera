@@ -1417,6 +1417,7 @@ impl From<DBError> for ErrorResponse {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::db::error::{DBError, message_with_cause};
     use crate::error::ManagerError;
@@ -1518,6 +1519,7 @@ mod test {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod log_message_test {
     use super::DBError;
     use feldera_types::error::DetailedError;

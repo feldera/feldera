@@ -3,6 +3,7 @@
 //! The deterministic matrix in `bloom_invariants` walks one fixed order of
 //! operations. These tests generate the rest: arbitrary layouts, arbitrary key
 //! sets, and arbitrary interleavings of shrinking and growing a filter.
+#![deny(clippy::disallowed_methods)]
 
 mod bloom_common;
 

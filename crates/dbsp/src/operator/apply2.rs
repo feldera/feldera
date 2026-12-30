@@ -145,6 +145,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::{Circuit, RootCircuit, operator::Generator};
     use std::vec;

@@ -52,6 +52,7 @@ impl LongOperationWarning {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::time::{Duration, Instant};
 
@@ -59,6 +60,10 @@ mod tests {
 
     /// Each warning comes after twice as long as the one before.
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`Instant` has no other constructor, and the test only adds to this one"
+    )]
     fn warnings_back_off() {
         let threshold = Duration::from_secs(60);
         let start = Instant::now();

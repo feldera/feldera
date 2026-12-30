@@ -324,6 +324,7 @@ pub fn query(controller: &Controller, query: &str) -> AnyResult<Vec<RecordBatch>
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::collections::BTreeMap;
 

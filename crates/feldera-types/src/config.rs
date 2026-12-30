@@ -2420,6 +2420,7 @@ pub fn to_legacy_size_spelling(config: &mut serde_json::Value) {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::deserialize_fault_tolerance;
 
@@ -5001,6 +5002,7 @@ pub struct StorageAutoscalingConfig {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod resource_config_tests {
     use super::{
         AutoscalingConfig, DynamicConfig, DynamicResources, ResourceConfig,
@@ -5113,6 +5115,7 @@ mod resource_config_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod sync_config_tests {
     use super::SyncConfig;
 
@@ -5213,6 +5216,7 @@ mod sync_config_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod queue_limit_tests {
     use super::ConnectorConfig;
     use serde_json::json;
@@ -5255,6 +5259,7 @@ mod queue_limit_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod process_tests {
     use super::{ConnectorConfig, ProcessConfig};
     use serde_json::json;
@@ -5281,6 +5286,7 @@ mod process_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod transport_metadata_tests {
     use super::TransportConfig;
     use serde_json::json;
@@ -5330,6 +5336,7 @@ mod transport_metadata_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod local_file_uri_tests {
     use super::TransportConfig;
     use serde_json::json;

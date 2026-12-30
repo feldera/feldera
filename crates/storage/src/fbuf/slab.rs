@@ -474,6 +474,7 @@ pub(super) fn layout_for(capacity: usize) -> alloc::Layout {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::sync::Arc;
 

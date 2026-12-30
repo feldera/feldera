@@ -241,6 +241,7 @@ impl From<postgres::Error> for BackoffError {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{BackoffError, ConnectionPhase, is_transient};
     use postgres::error::SqlState;

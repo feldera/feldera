@@ -2178,6 +2178,7 @@ fn log_fatal_runtime_error(
 /// The log of an error answer of the pipeline has its error code at the
 /// `info` level and above, and the start of its text at `debug`.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod log_test {
     use super::{log_fatal_runtime_error, log_unavailable_status};
     use crate::db::types::pipeline::PipelineId;
@@ -2216,6 +2217,7 @@ mod log_test {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::auth::TenantRecord;
     use crate::config::CommonConfig;

@@ -1079,4 +1079,5 @@ impl InputReader for S2Reader {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests;

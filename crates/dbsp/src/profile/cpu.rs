@@ -635,6 +635,7 @@ impl CPUProfiler {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{
         BlockingFor, CPUProfilerInner, ParkReason, ParkingFor, RuntimeIdle, SchedulerEvent,

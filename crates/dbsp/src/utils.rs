@@ -9,9 +9,11 @@ mod supports_roaring;
 pub mod tuple;
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod vec_ext;
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub(crate) mod test;
 
 mod dot;

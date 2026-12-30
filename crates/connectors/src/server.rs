@@ -914,6 +914,7 @@ impl LineRedactor for SecretLineRedactor {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod secret_line_redactor_tests {
     use super::*;
 
@@ -2766,6 +2767,7 @@ fn json_profile_body(
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test_http_helpers {
     use std::collections::BTreeMap;
 
@@ -4276,6 +4278,7 @@ pub mod test_http_helpers {
 }
 
 #[cfg(all(feature = "with-kafka", any(test, feature = "testing")))]
+#[deny(clippy::disallowed_methods)]
 pub mod test_with_kafka {
     use feldera_adapterlib::test::async_wait;
     use feldera_types::{
@@ -4526,6 +4529,7 @@ pub mod test_with_kafka {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod json_profile_body_tests {
     use super::*;
     use futures::TryStreamExt;
@@ -6577,6 +6581,7 @@ fn is_false(value: &bool) -> bool {
 /// outside `mod test_with_kafka` so it stays available when `with-kafka` is
 /// off.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test_status {
     use super::test_http_helpers::json_config_file;
     use super::{
@@ -6897,6 +6902,7 @@ mod test_status {
 
 /// Who may use the `/coordination` routes.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test_coordination_access {
     use super::{ServerState, build_app, is_coordination_request, is_pipeline_request_allowed};
     use crate::{
@@ -7209,6 +7215,7 @@ mod test_coordination_access {
 /// The server's side of `POST /testing/load`: program generations, the flag, and the
 /// ingress cache.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test_program_load {
     use super::{
         IngressEndpointCache, InitializationState, PipelineError, PipelinePhase, ServerArgs,
@@ -7361,6 +7368,7 @@ mod test_program_load {
 
 /// Server tests that exercise HTTP egress/ingress only — no Kafka required.
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test_http {
     use std::collections::BTreeMap;
 
@@ -12413,6 +12421,7 @@ pub mod test_http {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test_coordination_pull {
     use feldera_types::checkpoint::{
         CheckpointPullStatus, MultihostCheckpointKey, RemoteMultihostCheckpoint,
@@ -12614,6 +12623,7 @@ mod test_coordination_pull {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod default_log_filter_test {
     use super::DEFAULT_LOG_FILTER;
     use crate::test::log_capture::Log;

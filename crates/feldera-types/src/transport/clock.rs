@@ -152,6 +152,7 @@ pub struct ClockAdvanceResponse {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{ClockConfig, ClockTimezoneOffset};
     use crate::config::DEFAULT_CLOCK_RESOLUTION;

@@ -371,6 +371,7 @@ impl InputBuffer for SoftDeleteAvroStream {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::sync::{Arc, Mutex};
 

@@ -44,6 +44,7 @@ pub fn rewrite_json_strings(value: &mut Value, rewrite: &dyn Fn(&str) -> Cow<'_,
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::rewrite_json_strings;
     use serde_json::json;

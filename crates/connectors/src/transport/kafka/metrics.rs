@@ -139,6 +139,7 @@ impl ConnectorMetrics for KafkaOutputMetrics {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use rdkafka::statistics::{Broker, Statistics};

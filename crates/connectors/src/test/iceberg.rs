@@ -2053,6 +2053,10 @@ const SPARK_ENV: [(&str, &str); 2] = [
 ];
 
 /// Gives Maven Central time to recover after the failed `attempt`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the pause spaces the downloads of a public server, and no assertion depends on it"
+)]
 fn pause_before_next_download(attempt: u64) {
     std::thread::sleep(std::time::Duration::from_secs(5 * attempt));
 }
@@ -2674,6 +2678,10 @@ impl UnityTable {
     /// Deletes the tables of earlier runs that are older than a day: a cancelled run
     /// does not drop its table.
     fn delete_stale(host: &str, token: &str, schema: &str, prefix: &str) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the catalog dates a table by the wall clock, and no assertion reads the age"
+        )]
         let day_ago_ms =
             (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24)).as_millisecond();
         // Collect all pages first: a delete while listing can move tables between pages.

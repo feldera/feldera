@@ -144,6 +144,7 @@ impl PostprocessorFactory for EncryptionPostprocessorFactory {
 pub(crate) use crate::preprocess::aes256gcm_decrypt;
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use feldera_adapterlib::postprocess::PostprocessorCreateError;

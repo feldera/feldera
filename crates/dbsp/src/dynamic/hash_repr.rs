@@ -296,6 +296,7 @@ decoded_hash_repr!(
 );
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     //! Does a faithful implementation really reproduce the decoded hash?
     //!

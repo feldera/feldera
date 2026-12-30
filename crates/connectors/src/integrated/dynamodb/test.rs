@@ -264,6 +264,10 @@ fn worker_with_config(config: DynamoDBWriterConfig) -> DynamoDBWorker {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`Instant` has no fixed value, and no test depends on this one"
+)]
 pub(super) fn empty_endpoint_with_counter(
     records_written: Arc<std::sync::atomic::AtomicU64>,
 ) -> DynamoDBOutputEndpoint {
@@ -2614,6 +2618,7 @@ mod mock_dynamodb {
 /// The retry loops against the mock DynamoDB: what they resend, what they
 /// count, when they give up, and the health they report.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod retry_tests {
     use super::mock_dynamodb::{requests as received, server as mock_server, *};
     use super::*;

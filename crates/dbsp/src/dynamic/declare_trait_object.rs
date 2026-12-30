@@ -122,6 +122,7 @@ macro_rules! declare_typed_trait_object {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use feldera_macros::{IsNone, OrdRepr};
     use rkyv::{Archive, Deserialize, Serialize};

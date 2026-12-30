@@ -1802,6 +1802,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod replay_test {
     use super::AccumulateZ1Trace;
     use crate::{
@@ -2056,6 +2057,7 @@ mod replay_test {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use crate::Runtime;
 

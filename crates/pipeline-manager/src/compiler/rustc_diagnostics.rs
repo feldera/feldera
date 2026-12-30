@@ -116,6 +116,7 @@ pub(crate) fn parse_cargo_json_messages(stdout: &str) -> Vec<RustCompilerMessage
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::parse_cargo_json_messages;
     use serde_json::json;

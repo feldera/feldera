@@ -773,6 +773,7 @@ macro_rules! nullable_duration_setting {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use serde::de::value::F64Deserializer;

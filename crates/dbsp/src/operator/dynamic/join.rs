@@ -1891,6 +1891,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod key_count_estimate_test {
     use super::{MIN_KEYS_TO_SAMPLE, estimate_input_key_counts};
     use crate::{
@@ -2045,6 +2046,7 @@ mod key_count_estimate_test {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub(crate) mod test {
     use crate::utils::test::CIRCUIT_CASES;
     use crate::{
@@ -2816,6 +2818,7 @@ pub(crate) mod test {
 }
 
 #[cfg(all(test, not(feature = "backend-mode")))]
+#[deny(clippy::disallowed_methods)]
 mod propagate_test {
     use crate::{
         Circuit, FallbackZSet, RootCircuit, Stream, Timestamp,

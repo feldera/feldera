@@ -1,3 +1,4 @@
+#![deny(clippy::disallowed_methods)]
 #[cfg(unix)]
 mod unix {
     use std::fs;

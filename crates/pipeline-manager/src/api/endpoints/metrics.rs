@@ -177,6 +177,7 @@ pub(crate) async fn get_metrics(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{
         STATUS_HELP, STATUS_METRIC, family_header, status_metrics, status_metrics_json,

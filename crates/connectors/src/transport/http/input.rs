@@ -598,6 +598,7 @@ impl From<Vec<JournaledChunk>> for Data {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::cell::Cell;
     use std::collections::BTreeMap;
@@ -988,12 +989,14 @@ mod test {
 
     /// Lets `duration` pass on the paused clock.
     async fn pass(duration: Duration) {
+        #[expect(clippy::disallowed_methods, reason = "the clock is paused")]
         sleep(duration).await;
     }
 
     /// Waits for `request` to end. On the paused clock, a request that waits
     /// with no limit fails here at once.
     async fn ended<T>(request: impl Future<Output = T>) -> T {
+        #[expect(clippy::disallowed_methods, reason = "the clock is paused")]
         timeout(Duration::from_secs(24 * 3600), request)
             .await
             .expect("the request never ended")

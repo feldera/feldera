@@ -1146,6 +1146,7 @@ fn to_s3_config(config: &Arc<S3InputConfig>) -> aws_sdk_s3::Config {
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test {
     use crate::{
         InputReader,

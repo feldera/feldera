@@ -657,6 +657,7 @@ impl OutputEndpoint for IcebergOutputEndpoint {
 
 /// Tests on a memory catalog over a temporary directory.
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod tests {
     use super::*;
     use crate::test::{engine_test, published_schema, relations, rows};

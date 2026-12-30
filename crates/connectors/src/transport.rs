@@ -343,6 +343,7 @@ pub fn output_transport_config_to_endpoint(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use feldera_types::config::TransportConfig;
     use feldera_types::secret_resolver::default_secrets_directory;
@@ -597,6 +598,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod text_in_log_test {
     use super::transport_error_text_in_log;
     use feldera_types::config::TransportConfig;

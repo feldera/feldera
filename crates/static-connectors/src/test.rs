@@ -12,14 +12,19 @@ mod engine;
 mod mock_dezset;
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod controller_tests;
 #[cfg(all(test, feature = "with-deltalake"))]
+#[deny(clippy::disallowed_methods)]
 mod delta_tests;
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod json_tests;
 #[cfg(all(test, feature = "with-kafka"))]
+#[deny(clippy::disallowed_methods)]
 mod kafka_tests;
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod parquet_tests;
 
 pub use data::{

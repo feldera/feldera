@@ -13,6 +13,7 @@
 //!
 //! Run them in release: the set takes about two seconds there and twenty in
 //! a debug build.
+#![deny(clippy::disallowed_methods)]
 
 mod bloom_common;
 

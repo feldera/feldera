@@ -2566,6 +2566,7 @@ impl Iterator for WorkerLocations {
 impl ExactSizeIterator for WorkerLocations {}
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub(crate) mod tests {
     use super::{Parker, Runtime, RuntimeInner};
     use crate::{
@@ -3559,6 +3560,7 @@ pub(crate) mod tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod log_message_test {
     use super::{Error, PanicLocation, WorkerPanicInfo};
     use feldera_buffer_cache::ThreadType;

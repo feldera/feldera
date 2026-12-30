@@ -134,6 +134,7 @@ fn own_cgroup_limits(system: &mut sysinfo::System) -> Option<sysinfo::CGroupLimi
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{Cgroup, CgroupMemory, cgroup_v2_path};
 

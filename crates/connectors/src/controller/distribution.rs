@@ -276,6 +276,7 @@ pub fn validate_lateness(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::net::SocketAddr;
 

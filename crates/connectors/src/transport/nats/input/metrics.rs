@@ -132,6 +132,7 @@ impl ConnectorMetrics for NatsInputMetrics {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{NatsInputMetrics, RetryState};
     use feldera_adapterlib::metrics::{ConnectorMetrics, ValueType};

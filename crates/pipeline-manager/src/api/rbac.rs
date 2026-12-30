@@ -349,6 +349,7 @@ pub(crate) async fn rbac_middleware(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::*;
 

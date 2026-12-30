@@ -157,6 +157,7 @@ pub mod engine;
 pub mod format;
 pub mod integrated;
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod postprocess;
 pub mod preprocess;
 pub mod server;
@@ -165,6 +166,7 @@ pub mod transport;
 pub(crate) mod util;
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test;
 
 pub use integrated::{IntegratedOutputEndpoint, create_integrated_output_endpoint};

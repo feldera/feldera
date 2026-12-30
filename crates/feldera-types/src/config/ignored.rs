@@ -130,6 +130,7 @@ fn format_path(path: &[Segment]) -> String {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::ignored_settings;
     use crate::config::PipelineConfig;

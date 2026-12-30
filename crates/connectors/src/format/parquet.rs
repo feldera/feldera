@@ -43,6 +43,7 @@ use feldera_types::program_schema::{ColumnType, Field, IntervalUnit, Relation, S
 use super::{InputBuffer, SpongeSplitter};
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test;
 
 /// Default arrow serder config used to encode data in Parquet.

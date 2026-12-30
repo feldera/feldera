@@ -1,3 +1,4 @@
+#![deny(clippy::disallowed_methods)]
 use dbsp::utils::tuple::TupleFormat;
 use feldera_sqllib::SqlString;
 

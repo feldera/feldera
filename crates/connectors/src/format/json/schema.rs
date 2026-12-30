@@ -279,6 +279,7 @@ mod kafka_connect_json_converter {
     }
 
     #[cfg(test)]
+    #[deny(clippy::disallowed_methods)]
     mod test {
         use crate::format::json::schema::kafka_connect_json_converter::debezium_value_schema_str;
         use feldera_types::program_schema::Relation;

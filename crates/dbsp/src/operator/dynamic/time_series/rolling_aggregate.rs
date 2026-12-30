@@ -1046,6 +1046,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::utils::test::CIRCUIT_CASES;
     use crate::{

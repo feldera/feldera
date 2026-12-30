@@ -4279,6 +4279,7 @@ pub fn metadata_raw(engine: &dyn ConnectorTestEngine) {
 /// Tests for distributed connectors, which divide a topic's partitions among
 /// the hosts of a multihost pipeline.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod distributed {
     use std::collections::BTreeSet;
 
@@ -4792,6 +4793,7 @@ mod distributed {
 
 /// Tests for the end of input, with `enable.partition.eof`.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod end_of_input {
     use super::*;
 
@@ -4888,6 +4890,7 @@ mod end_of_input {
 /// The reader keeps its partitions in ascending order internally, so it must
 /// not match them with the list by position.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod unsorted_partitions {
     use super::*;
     use crate::transport::kafka::ft::input::sort_partitions;

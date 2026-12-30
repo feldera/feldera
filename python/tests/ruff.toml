@@ -1,0 +1,23 @@
+# No test may depend on the speed of the machine: wait for an event, or for a condition
+# with `tests/wait.py`. A line that needs the clock says why after its `noqa: TID251`.
+[lint]
+extend-select = ["TID251"]
+
+[lint.flake8-tidy-imports.banned-api]
+"asyncio.sleep".msg = "Wait for an event, or use `tests.wait.wait_for_condition`."
+"time.sleep".msg = "Wait for an event, or use `tests.wait.wait_for_condition`."
+"time.monotonic".msg = "Use `tests.wait.wait_for_condition`, whose limit is the only one."
+"time.monotonic_ns".msg = "Use `tests.wait.wait_for_condition`, whose limit is the only one."
+"time.perf_counter".msg = "Use `tests.wait.wait_for_condition`, or `log_duration` to log."
+"time.perf_counter_ns".msg = "Use `tests.wait.wait_for_condition`, or `log_duration` to log."
+"time.process_time".msg = "Assert a count of the work, or use `log_duration` to log."
+"time.time".msg = "Use a constant time, or a clock that the test controls."
+"time.time_ns".msg = "Use a constant time, or a clock that the test controls."
+"datetime.date.today".msg = "Use a constant time, or a clock that the test controls."
+"datetime.datetime.today".msg = "Use a constant time, or a clock that the test controls."
+"datetime.datetime.now".msg = "Use a constant time, or a clock that the test controls."
+"datetime.datetime.utcnow".msg = "Use a constant time, or a clock that the test controls."
+
+[lint.per-file-ignores]
+# Scripts that run on their own, where `tests` cannot be imported.
+"platform/fixtures/*.py" = ["TID251"]

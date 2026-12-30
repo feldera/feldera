@@ -1016,6 +1016,7 @@ impl<T: Default> Checkpoint for EmptyCheckpoint<T> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::sync::Arc;
 

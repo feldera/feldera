@@ -137,6 +137,7 @@ impl Dataflow {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use crate::*;
     use std::collections::HashSet;

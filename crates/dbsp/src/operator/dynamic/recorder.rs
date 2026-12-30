@@ -362,6 +362,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{Recorder, RecorderId};
     use crate::{

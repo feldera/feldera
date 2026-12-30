@@ -31,3 +31,6 @@ range-set = { workspace = true }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 uuid = { workspace = true, features = ["v4", "std"] }
 crossbeam = { workspace = true }
+
+[lints]
+workspace = true

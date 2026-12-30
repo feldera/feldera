@@ -292,3 +292,6 @@ path = "examples/dist/coord.rs"
 [[example]]
 name = "pool"
 path = "examples/dist/pool.rs"
+
+[lints]
+workspace = true

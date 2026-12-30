@@ -180,6 +180,7 @@ impl<'de, C, AUX> DeserializeWithContext<'de, C, AUX> for DynamicDecimal {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::sync::{Arc, Mutex};
 

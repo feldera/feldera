@@ -394,6 +394,7 @@ pub fn integer_to_decimalN<const P: usize, const S: usize>(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{
         SqlDecimal, bround_SqlDecimal_i32_saturating, div_saturating_SqlDecimal_SqlDecimal,

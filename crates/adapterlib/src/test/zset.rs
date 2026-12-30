@@ -225,6 +225,7 @@ pub(super) fn write_weighted_rows(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::sync::Arc;
 

@@ -2753,6 +2753,7 @@ pub(crate) async fn post_pipeline_testing(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use crate::api::endpoints::pipeline_management::{
         backward_compatible_runtime_status_details, check_rust_udfs_allowed,

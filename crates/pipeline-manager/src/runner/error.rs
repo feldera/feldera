@@ -607,6 +607,7 @@ impl ResponseError for RunnerError {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::RunnerError;
 
@@ -677,6 +678,7 @@ mod test {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod log_message_test {
     use super::{RunnerError, without_query};
     use crate::error::ManagerError;

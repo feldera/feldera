@@ -5,6 +5,7 @@ pub mod deserializer;
 pub mod serializer;
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test;
 
 pub use deserializer::from_avro_value;

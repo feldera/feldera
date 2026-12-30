@@ -128,6 +128,7 @@ fn canonical_f32(value: f32) -> f32 {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::sync::Arc;
 

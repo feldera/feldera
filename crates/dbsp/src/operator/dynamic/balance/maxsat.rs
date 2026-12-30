@@ -449,6 +449,7 @@ impl MaxSat {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::collections::BTreeMap;
 
@@ -457,6 +458,7 @@ mod tests {
     };
 
     #[cfg(test)]
+    #[deny(clippy::disallowed_methods)]
     mod proptests {
         use super::*;
         use proptest::prelude::*;

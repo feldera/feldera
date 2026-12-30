@@ -718,6 +718,7 @@ impl<V> Semigroup<V> for UnimplementedSemigroup<V> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod integer_ring_tests {
     use super::*;
 

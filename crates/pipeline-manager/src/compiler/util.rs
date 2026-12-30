@@ -791,6 +791,7 @@ impl DiskSpace {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::compiler::util::{
         CleanupDecision, DirectoryContent, checksum_buffer, checksum_file,

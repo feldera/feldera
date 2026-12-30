@@ -16,3 +16,6 @@ async-std = { workspace = true, features = ["attributes"] }
 rkyv = { workspace = true, features = ["size_64"] }
 feldera-sqllib = { workspace = true }
 feldera-macros = { workspace = true }
+
+[lints]
+workspace = true

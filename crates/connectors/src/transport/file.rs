@@ -448,6 +448,7 @@ struct Metadata {
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test {
     use crate::{
         test::{engine_test, input_pipeline, published_schema},

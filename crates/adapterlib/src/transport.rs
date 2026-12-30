@@ -2268,6 +2268,7 @@ impl<M, D> InputCommandReceiver<M, D> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::*;
     use tokio::sync::mpsc::unbounded_channel;
@@ -2392,6 +2393,7 @@ mod test {
 /// requests, when the pipeline opens and closes transactions later than the
 /// connector asks, as a multihost pipeline does.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod transaction_boundary_tests {
     use std::hash::Hasher;
     use std::sync::{Arc, LazyLock, Mutex};
@@ -2861,6 +2863,10 @@ mod transaction_boundary_tests {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`Instant` has no other constructor, and the tests only add to this one"
+    )]
     static CLOCK_START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
     /// Makes the queue's clock read `elapsed` after its start on this thread.
@@ -2956,6 +2962,7 @@ mod transaction_boundary_tests {
 /// participant, and the coordinator, and then a fair drain runs every action
 /// until nothing is left.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod transaction_boundary_model_tests {
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::hash::Hasher;
@@ -3444,6 +3451,7 @@ mod transaction_boundary_model_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod synchronized_queue_tests {
     use std::hash::Hasher;
     use std::sync::{Arc, Mutex};

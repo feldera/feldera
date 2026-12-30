@@ -1791,6 +1791,7 @@ impl crate::__HashRepr for ArchivedFlatVariant {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::Map;

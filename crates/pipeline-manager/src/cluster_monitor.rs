@@ -361,6 +361,7 @@ impl ResourcesPoller for LocalResourcesPoller {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

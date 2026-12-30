@@ -268,6 +268,7 @@ impl DeploymentStatus {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::*;
     use DeploymentState::*;

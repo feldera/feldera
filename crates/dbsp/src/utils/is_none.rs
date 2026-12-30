@@ -172,6 +172,7 @@ impl<K, V> IsNone for BTreeMap<K, V> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use feldera_macros::IsNone;
 

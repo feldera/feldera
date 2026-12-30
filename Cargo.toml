@@ -45,6 +45,10 @@ exclude = [
 ]
 resolver = "2"
 
+[workspace.lints.clippy]
+# Test modules deny it: see clippy.toml.
+disallowed_methods = "allow"
+
 [workspace.dependencies]
 actix = "0.13.1"
 actix-codec = "0.5.0"

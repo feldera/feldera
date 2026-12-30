@@ -191,6 +191,7 @@ impl UnsignedWrappers {
 }
 
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn testUnsignedWrapper() {
     let i32max = i32::MAX as u64;
 
@@ -436,6 +437,7 @@ fn testUnsignedWrapper() {
 }
 
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn testUnsignedWrapperUnsigned() {
     let u32max = u32::MAX as u64;
 
@@ -611,6 +613,7 @@ fn optData() -> Vec<Option<i32>> {
 }
 
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn testUnsignedWrapperInverse() {
     // Check that to_signed is the inverse of from_signed
     for asc in [false, true] {
@@ -637,6 +640,7 @@ fn testUnsignedWrapperInverse() {
 }
 
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn testUnsignedWrapperOrderDescending() {
     let mut reverse = DATA.to_vec();
     reverse.reverse();
@@ -697,6 +701,7 @@ fn testUnsignedWrapperOrderDescending() {
 }
 
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn testUnsignedWrapperOrderAscending() {
     // Check that the unsigned conversion preservers order
     let mut uvals = DATA
@@ -762,6 +767,7 @@ fn optUData() -> Vec<Option<u32>> {
 }
 
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn testUnsignedWrapperUnsignedInverse() {
     // Check that to_unsigned is the inverse of from_unsigned
     for asc in [false, true] {
@@ -788,6 +794,7 @@ fn testUnsignedWrapperUnsignedInverse() {
 }
 
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn testUnsignedWrapperUnsignedOrderDescending() {
     let mut reverse = UDATA.to_vec();
     reverse.reverse();
@@ -848,6 +855,7 @@ fn testUnsignedWrapperUnsignedOrderDescending() {
 }
 
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn testUnsignedWrapperOrderUnsignedAscending() {
     // Check that the unsigned conversion preservers order
     let mut uvals = UDATA

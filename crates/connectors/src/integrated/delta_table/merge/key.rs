@@ -353,6 +353,7 @@ fn supported_by_row_encoding(data_type: &ArrowDataType) -> bool {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::*;
     use arrow::array::{Int64Array, StringArray};
@@ -655,6 +656,7 @@ mod test {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod float_key_properties {
     use super::*;
     use arrow::array::{Float32Array, Float64Array};

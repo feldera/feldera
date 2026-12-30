@@ -346,6 +346,7 @@ impl<T: SupportsRoaring + 'static> SupportsRoaring for crate::utils::Tup1<T> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::SupportsRoaring;
     use crate::{dynamic::DynData, utils::Tup1};

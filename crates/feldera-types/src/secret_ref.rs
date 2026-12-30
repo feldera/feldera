@@ -282,6 +282,7 @@ impl Display for MaybeSecretRef {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{
         EnvVarNameParseError, KubernetesSecretDataKeyParseError, KubernetesSecretNameParseError,

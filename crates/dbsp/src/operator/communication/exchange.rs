@@ -2948,6 +2948,7 @@ fn inject_fault(_kind: impl Display) -> bool {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use feldera_storage::{fbuf::FBuf, tokio::TOKIO};
     use feldera_test::{async_wait, completes, default_timeout, paused_now, wait};

@@ -26,3 +26,6 @@ rcgen = { workspace = true }
 [package.metadata.cargo-machete]
 # The rustls-webpki package's library is named webpki, which cargo-machete cannot match.
 ignored = ["rustls-webpki"]
+
+[lints]
+workspace = true

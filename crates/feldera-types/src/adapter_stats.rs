@@ -1045,6 +1045,7 @@ impl From<&ExternalGlobalControllerMetrics> for HostMetrics {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::ConnectorError;
 

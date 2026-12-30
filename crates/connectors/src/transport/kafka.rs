@@ -1034,6 +1034,7 @@ fn buffered_bytes(statistics: &Statistics) -> u64 {
 /// The output endpoints refuse an option that runs a command or loads code,
 /// before they create a Kafka client.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod forbidden_option_tests {
     use super::{KafkaFtOutputEndpoint, KafkaOutputEndpoint};
     use feldera_types::transport::kafka::{KafkaOutputConfig, KafkaOutputFtConfig};
@@ -1143,6 +1144,7 @@ mod forbidden_option_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod send_tests {
     use super::kafka_send;
     use feldera_adapterlib::test::recv;
@@ -1208,6 +1210,7 @@ mod send_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod oauthbearer_tests {
     use super::{
         GCP_PRINCIPAL_ENV_VAR, GCP_TOKEN_HEADER, GcpProject, KafkaOauthProvider,
@@ -1432,6 +1435,7 @@ mod oauthbearer_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod client_creation_error_tests {
     use super::{client_creation_error, producer_creation_error};
     use rdkafka::ClientConfig;
@@ -1489,6 +1493,7 @@ mod client_creation_error_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod start_retry_tests {
     use super::{
         MIN_START_CALL_TIMEOUT, StartClock, StartDeadline, StartError, StartErrors, StartRetry,

@@ -33,6 +33,7 @@ pub(crate) mod config_utils;
 mod metrics;
 mod retry;
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test;
 
 use super::display_server_url;
@@ -1764,6 +1765,7 @@ impl InputReader for NatsReader {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod naming_tests {
     use super::{consumer_name_prefix, sanitize_consumer_name};
     use feldera_types::transport::nats as cfg;
@@ -1839,6 +1841,7 @@ mod naming_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod create_error_tests {
     use super::create_may_have_succeeded;
     use async_nats::jetstream::stream::ConsumerCreateStrictErrorKind as Kind;

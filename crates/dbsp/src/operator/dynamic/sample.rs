@@ -331,6 +331,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 #[allow(clippy::type_complexity)]
 mod test {
     use crate::utils::test::CIRCUIT_CASES;

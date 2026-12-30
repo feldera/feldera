@@ -524,6 +524,7 @@ impl ClientCertVerifier for PipelinePeerVerifier {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::crypto_provider;
     use super::{

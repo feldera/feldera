@@ -2037,6 +2037,7 @@ impl StdError for QuotesData {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::borrow::Cow;
     use std::error::Error as StdError;
@@ -2166,6 +2167,7 @@ fn field_error_text(error: &serde_json_path_to_error::Error) -> String {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod field_error_tests {
     use super::ControllerError;
     use serde_json::json;
@@ -2188,6 +2190,7 @@ mod field_error_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod log_message_test {
     use super::{ControllerError, QuotesData};
     use crate::format::{ErrorWithUserData, ParseError};

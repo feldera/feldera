@@ -21,10 +21,13 @@ pub mod oidc;
 pub mod pipeline_env;
 pub mod runner;
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test_alloc;
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test_log_capture;
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test_server;
 
 /// Edition reported by `/config` and the startup banner.

@@ -476,6 +476,7 @@ impl PipelineError {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{ErrorResponse, INGRESS_PAUSED_RETRY_AFTER_SECONDS, PipelineError};
     use actix_web::ResponseError;
@@ -749,6 +750,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod log_message_tests {
     use super::{ErrorResponse, PipelineError};
     use crate::{ControllerError, ParseError};

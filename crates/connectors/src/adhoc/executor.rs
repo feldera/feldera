@@ -356,6 +356,7 @@ pub(crate) fn stream_parquet_query(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use arrow::array::{Float64Array, Int32Array, Int64Array, StringArray};

@@ -555,6 +555,7 @@ pub(super) fn with_id(field: Field, key: &str, id: &str) -> Field {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use arrow::array::StringArray;
@@ -1023,6 +1024,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod physical_name_tests {
     use super::{field_to_physical, nested_physical_to_logical, relabel_nested_columns};
     use arrow::array::{

@@ -269,6 +269,10 @@ fn rows_only(records: &[(Value, String)]) -> Vec<Value> {
 }
 
 /// Returns the wall-clock time in microseconds since the epoch, the unit of `__feldera_ts`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the connector stamps its rows with the wall clock"
+)]
 fn now_micros() -> i64 {
     jiff::Timestamp::now().as_microsecond()
 }
@@ -1755,6 +1759,11 @@ struct PoolerCounts {
 
 impl PoolerCounts {
     /// Records a statement that a read-only server rejected.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test checks the least time between the attempts, which a slow machine only \
+                  makes longer"
+    )]
     fn reject_write(&self) {
         self.rejected_writes.lock().unwrap().push(Instant::now());
     }
@@ -2000,6 +2009,10 @@ impl FaultyPooler {
                 // tests that cancel a call have one session at a time, so the
                 // request is for the last session that logged in.
                 let session = counts.sessions.lock().unwrap().0;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a stall only hides a session that closed too early"
+                )]
                 std::thread::sleep(Duration::from_millis(100));
                 if !counts.sessions.lock().unwrap().1.contains(&session) {
                     return Ok(());
@@ -6364,6 +6377,10 @@ col_int_array   INTEGER[]
         })
         .unwrap();
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the connector ends its runtime with this call"
+        )]
         runtime.shutdown_timeout(crate::integrated::postgres::cdc_input::RUNTIME_SHUTDOWN_TIMEOUT);
         wait("the backend of the hosted connection to end", || {
             last_query().is_none()
@@ -6842,6 +6859,7 @@ col_int_array   INTEGER[]
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod pg {
 
     use feldera_types::{config::PipelineConfig, transport::postgres::PostgresTlsConfig};

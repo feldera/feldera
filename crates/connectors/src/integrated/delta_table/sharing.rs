@@ -955,4 +955,5 @@ pub(crate) async fn open_storage(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test;

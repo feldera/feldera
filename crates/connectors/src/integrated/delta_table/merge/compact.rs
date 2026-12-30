@@ -330,6 +330,7 @@ pub(super) async fn pack_small_files(table: DeltaTable) -> AnyResult<Outcome> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::collections::HashMap;
     use std::sync::mpsc::channel;

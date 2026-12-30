@@ -64,6 +64,7 @@ pub fn q12(_circuit: &mut RootCircuit, input: NexmarkStream) -> Q12Stream {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::{

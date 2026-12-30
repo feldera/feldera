@@ -131,6 +131,7 @@ fn parse_samply_pid(stdout: &[u8]) -> Result<u32, AnyError> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::sh_quote;
 

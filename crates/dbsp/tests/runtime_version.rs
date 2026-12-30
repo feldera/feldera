@@ -3,6 +3,7 @@
 //!
 //! `RuntimeVersion::set_current` is process-wide and cannot be undone, so this
 //! test runs in a binary of its own, and it must be the only test in this file.
+#![deny(clippy::disallowed_methods)]
 
 use std::path::Path;
 use std::sync::Arc;

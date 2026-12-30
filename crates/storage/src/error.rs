@@ -233,6 +233,7 @@ impl StorageError {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod log_message_test {
     use super::StorageError;
     use std::io::ErrorKind;

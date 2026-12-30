@@ -248,6 +248,7 @@ fn parse_notification(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{
         NotificationError, PIPELINE_NOTIFY_CHANNEL_CAPACITY, PipelineNotification, listen_table,

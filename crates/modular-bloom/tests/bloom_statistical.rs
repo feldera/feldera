@@ -4,6 +4,7 @@
 //! error on the rate. Sampling noise on a rare event is Poisson in the count, so
 //! a relative band is far too tight when the expected count is small and far too
 //! loose when it is large.
+#![deny(clippy::disallowed_methods)]
 
 mod bloom_common;
 

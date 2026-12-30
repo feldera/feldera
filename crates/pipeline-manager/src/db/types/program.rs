@@ -1019,6 +1019,7 @@ pub fn generate_pipeline_config(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{
         RuntimeSelector, determine_connector_endpoint_names, generate_program_info, has_rust_udfs,

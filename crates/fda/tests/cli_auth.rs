@@ -1,6 +1,7 @@
 //! Credential selection at the command line: one credential at a time, a
 //! header the user writes out in full, and a note for shells that still export
 //! the variable read before 0.339.0.
+#![deny(clippy::disallowed_methods)]
 
 use std::process::{Command, Output};
 

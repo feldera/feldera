@@ -150,6 +150,10 @@ fn url_endpoint(url: &str) -> Option<String> {
 
 /// Returns `true` if a server listens at `endpoint`, a `host:port`.
 fn answers(endpoint: &str) -> bool {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "without a limit, an address that drops packets holds the probe for minutes"
+    )]
     let connect = |address| TcpStream::connect_timeout(&address, PROBE_TIMEOUT);
     endpoint.to_socket_addrs().is_ok_and(|mut addresses| {
         addresses.any(|address| shows_a_server(connect(address).map(drop)))
@@ -171,6 +175,7 @@ fn on_path(binary: &str, path: Option<OsString>) -> bool {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::fs::File;
     use std::net::TcpListener;

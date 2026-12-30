@@ -13,6 +13,7 @@ pub mod postprocess;
 pub mod preprocess;
 pub mod soft_delete;
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test;
 pub mod transport;
 pub mod utils;

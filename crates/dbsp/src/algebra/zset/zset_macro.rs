@@ -96,6 +96,7 @@ macro_rules! zset_set {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::typed_batch::IndexedZSetReader;
 

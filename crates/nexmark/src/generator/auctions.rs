@@ -135,6 +135,7 @@ impl<R: Rng> GeneratorContext<'_, R> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::super::tests::make_test_generator;
     use super::*;

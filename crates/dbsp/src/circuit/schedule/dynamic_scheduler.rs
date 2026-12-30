@@ -823,6 +823,7 @@ impl Scheduler for DynamicScheduler {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::{borrow::Cow, cell::RefCell, collections::BTreeSet, rc::Rc};
 

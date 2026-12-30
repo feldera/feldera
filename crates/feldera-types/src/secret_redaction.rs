@@ -354,6 +354,7 @@ fn json_escaped(value: &str) -> String {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{MIN_REDACTED_LEN, SecretRedactor};
     use serde_json::json;

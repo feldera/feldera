@@ -1,3 +1,4 @@
+#![deny(clippy::disallowed_methods)]
 use colored::Colorize;
 use pipeline_manager::logging::init_logging;
 use serde_json::Value;

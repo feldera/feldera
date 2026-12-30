@@ -193,6 +193,7 @@ pub fn paused_now() -> tokio::time::Instant {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{
         TimedOut, async_wait, completes, default_timeout, paused_now, poll, recv, timeout_ms_from,

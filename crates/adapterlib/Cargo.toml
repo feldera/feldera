@@ -57,3 +57,6 @@ ignored = ["num-traits"]
 proptest = { workspace = true }
 feldera-test = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
+
+[lints]
+workspace = true

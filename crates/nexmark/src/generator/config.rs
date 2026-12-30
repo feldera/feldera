@@ -88,6 +88,7 @@ impl Default for Config {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub mod tests {
     use crate::config::GeneratorOptions;
 

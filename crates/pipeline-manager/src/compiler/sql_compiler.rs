@@ -1245,6 +1245,7 @@ pub(crate) async fn cleanup_sql_compilation(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::auth::TenantRecord;
 

@@ -41,3 +41,6 @@ syn = { workspace = true }
 [package.metadata.cargo-machete]
 # The build.rs-generated client code references these.
 ignored = ["progenitor-client", "feldera-datetime", "serde", "uuid", "reqwest", "feldera-types", "rustversion"]
+
+[lints]
+workspace = true

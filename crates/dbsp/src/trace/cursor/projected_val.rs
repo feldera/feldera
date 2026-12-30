@@ -563,6 +563,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::collections::BTreeMap;
     use std::ops::Range;

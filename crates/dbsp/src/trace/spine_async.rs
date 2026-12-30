@@ -2813,6 +2813,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{BackpressureWait, LooseBatchCount, SpineStats};
     use crate::circuit::metadata::MetaItem;
@@ -2883,6 +2884,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod merge_rule_test {
     use super::{CompactionStatus, MERGE_COUNTS, Merge, MergerType, SharedState, Slot};
     use crate::DynZWeight;
@@ -3277,6 +3279,7 @@ mod merge_rule_test {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod merge_threshold_test {
     use super::{
         LooseBatchCount, MAX_LEVEL0_BATCH_SIZE_RECORDS, MAX_LEVELS, MERGE_COUNTS,

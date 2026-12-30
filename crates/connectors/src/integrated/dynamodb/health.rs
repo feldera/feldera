@@ -187,6 +187,7 @@ impl Drop for ChunkGuard<'_> {
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub(crate) mod test {
     use super::*;
     use feldera_types::adapter_stats::ConnectorHealthStatus;
@@ -214,6 +215,7 @@ pub(crate) mod test {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::test::RecordingPublisher;
     use super::*;

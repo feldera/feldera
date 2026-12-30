@@ -280,6 +280,7 @@ fn updates(relation: &Relation, rows: &[(i64, String)]) -> AnyResult<Updates> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::collections::BTreeMap;
 

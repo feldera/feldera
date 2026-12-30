@@ -411,6 +411,7 @@ fn health_response(health_status: HealthStatus) -> HttpResponse {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use jiff::SignedDuration;

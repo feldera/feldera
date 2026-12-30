@@ -136,6 +136,7 @@ impl MultipartUpload for BoundedUpload {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

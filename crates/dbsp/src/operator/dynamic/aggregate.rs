@@ -1198,6 +1198,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub mod test {
     use anyhow::Result as AnyResult;
     use feldera_test::wait;

@@ -2948,6 +2948,7 @@ impl CheckpointPublisher {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub(crate) mod tests {
     use feldera_test::{default_timeout, recv};
     use feldera_types::size::ConfigSize;

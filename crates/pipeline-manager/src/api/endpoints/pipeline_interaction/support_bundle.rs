@@ -586,6 +586,7 @@ fn support_bundle_response(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::db::types::pipeline::PipelineId;
@@ -1276,6 +1277,7 @@ mod tests {
         let interval = Duration::from_secs(10);
         let collection_time = Duration::from_secs(35);
         let collection = async move {
+            #[expect(clippy::disallowed_methods, reason = "the clock is paused")]
             tokio::time::sleep(collection_time).await;
             Ok(SupportBundleData::test_data())
         };

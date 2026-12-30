@@ -1,5 +1,6 @@
 //! End-to-end tests for the client's retry layer: requests go to a local mock
 //! server that scripts one HTTP response per connection.
+#![deny(clippy::disallowed_methods)]
 
 #[path = "../src/retry/mock_server.rs"]
 mod mock_server;

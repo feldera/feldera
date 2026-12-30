@@ -738,6 +738,7 @@ fn visit_catalog_sensitive_values(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::*;
     use serde_json::json;

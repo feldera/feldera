@@ -320,6 +320,7 @@ impl PartialOrd for I256 {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use itertools::Itertools;
     use num_bigint::BigUint;

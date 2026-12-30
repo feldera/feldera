@@ -240,6 +240,7 @@ pub(crate) async fn resolve_userinfo_endpoint(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{
         UserInfoError, UserInfoResponse, UserProfileCache, fetch_user_profile,

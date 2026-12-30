@@ -4002,6 +4002,7 @@ impl OutputEndpointStatus {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{
         CheckpointInputEndpointMetrics, CheckpointOutputEndpointMetrics, ConnectorError,

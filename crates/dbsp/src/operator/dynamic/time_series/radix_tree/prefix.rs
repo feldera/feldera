@@ -175,6 +175,7 @@ where
 pub type DynPrefix<TS> = DynDataTyped<Prefix<TS>>;
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use rkyv::{Deserialize, Infallible, archived_root, to_bytes};
 

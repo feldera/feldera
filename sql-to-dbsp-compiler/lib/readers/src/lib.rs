@@ -49,6 +49,7 @@ feldera_macros::declare_tuple! {
 }
 
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn csv_test() {
     let src = read_csv::<Tuple3<bool, Option<String>, Option<u32>>>("src/test.csv");
     assert_eq!(

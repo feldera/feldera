@@ -1350,6 +1350,7 @@ impl ParseErrorInner {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::hash::Hasher;
     use std::sync::{Arc, Mutex};

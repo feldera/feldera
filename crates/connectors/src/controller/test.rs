@@ -7037,6 +7037,10 @@ fn send_ingress_with_force(endpoint: &HttpInputEndpoint, ids: Range<u32>, force:
         )
         .await
         .unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the endpoint measures the request from its start"
+        )]
         let started = tokio::time::Instant::now();
         endpoint
             .complete_request(payload, force, None, started)
@@ -12958,6 +12962,10 @@ fn take_wakeup(parker: &mut Parker) {
 /// Returns a time from which a test computes all other times that it passes to
 /// the code under test.
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "nothing compares this time with a later reading of the clock"
+)]
 pub(super) fn some_instant() -> Instant {
     Instant::now()
 }
@@ -15628,6 +15636,7 @@ fn send_snapshot_true_starts_pending_then_delivered() {
 
 // Tests for max_queued_records and max_queued_bytes backpressure limits.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod queue_limit_tests {
     use super::*;
     use crate::ControllerStatus;
@@ -18774,6 +18783,7 @@ pub fn exactly_once_controller_ignores_output_buffer(engine: &dyn PipelineTestEn
 
 // Tests for the output source of the queue that the circuit thread fills.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod queued_output_tests {
     use super::super::stats::ProcessedRecords;
     use super::super::{BatchQueue, BatchQueueEntry, EndpointId, InFlight, QueuedOutput};
@@ -19267,6 +19277,7 @@ mod queued_output_tests {
 
 // Tests for the decision of what an output endpoint gets for a step.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod step_output_tests {
     use super::super::step_output_type;
     use feldera_adapterlib::transport::OutputBatchType::{Delta, Snapshot};

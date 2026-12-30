@@ -1460,6 +1460,7 @@ async fn a_commit_that_the_catalog_never_answers_times_out() {
 
     // A paused clock jumps to the next timer when every task waits.
     tokio::time::pause();
+    #[expect(clippy::disallowed_methods, reason = "the clock is paused")]
     let attempt = timeout(2 * CATALOG_TIMEOUT, sink.commit(&mut pending)).await;
     transient(attempt.expect("the commit request has no timeout"));
     sink.commit(&mut pending).await.unwrap();

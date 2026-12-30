@@ -200,6 +200,7 @@ impl crate::sensitive::SensitiveValues for RedisOutputConfig {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::sensitive::SensitiveValues;

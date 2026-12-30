@@ -60,6 +60,7 @@ impl<R: LineRedactor, W: io::Write> io::Write for RedactingWriter<'_, R, W> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{LineRedactor, RedactingMakeWriter};
     use serde_json::Value;

@@ -606,6 +606,7 @@ It contains the following fields:
 pub struct ApiDoc;
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod api_doc_tests {
     //! Invariants the generated OpenAPI document must satisfy for the Rust
     //! and TypeScript clients to build, and for the API reference in the docs.
@@ -1533,6 +1534,7 @@ async fn robots_txt() -> HttpResponse {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     //! Tests covering the static-asset caching middleware and the CORS surface
     //! of the App factory.

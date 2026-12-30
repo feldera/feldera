@@ -196,6 +196,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::{
         circuit::operator_traits::{Operator, UnaryOperator},

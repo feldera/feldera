@@ -946,6 +946,7 @@ fn check_log_filter_applied(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::test_server::{test_client, test_server_config, test_timeout};
@@ -1425,6 +1426,7 @@ mod tests {
         let gap = IDLE - Duration::from_millis(1);
         let slow_body = move || {
             stream::unfold(0, move |sent| async move {
+                #[expect(clippy::disallowed_methods, reason = "the clock is paused")]
                 tokio::time::sleep(gap).await;
                 (sent < CHUNKS).then_some(((), sent + 1))
             })

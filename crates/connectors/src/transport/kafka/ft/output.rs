@@ -1739,4 +1739,5 @@ where
 impl<F> ConsumerContext for DataConsumerContext<F> where F: Fn(AnyError) + Send + Sync {}
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests;

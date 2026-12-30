@@ -60,6 +60,7 @@ pub fn q21(_circuit: &mut RootCircuit, input: NexmarkStream) -> Q21Stream {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::{generator::tests::make_bid, model::Bid};

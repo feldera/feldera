@@ -2049,6 +2049,7 @@ impl OutputEndpoint for PostgresOutputEndpoint {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod sqlstate_test {
     use super::{BackoffError, sqlstate};
     use anyhow::anyhow;
@@ -2064,6 +2065,7 @@ mod sqlstate_test {
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod tests {
     #[cfg(test)]
     use std::sync::Weak;
@@ -2168,6 +2170,10 @@ pub mod tests {
     pub(super) const TEST_TABLE: &str = "test_parallel_pg_output";
 
     /// Returns the start of a batch, for an endpoint that the test builds itself.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`Instant` has no fixed value, and no test depends on this one"
+    )]
     pub(super) fn any_instant() -> Instant {
         Instant::now()
     }
@@ -4917,6 +4923,7 @@ pub mod tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod record_tests {
     use super::*;
 
@@ -5014,6 +5021,7 @@ mod record_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod health_tests {
     use super::{tests::any_instant, *};
     use crossbeam::channel::{Receiver, Select, Sender, bounded, unbounded};
@@ -5290,6 +5298,7 @@ mod health_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod library_error_tests {
     use super::{
         Arc, ConnectionPhase, EndpointHealth, Mutex, SLOW_CALL_REPORT_AFTER, WorkerHealth,

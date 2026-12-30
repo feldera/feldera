@@ -281,6 +281,7 @@ fn insert_field(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     //! The conversions against the Parquet variant encoding, which defines the mapping: a
     //! value that goes through `VariantValue` must come back as the value the encoding decodes

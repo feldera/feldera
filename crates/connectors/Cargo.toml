@@ -347,3 +347,6 @@ postgres-types = { version = "0.2.9", features = ["derive"] }
 parquet-variant = { workspace = true }
 parquet-variant-compute = { workspace = true }
 parquet-variant-json = { workspace = true }
+
+[lints]
+workspace = true

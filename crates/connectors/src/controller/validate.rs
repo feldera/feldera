@@ -131,6 +131,7 @@ fn find_cycle(edges: &[(String, String, String)]) -> Option<Vec<(String, String)
 
 #[cfg(test)]
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn test_find_cycle() {
     let edges1 = vec![
         ("ep1".to_string(), "A".to_string(), "B".to_string()),
@@ -189,6 +190,7 @@ fn test_find_cycle() {
 
 #[cfg(test)]
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn bad_sync_config_fails_validation() {
     fn config(sync: serde_json::Value) -> PipelineConfig {
         serde_json::from_value(serde_json::json!({

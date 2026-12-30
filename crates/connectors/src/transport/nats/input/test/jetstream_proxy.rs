@@ -471,6 +471,7 @@ async fn forward_requests(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{ApiRequest, subscription_id};
     use std::collections::HashMap;

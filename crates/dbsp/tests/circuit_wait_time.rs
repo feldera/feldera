@@ -2,6 +2,7 @@
 //! CPU time and no wait time.
 //!
 //! The tests of `profile.rs` check the numbers, with a scripted clock.
+#![deny(clippy::disallowed_methods)]
 
 use dbsp::circuit::{
     Circuit,

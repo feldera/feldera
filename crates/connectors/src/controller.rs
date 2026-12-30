@@ -177,6 +177,7 @@ pub(crate) mod sync;
 mod validate;
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test;
 
 /// The step a controller that has initiated `initiated` steps is feeding.
@@ -13674,6 +13675,7 @@ impl CheckpointThread {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod output_buffer_tests {
     use super::{OutputBuffer, ProcessedRecords};
 
@@ -13701,6 +13703,7 @@ mod output_buffer_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod controller_init_tests {
     use super::{ControllerBuilder, ControllerInit};
     use crate::ControllerError;
@@ -14035,6 +14038,7 @@ mod controller_init_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod all_hosts_transaction_tests {
     use std::collections::{HashMap, HashSet};
 
@@ -14166,6 +14170,7 @@ mod all_hosts_transaction_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod wait_for_circuit_stop_tests {
     use super::wait_for_circuit_stop;
     use std::thread;
@@ -14182,6 +14187,7 @@ mod wait_for_circuit_stop_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod local_file_uri_tests {
     use super::{SecretRedactor, refused_by, resolve_connector_config};
     use serde_json::json;
@@ -14292,6 +14298,7 @@ mod local_file_uri_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod commit_transaction_id_tests {
     use super::{
         ControllerError, TransactionCoordination, TransactionInfo, TransactionState,
@@ -14460,6 +14467,7 @@ mod commit_transaction_id_tests {
 }
 
 #[cfg(all(test, feature = "with-kafka"))]
+#[deny(clippy::disallowed_methods)]
 mod credential_registration_tests {
     use super::{input_transport_config_to_endpoint, resolve_connector_config};
     use feldera_types::config::{ConnectorConfig, TransportConfig};
@@ -14515,6 +14523,7 @@ mod credential_registration_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod process_config_tests {
     use super::resolve_connector_config;
     use feldera_types::config::ConnectorConfig;

@@ -106,6 +106,22 @@ class TestAverage(SharedTestPipeline):
         ...
 ```
 
+### Tests and time
+
+A slow machine must not fail a test. `ruff` bans the clock and `sleep` in `tests/`.
+
+| To wait for | Use |
+|---|---|
+| Your own input | `input_json` or `execute(wait=True)`, which wait by themselves |
+| A listener to receive the changes of an input | `listener.wait_for_token(token)` |
+| A connector to send all its rows | its `end_of_input` metric, then a completion token |
+| A log line | `wait_for_log_line` in `platform/helper.py` |
+| Anything else | `wait_for_condition` in `wait.py` |
+| Nothing more to happen | A later event on the same path, then check what came before it |
+
+A wait has no limit of its own: `wait.py` has one for all, and the pytest timeout ends a
+test that hangs. A unit test takes the `fake_clock` fixture instead of real time.
+
 ## Running `runtime_aggtest` Tests
 
 These tests run with a different testing framework. To execute them, use:

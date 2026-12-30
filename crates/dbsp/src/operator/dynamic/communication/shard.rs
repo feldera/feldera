@@ -700,6 +700,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use crate::{
         Circuit, RootCircuit, Runtime, circuit::CircuitConfig, operator::Generator,

@@ -1161,6 +1161,7 @@ fn tls_certificates(tls: &TlsConfig, endpoint_name: &str) -> AnyResult<Option<Tl
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::test::default_timeout_ms;

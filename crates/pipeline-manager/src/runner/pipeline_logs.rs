@@ -801,6 +801,7 @@ impl LogsBuffer {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{
         FollowMode, FollowRequest, FollowerMessage, LOGS_BUFFER_LIMIT_BYTE, LogCursor, LogMessage,

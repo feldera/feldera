@@ -62,6 +62,7 @@ pub(crate) use sampling::sample_keys_from_batches;
 pub use spine_async::{BatchReaderWithSnapshot, ListMerger, Spine, SpineSnapshot, WithSnapshot};
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub mod test;
 
 pub use ord::{
@@ -1886,6 +1887,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod serialize_test {
     use crate::{
         DynZWeight, OrdIndexedZSet, OrdZSet,
@@ -1999,6 +2001,7 @@ mod serialize_test {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod partition_sample_size_test {
     use super::partition_sample_size;
 

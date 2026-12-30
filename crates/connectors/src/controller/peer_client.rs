@@ -148,6 +148,7 @@ impl PeerClient {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub(crate) mod tests {
     use std::{
         sync::{Arc, Mutex},

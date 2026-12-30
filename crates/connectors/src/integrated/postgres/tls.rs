@@ -164,6 +164,7 @@ pub(crate) fn make_etl_tls_config(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::test::tls::TestPki;

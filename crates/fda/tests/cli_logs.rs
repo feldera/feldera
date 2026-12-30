@@ -1,5 +1,6 @@
 //! `fda logs` without `--watch` prints the retained logs and exits, even for a
 //! pipeline that never stops logging.
+#![deny(clippy::disallowed_methods)]
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};

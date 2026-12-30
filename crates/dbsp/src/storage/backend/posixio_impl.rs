@@ -1212,6 +1212,7 @@ inventory::submit! {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use feldera_storage::{CommitSet, PerFileCommitSet, StorageBackend, StoragePath};
     use feldera_types::config::{FileBackendConfig, StorageCacheConfig, StorageSyncMode};

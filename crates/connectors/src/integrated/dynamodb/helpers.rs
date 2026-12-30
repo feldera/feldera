@@ -945,6 +945,7 @@ pub(crate) fn client_config(config: &DynamoDBWriterConfig) -> aws_sdk_dynamodb::
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::integrated::dynamodb::health::test::RecordingPublisher;

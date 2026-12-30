@@ -19,6 +19,7 @@ use tracing::{error, info};
 use crate::storage::backend::StorageError;
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test;
 
 /// Lock table.

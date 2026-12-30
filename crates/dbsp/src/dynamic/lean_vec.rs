@@ -1571,6 +1571,7 @@ impl<T: Debug> Debug for LeanVec<T> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::LeanVec;
 

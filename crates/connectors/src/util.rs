@@ -656,6 +656,7 @@ impl<K: Eq + Hash> TokenBucketRateLimiter<K> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::{sync::Barrier, thread, time::Duration};
 

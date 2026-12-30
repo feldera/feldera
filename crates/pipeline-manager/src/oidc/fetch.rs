@@ -270,6 +270,7 @@ pub(crate) async fn fetch_issuer_jwks(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::*;
     use crate::oidc::destination::TenantIssuerPolicy;

@@ -226,6 +226,7 @@ fn drop_file(_path: &Path) -> bool {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub(crate) mod tests {
     use std::{path::Path, sync::Mutex, time::Duration};
 

@@ -577,6 +577,7 @@ fn retain_live(filters: &mut Vec<Weak<TrackingBloomFilter>>) {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{AFTER_COLLECT, AFTER_LIMIT_READ};
     use super::{

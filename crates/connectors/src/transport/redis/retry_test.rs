@@ -33,6 +33,10 @@ use tokio::io::{
 use tokio_util::sync::CancellationToken;
 
 /// Lets `duration` of the paused clock pass.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the clock is paused, so this takes no real time"
+)]
 async fn pass(duration: Duration) {
     tokio::time::sleep(duration).await;
 }

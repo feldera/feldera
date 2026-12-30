@@ -339,6 +339,7 @@ fn with_data_type(field: &FieldRef, data_type: &DataType) -> FieldRef {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::sync::Arc;
 

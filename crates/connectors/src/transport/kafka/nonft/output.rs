@@ -604,6 +604,7 @@ impl OutputEndpoint for KafkaOutputEndpoint {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::super::test::{RecordingCallbacks, endpoint};
     use super::*;

@@ -310,6 +310,7 @@ impl crate::sensitive::SensitiveValues for DynamoDBWriterConfig {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

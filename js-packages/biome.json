@@ -70,7 +70,13 @@
       "selfCloseVoidElements": "always"
     }
   },
-  "overrides": [{ "includes": ["*.svelte"] }],
+  "overrides": [
+    { "includes": ["*.svelte"] },
+    {
+      "includes": ["**/*.spec.*", "**/*.test.*", "**/*.e2e.*"],
+      "plugins": ["./no-real-time.grit"]
+    }
+  ],
   "assist": {
     "enabled": true,
     "actions": { "source": { "organizeImports": "on" } }

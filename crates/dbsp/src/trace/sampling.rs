@@ -123,6 +123,7 @@ pub(crate) fn sample_keys_from_batches<B, RG>(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{apportion_draws, apportion_draws_from};
     use rand::SeedableRng;

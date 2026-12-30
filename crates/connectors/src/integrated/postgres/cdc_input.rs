@@ -3281,6 +3281,7 @@ fn memory_backpressure_config_from(
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod tests {
     use super::{
         Admission, CopyBarrier, FelderaDestination, ParkedResults, count_snapshot_buffers,

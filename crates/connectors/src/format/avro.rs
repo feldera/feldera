@@ -10,6 +10,7 @@ pub mod output;
 pub mod schema;
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test;
 
 /// Convert schema registry config to `struct SrSettings` used by the

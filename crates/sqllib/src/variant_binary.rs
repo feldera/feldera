@@ -431,6 +431,7 @@ pub(crate) fn legal_timestamp_tz(timestamp: DateTime<Utc>) -> Result<TimestampTz
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 #[expect(deprecated, reason = "parquet_variant has chrono types")]
 mod test {
     use super::*;
@@ -1062,6 +1063,7 @@ mod test {
 /// because the encoding has no unsigned types, so a JSON `1` legitimately
 /// returns as `BigInt` rather than the `UBigInt` it parsed as.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod json_round_trip {
     use super::*;
     use proptest::prelude::*;

@@ -11,6 +11,7 @@ mod sharing;
 pub use output::delta_output_serde_config;
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test;
 
 use arrow::datatypes::{
@@ -59,6 +60,7 @@ impl Display for WriteError {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod write_error_test {
     use super::WriteError;
     use anyhow::{Context, anyhow};
@@ -218,6 +220,7 @@ pub(crate) fn table_error_text(what: &str, uri: &str, error: &str) -> String {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod table_error_tests {
     use super::table_error_text;
     use deltalake::table::builder::ensure_table_uri;

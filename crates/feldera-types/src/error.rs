@@ -272,6 +272,7 @@ impl ErrorResponse {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{DetailedError, ErrorResponse};
     use crate::secret_redaction::secret_redactor;

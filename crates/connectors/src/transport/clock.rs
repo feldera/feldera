@@ -417,6 +417,7 @@ impl InputReader for ClockReader {
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test {
     //! Unit tests of the clock's arithmetic and configuration. The connector tests in
     //! `tests` cover the clock in a pipeline.
@@ -1111,6 +1112,7 @@ pub mod test {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod worker_tests {
     //! Tests of the connector alone, without a pipeline.
 

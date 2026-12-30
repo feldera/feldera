@@ -4073,6 +4073,7 @@ async fn wait_running(receiver: &mut Receiver<PipelineState>) {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use datafusion::arrow::datatypes::{DataType, Field as ArrowField};
@@ -4372,6 +4373,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod deletion_vector_tests {
     use super::*;
     use iceberg::spec::DataFileBuilder;
@@ -4956,6 +4958,7 @@ mod deletion_vector_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod variant_tests {
     use crate::iceberg_input_serde_config;
     use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
@@ -5680,6 +5683,7 @@ mod variant_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod distributed_tests {
     use super::{validate_distributed, IcebergInputEndpointInner, QueueEntry};
     use anyhow::{Error as AnyError, Result as AnyResult};

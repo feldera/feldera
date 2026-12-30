@@ -30,6 +30,7 @@ mod row_number;
 mod topk;
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test;
 
 use async_stream::stream;

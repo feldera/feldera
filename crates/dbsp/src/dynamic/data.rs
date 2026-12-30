@@ -105,6 +105,7 @@ impl<T: DBData> Data for T {
 /// exchangeable between big- and little-endian platforms.
 #[cfg(all(test, target_endian = "little"))]
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn test_default_hash() {
     assert_eq!(1.default_hash(), 15781232456890734344);
 }

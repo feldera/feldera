@@ -35,6 +35,7 @@ impl ThreadClock for SystemClock {
 pub(crate) use scripted::ScriptedClock;
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod scripted {
     use super::ThreadClock;
     use crate::profile::{ParkReason, RuntimeIdle};

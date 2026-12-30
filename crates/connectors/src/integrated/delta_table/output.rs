@@ -2357,6 +2357,7 @@ impl OutputEndpoint for DeltaTableWriter {
 /// Tests of the writer that reach no engine. The `delta_output` connector suite covers the
 /// writer with an engine.
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod parallel {
     use super::{DeltaTableWriter, RecordFormat};
     use crate::{
@@ -6751,6 +6752,7 @@ pub mod parallel {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod part_file_tests {
     use super::check_part_file;
 
@@ -6790,6 +6792,7 @@ mod part_file_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod open_retry_tests {
     use super::{DEFAULT_OPEN_RETRIES, open_with_retry, permanent_open_error};
     use deltalake::DeltaTableError;

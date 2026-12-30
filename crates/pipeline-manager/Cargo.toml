@@ -177,3 +177,6 @@ zstd = { workspace = true }
 
 [package.metadata.cargo-machete]
 ignored = ["static-files", "compare"]
+
+[lints]
+workspace = true

@@ -279,6 +279,7 @@ pub fn to_json_string<T: Serialize + ?Sized>(value: &T) -> serde_json::Result<St
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod float_format_tests {
     use super::to_json_string;
 

@@ -166,6 +166,7 @@ pub static SYNCHRONIZER: LazyLock<&'static dyn CheckpointSynchronizer> = LazyLoc
 });
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::sync::Arc;
 

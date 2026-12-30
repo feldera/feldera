@@ -117,6 +117,7 @@ binary_bits_semigroup!(BinaryOrSemigroup, or);
 binary_bits_semigroup!(BinaryXorSemigroup, xor);
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::*;
 

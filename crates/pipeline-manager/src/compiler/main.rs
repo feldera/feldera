@@ -1227,6 +1227,7 @@ async fn artifact_server_janitor_task(config: CompilerConfig, db: Arc<StoragePos
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::api::error::ApiError;
     use crate::compiler::main::{

@@ -6454,6 +6454,7 @@ fn log_retry(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod log_retry_test {
     use super::log_retry;
     use crate::test::log_capture::Log;
@@ -6481,6 +6482,7 @@ mod log_retry_test {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod retryable_load_error_tests {
     use super::{catalog_managed_load_hint, is_retryable_delta_load_error};
 
@@ -6522,6 +6524,7 @@ mod retryable_load_error_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod resume_timestamp_tests {
     use super::raw_resume_timestamp;
 
@@ -6539,6 +6542,7 @@ mod resume_timestamp_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod format_datafusion_error_tests {
     use std::sync::Arc;
 
@@ -6610,6 +6614,7 @@ mod format_datafusion_error_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod change_type_tests {
     use super::*;
     use arrow::array::{Int64Array, LargeStringArray, StringArray, StringViewArray};
@@ -6757,6 +6762,7 @@ mod change_type_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod change_type_split_tests {
     use super::*;
     use arrow::array::{Int64Array, StringArray};
@@ -6838,6 +6844,7 @@ mod change_type_split_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod reserved_change_type_column_tests {
     use super::*;
 
@@ -6875,6 +6882,7 @@ mod reserved_change_type_column_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod is_skippable_tests {
     use super::DeltaTableInputEndpointInner;
     use feldera_types::program_schema::{ColumnType, Field};
@@ -6910,6 +6918,7 @@ mod is_skippable_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod partition_projection_tests {
     use super::*;
     use arrow::array::{Int64Array, StringArray};
@@ -7014,6 +7023,7 @@ mod partition_projection_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod change_data_feed_state_tests {
     use super::{ENABLE_CHANGE_DATA_FEED, change_data_feed_state};
     use deltalake::kernel::{Action, DataType, StructField, StructType, new_metadata};
@@ -7089,6 +7099,7 @@ mod change_data_feed_state_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod read_size_tests {
     use super::*;
 
@@ -7238,6 +7249,7 @@ mod read_size_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod version_suffix_tests {
     use super::*;
 
@@ -7258,6 +7270,7 @@ mod version_suffix_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod error_with_sources_tests {
     use super::error_with_sources;
     use std::{error::Error, fmt};
@@ -7307,6 +7320,7 @@ mod error_with_sources_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod describe_paths_tests {
     use super::*;
 
@@ -7348,6 +7362,7 @@ mod describe_paths_tests {
 /// what bounds a decoded batch: `Utf8` carries 32-bit offsets and so caps one
 /// batch at 2 GiB per column, `Utf8View` does not.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod read_schema_tests {
     use super::*;
     use arrow::array::{ArrayRef, StringArray};
@@ -7873,6 +7888,7 @@ mod read_schema_tests {
 
 /// Which columns a CDC read keeps, with and without `skip_unused_columns`.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod cdc_projection_tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -8097,6 +8113,7 @@ mod cdc_projection_tests {
 /// Two containers of one storage account share a DataFusion registry key, so
 /// connectors must route their object stores privately.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod object_store_routing_tests {
     use super::DeltaTableInputEndpoint;
     use crate::test::MockInputConsumer;
@@ -8246,6 +8263,7 @@ mod object_store_routing_tests {
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod distributed_snapshot_tests {
     #[cfg(test)]
     use super::CatchupWindow;
@@ -10251,6 +10269,7 @@ pub mod distributed_snapshot_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod timestamp_bounds_tests {
     use super::DeltaTableInputEndpointInner;
     use crate::test::MockInputConsumer;
@@ -10777,6 +10796,7 @@ mod timestamp_bounds_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod snapshot_skipping_tests {
     use super::DeltaTableInputEndpointInner;
     use super::timestamp_bounds_tests::{field, log_only_table};
@@ -10944,6 +10964,7 @@ mod snapshot_skipping_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod positional_path_tests {
     use super::*;
     use arrow::array::{Int64Array, StringArray};
@@ -11075,6 +11096,7 @@ mod positional_path_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod chunk_ranges_test {
     use super::chunk_ranges;
 

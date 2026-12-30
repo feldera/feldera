@@ -156,6 +156,7 @@ pub fn redact_controller_error(error: AnyError, redactor: &SecretRedactor) -> An
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

@@ -18,6 +18,10 @@ pub(crate) fn init_test_logger() {
 
 /// Returns a time to start from, for a test of code that takes the time as an
 /// argument.  The test moves on from it by hand.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`Instant` has no other constructor"
+)]
 pub(crate) fn start_instant() -> Instant {
     Instant::now()
 }

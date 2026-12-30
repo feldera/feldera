@@ -2238,6 +2238,7 @@ impl LocalRunnerConfig {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use std::path::Path;

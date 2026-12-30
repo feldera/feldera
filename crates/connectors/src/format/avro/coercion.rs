@@ -278,6 +278,7 @@ fn is_primitive_type(type_name: &str) -> bool {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::*;
 

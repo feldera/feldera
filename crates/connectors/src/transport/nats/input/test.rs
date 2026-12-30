@@ -3,15 +3,18 @@
 //! `nats_input` and `nats_pipeline` cover the connector with an engine.
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod auth_tests;
 pub mod control_tests;
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod custom_tests;
 pub mod hardening_tests;
 pub mod jetstream_proxy;
 pub mod mock_tests;
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod util {
     use super::jetstream_proxy::JetStreamProxy;
     use anyhow::{Result as AnyResult, bail};
@@ -364,6 +367,7 @@ pub mod util {
     /// on them, so a silent failure here surfaces as an unrelated timeout in
     /// whichever test happened to run.
     #[cfg(test)]
+    #[deny(clippy::disallowed_methods)]
     mod tests {
         use super::*;
 

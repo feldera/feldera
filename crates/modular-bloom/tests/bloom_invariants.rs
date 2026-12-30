@@ -5,6 +5,7 @@
 //! is reported wrongly still admits every key it was given. The tests that do
 //! the work are the corruption probes, which damage a module and assert that
 //! the filter then rejects the keys it was built from.
+#![deny(clippy::disallowed_methods)]
 
 mod bloom_common;
 

@@ -546,6 +546,7 @@ inventory::submit! {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use dbsp_connectors::Parser;
     use dbsp_connectors::transport::input_transport_config_to_endpoint;

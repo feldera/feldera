@@ -252,6 +252,7 @@ impl<I, O> Drop for JobQueue<I, O> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::JobQueue;
     use crate::test::{async_wait, completes, recv};

@@ -243,6 +243,7 @@ pub(super) fn load_modular_bloom_filter(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{
         MAX_MODULES, load_modular_bloom_filter, modules_for_rate, modules_to_load,

@@ -577,6 +577,7 @@ impl PartitionStream for MaskedParquetPartition {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::integrated::delta_table::column_mapping::with_id;
@@ -1659,6 +1660,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod cached_reads_test {
     use super::*;
 

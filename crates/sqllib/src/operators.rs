@@ -757,6 +757,7 @@ macro_rules! coalesce_N_N {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{
         div_saturating_i32_i32, minus_saturating_u32_u32, neg_i8_, neg_i16N_, neg_i64_,

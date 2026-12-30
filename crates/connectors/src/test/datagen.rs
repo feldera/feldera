@@ -784,6 +784,10 @@ pub fn case_insensitivity(engine: &dyn ConnectorTestEngine) {
 
 /// Prints the rate at which `WORKERS` workers (default 1) generate `RECORDS` rows (default
 /// 5,000,000).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a benchmark that prints a rate and asserts nothing about time"
+)]
 #[engine_test(ignore = "a benchmark")]
 pub fn throughput(engine: &dyn ConnectorTestEngine) {
     let records: usize = env::var("RECORDS")

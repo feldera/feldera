@@ -26,6 +26,7 @@ fn parse<'de, T: DeserializeOwned>(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{from_slice, from_str};
     use serde_json::Value;

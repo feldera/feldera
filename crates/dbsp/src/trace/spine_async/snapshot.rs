@@ -378,6 +378,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod partition_keys_test {
     use crate::{
         ZWeight,

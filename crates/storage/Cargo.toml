@@ -33,3 +33,6 @@ size-of = { workspace = true }
 
 [target.'cfg(target_family = "unix")'.dependencies]
 nix = { version = "0.27.1", features = ["uio", "feature", "fs"] }
+
+[lints]
+workspace = true

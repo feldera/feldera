@@ -92,6 +92,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::operator::CsvSource;
     use crate::utils::Tup3;

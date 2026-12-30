@@ -1984,6 +1984,7 @@ pub fn generate_api_key() -> String {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::sync::Arc;
 
@@ -2497,10 +2498,18 @@ mod test {
             .insert_header((http::header::AUTHORIZATION, format!("Bearer {token}")))
             .to_request();
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a stalled machine only widens the two bounds"
+        )]
         let before = tokio::time::Instant::now();
         assert_eq!(503, test::call_service(&app, req).await.status());
         // Bounds instead of a timed retry, so a stalled machine cannot change
         // the result.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a stalled machine only widens the two bounds"
+        )]
         let after = tokio::time::Instant::now();
         let second = Duration::from_secs(1);
         let until = state.issuer_jwk_cache.lock().await.cooldown_until["some-iss"];
@@ -2632,6 +2641,10 @@ mod test {
             login_url: "some".to_string(),
             logout_url: "some".to_string(),
         });
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the first try succeeds, so the retry deadline does not matter"
+        )]
         let now = tokio::time::Instant::now();
         auth::prefetch_login_jwks(&state, &login_provider, now).await;
 
@@ -2668,6 +2681,10 @@ mod test {
             .await;
 
         let clients = OidcClients::test_clients();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the common limit of all waits, as a deadline"
+        )]
         let give_up_at = tokio::time::Instant::now() + test_timeout();
         let jwks_uri = auth::discover_login_jwks_uri(&provider.uri(), &clients, give_up_at).await;
         assert_eq!(Ok("keys".to_string()), jwks_uri);
@@ -2689,6 +2706,10 @@ mod test {
             .await;
 
         let clients = OidcClients::test_clients();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the common limit of all waits, as a deadline"
+        )]
         let give_up_at = tokio::time::Instant::now() + test_timeout();
         let error = auth::discover_login_jwks_uri(&provider.uri(), &clients, give_up_at)
             .await
@@ -2958,9 +2979,17 @@ mod test {
             signed_token(key, kid, &claim)
         };
         let reply = async |token: String| {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a lower limit, which a stalled machine meets"
+            )]
             let sent = tokio::time::Instant::now();
             let res = test::call_service(&app, login_request(&token)).await;
             assert_eq!(401, res.status());
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a lower limit, which a stalled machine meets"
+            )]
             let elapsed = sent.elapsed();
             assert!(elapsed >= state.federated_rejection_floor);
             let header = res.headers().get("www-authenticate").cloned().unwrap();

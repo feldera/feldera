@@ -723,6 +723,7 @@ pub fn golden_row_small(row: usize) -> GoldenRowSmall {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::io;
 

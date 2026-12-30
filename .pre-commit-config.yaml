@@ -61,6 +61,19 @@ repos:
         language: system
         files: Cargo\.(toml|lock)$
         pass_filenames: false
+      - id: check-test-lints
+        name: Ban on real time in tests
+        description: Each test module denies clippy::disallowed_methods, which bans the clock and sleeps.
+        entry: python3 scripts/check-test-lints.py
+        language: system
+        files: '(\.rs|Cargo\.toml|clippy\.toml)$'
+        pass_filenames: false
+      - id: test-check-test-lints
+        name: Tests of the ban on real time in tests
+        entry: python3 scripts/test_check_test_lints.py
+        language: system
+        files: '^scripts/.*check.test.lints\.py$'
+        pass_filenames: false
       - id: fix-rust-mod-naming
         name: Rust module naming
         entry: scripts/fix-rust-module-naming

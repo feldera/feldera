@@ -7,6 +7,7 @@
 //!
 //! This file has only one test, so that no other test in the process can start
 //! a runtime first.
+#![deny(clippy::disallowed_methods)]
 
 use dbsp::Runtime;
 use std::{

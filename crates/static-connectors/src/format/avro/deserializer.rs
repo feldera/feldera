@@ -638,6 +638,7 @@ pub fn from_avro_value<'de, D: DeserializeWithContext<'de, SqlSerdeConfig, AUX>,
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use dbsp_connectors::format::avro::{coercion::Coercion, debezium::DebeziumTimeType};

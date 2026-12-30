@@ -1127,6 +1127,7 @@ impl crate::sensitive::SensitiveValues for DeltaTableWriterConfig {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod change_feed_default_tests {
     use super::*;
 
@@ -1188,6 +1189,7 @@ mod change_feed_default_tests {
 
 #[cfg(test)]
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn test_delta_reader_config_serde() {
     let config_str = r#"{
             "uri": "protocol:/path/to/somewhere",
@@ -1220,6 +1222,7 @@ fn test_delta_reader_config_serde() {
 /// field can round-trip a config through it.
 #[cfg(test)]
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn test_delta_change_feed_serde() {
     let config: DeltaTableReaderConfig =
         serde_json::from_str(r#"{"uri":"s3://bucket/t","mode":"snapshot_and_follow"}"#).unwrap();
@@ -1256,6 +1259,7 @@ fn test_delta_change_feed_serde() {
 /// not combine.
 #[cfg(test)]
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn test_delta_change_feed_excludes_cdc_mode() {
     let config: DeltaTableReaderConfig = serde_json::from_str(
         r#"{"uri":"s3://bucket/t","mode":"cdc","cdc_order_by":"ts","cdc_delete_filter":"op='d'","change_feed":"auto"}"#,
@@ -1267,6 +1271,7 @@ fn test_delta_change_feed_excludes_cdc_mode() {
 
 #[cfg(test)]
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn test_delta_transaction_mode_catchup_serde() {
     let config: DeltaTableReaderConfig = serde_json::from_str(
         r#"{"uri":"s3://bucket/t","mode":"follow","transaction_mode":"catchup"}"#,
@@ -1278,6 +1283,7 @@ fn test_delta_transaction_mode_catchup_serde() {
 /// An omitted `transaction_mode` means `always`, and `none` stays selectable.
 #[cfg(test)]
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn test_delta_transaction_mode_default() {
     let config: DeltaTableReaderConfig =
         serde_json::from_str(r#"{"uri":"s3://bucket/t","mode":"snapshot_and_follow"}"#).unwrap();
@@ -1292,6 +1298,7 @@ fn test_delta_transaction_mode_default() {
 
 #[cfg(test)]
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn test_delta_table_ingest_mode_display() {
     assert_eq!(DeltaTableIngestMode::Snapshot.to_string(), "snapshot");
     assert_eq!(DeltaTableIngestMode::Follow.to_string(), "follow");
@@ -1303,6 +1310,7 @@ fn test_delta_table_ingest_mode_display() {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod read_tuning_tests {
     use super::*;
 
@@ -1369,6 +1377,7 @@ mod read_tuning_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod log_retention_tests {
     use super::*;
 
@@ -1633,6 +1642,7 @@ impl DeltaTableReaderConfig {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod writer_config_tests {
     use super::*;
 
@@ -1681,6 +1691,7 @@ impl DeltaTableReaderConfig {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod delta_sharing_tests {
     use super::*;
     use crate::sensitive::SensitiveValues;

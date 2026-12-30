@@ -211,6 +211,7 @@ pub fn engine_test(args: TokenStream, item: TokenStream) -> syn::Result<TokenStr
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use quote::quote;
 

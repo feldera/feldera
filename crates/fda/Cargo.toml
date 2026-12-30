@@ -49,3 +49,6 @@ zip.workspace = true
 
 [dev-dependencies]
 feldera-test = { workspace = true }
+
+[lints]
+workspace = true

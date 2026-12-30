@@ -297,6 +297,7 @@ fn check_size(name: &str, value: Option<ConfigSize>) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::*;
     use utoipa::ToSchema;

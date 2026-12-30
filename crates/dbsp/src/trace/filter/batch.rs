@@ -435,6 +435,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::BatchFilters;
     use crate::{dynamic::DynData, storage::file::FilterStats, trace::filter::key_range::KeyRange};

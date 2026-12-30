@@ -4013,6 +4013,7 @@ pub fn unwrap_value<T>(value: Option<T>, message: &'static str) -> SqlResult<T> 
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use arcstr::ArcStr;
     use feldera_datetime as datetime;
@@ -4874,6 +4875,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod saturating_test {
     use crate::{
         LongInterval, ShortInterval, SqlDecimal, cast_to_SqlDecimal_LongInterval_MONTHS_saturating,

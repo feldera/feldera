@@ -318,9 +318,11 @@ pub(crate) async fn execute_with_retry(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod mock_server;
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::mock_server::{http_response, mock_server};
     use super::*;

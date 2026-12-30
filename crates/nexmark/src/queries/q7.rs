@@ -92,6 +92,7 @@ pub fn q7(_circuit: &mut RootCircuit, input: NexmarkStream) -> Q7Stream {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::{

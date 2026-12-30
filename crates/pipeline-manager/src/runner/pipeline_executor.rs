@@ -177,6 +177,7 @@ pub fn discover_namespace_from_pipeline_config_json(config: &serde_json::Value) 
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{deployment_spec, discover_namespace_from_pipeline_config_json};
     use crate::db::types::pipeline::PipelineId;

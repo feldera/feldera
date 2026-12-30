@@ -1869,6 +1869,7 @@ fn log_text(error: &(dyn std::error::Error + Send + Sync + 'static)) -> String {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod log_text_test {
     use super::log_text;
     use crate::db::error::DBError;
@@ -1894,6 +1895,7 @@ mod log_text_test {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::auth::TenantRecord;
@@ -2143,6 +2145,7 @@ mod tests {
     async fn drain_logs_stops_at_total_cap() {
         // 30 ms does not divide 500 ms, so no line lands on the deadline.
         let endless = Box::pin(futures_util::stream::unfold((), |()| async {
+            #[expect(clippy::disallowed_methods, reason = "the clock is paused")]
             tokio::time::sleep(Duration::from_millis(30)).await;
             Some((Ok::<_, String>(b"line\n"), ()))
         }));

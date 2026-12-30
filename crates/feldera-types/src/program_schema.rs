@@ -1135,6 +1135,7 @@ impl ColumnType {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{IntervalUnit, SqlIdentifier};
     use crate::program_schema::{ColumnType, Field, SQL_TYPE_VALUES, SqlType};

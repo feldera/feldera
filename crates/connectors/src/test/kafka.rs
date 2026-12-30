@@ -580,6 +580,7 @@ pub fn csv_messages<T: serde::Serialize>(data: &[Vec<T>]) -> Vec<Vec<u8>> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::fs::{File, TryLockError};
 
