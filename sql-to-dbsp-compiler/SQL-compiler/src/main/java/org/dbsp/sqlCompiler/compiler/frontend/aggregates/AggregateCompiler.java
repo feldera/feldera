@@ -88,6 +88,7 @@ import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeDouble;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeFP;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeInteger;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeNull;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeReal;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeVoid;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeUser;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeArray;
@@ -122,7 +123,7 @@ public class AggregateCompiler implements ICompilerComponent {
     @Nullable
     private IAggregate result;
     /** The type used to accumulate partial results.
-     * For integers this is a wider type than nullableResultType, for other types
+     * For numeric types this is a wider type than nullableResultType, for other types
      * it is nullableResultType. */
     public final DBSPType partialResultType;
 
@@ -181,28 +182,25 @@ public class AggregateCompiler implements ICompilerComponent {
         }
     }
 
+    /** Scale used to accumulate DECIMAL partial results.  SUM and AVG are exact with the scale of
+     * the result; the other aggregates add products, which have more digits. */
+    int partialResultScale(DBSPTypeDecimal type) {
+        return switch (this.aggFunction.getKind()) {
+            case SUM, SUM0, AVG -> type.scale;
+            default -> Math.min(3 * type.scale, type.scale * DBSPTypeDecimal.MAX_PRECISION / type.precision);
+        };
+    }
+
     DBSPType computePartialResultType(DBSPType type) {
         if (type.is(DBSPTypeInteger.class)) {
             DBSPTypeCode code = DBSPTypeInteger.largerSigned(type.code);
             return DBSPTypeInteger.getType(type.getNode(), code, type.mayBeNull);
+        } else if (type.is(DBSPTypeReal.class)) {
+            return DBSPTypeDouble.create(type.mayBeNull);
         } else if (type.is(DBSPTypeDecimal.class)) {
-            DBSPTypeDecimal decimal = type.to(DBSPTypeDecimal.class);
-            int precision = decimal.precision;
-            int scale = decimal.scale;
-            int availableBits = DBSPTypeDecimal.MAX_PRECISION - precision;
-            if (availableBits >= 2 * precision) {
-                precision = 3 * precision;
-                scale = Math.min(3 * scale, DBSPTypeDecimal.MAX_SCALE);
-            } else {
-                // Allocate proportionally
-                if (scale != 0) {
-                    scale = Math.min(
-                            (int)(scale * (double)DBSPTypeDecimal.MAX_PRECISION / precision),
-                            DBSPTypeDecimal.MAX_SCALE);
-                }
-                precision = DBSPTypeDecimal.MAX_PRECISION;
-            }
-            return new DBSPTypeDecimal(type.getNode(), precision, scale, type.mayBeNull);
+            // The size of a DECIMAL value does not depend on the precision
+            return new DBSPTypeDecimal(type.getNode(), DBSPTypeDecimal.MAX_PRECISION,
+                    this.partialResultScale(type.to(DBSPTypeDecimal.class)), type.mayBeNull);
         }
         return type;
     }
@@ -826,6 +824,13 @@ public class AggregateCompiler implements ICompilerComponent {
         }
     }
 
+    /** Type to which AVG converts the count before it divides the sum */
+    DBSPType averageDivisorType() {
+        if (this.partialResultType.is(DBSPTypeDecimal.class))
+            return new DBSPTypeDecimal(this.node, DBSPTypeDecimal.MAX_PRECISION, 0, true);
+        return this.partialResultType;
+    }
+
     IAggregate doAverage(SqlAvgAggFunction function) {
         Utilities.enforce(function.getKind() == SqlKind.AVG);
         DBSPExpression postZero = DBSPLiteral.none(this.nullableResultType);
@@ -837,17 +842,14 @@ public class AggregateCompiler implements ICompilerComponent {
             //     ( if filter(v) && !v.is_null() { cast(v.field, intermediate_type) } else { 0 },
             //       if filter(v) && !v.is_null() { 1 } else { 0 },
             //       1 )}
-            IsNumericType nonNullAggregateType = this.partialResultType
-                    .withMayBeNull(false)
-                    .to(IsNumericType.class);
             DBSPExpression first = this.ifNotFilteredId();
             DBSPExpression second = this.ifNotFilteredOne();
-            DBSPExpression one = nonNullAggregateType.getOne();
+            DBSPExpression one = new DBSPI64Literal(1);
             DBSPExpression mapBody = new DBSPTupleExpression(first, second, one);
 
             // post = |x| if (x.1 != 0) { cast(Some(x.0 / cast(x.1)), result_type) } else { None }
             DBSPVariablePath postVar = mapBody.getType().var();
-            DBSPExpression countCast = postVar.field(1).cast(node, this.partialResultType, DBSPCastExpression.CastType.SqlUnsafe);
+            DBSPExpression countCast = postVar.field(1).cast(node, this.averageDivisorType(), DBSPCastExpression.CastType.SqlUnsafe);
             DBSPExpression div = ExpressionCompiler.makeBinaryExpression(node,
                     this.partialResultType, DBSPOpcode.DIV, postVar.field(0), countCast);
             DBSPExpression postBody = new DBSPIfExpression(node,
@@ -860,8 +862,9 @@ public class AggregateCompiler implements ICompilerComponent {
         } else {
             DBSPType aggregatedValueType = this.partialResultType;
             DBSPType intermediateResultType = aggregatedValueType.withMayBeNull(true);
+            DBSPType countType = DBSPTypeInteger.getType(this.node, INT64, true);
             DBSPExpression zero = new DBSPTupleExpression(
-                    DBSPLiteral.none(intermediateResultType), DBSPLiteral.none(intermediateResultType));
+                    DBSPLiteral.none(intermediateResultType), DBSPLiteral.none(countType));
             DBSPType pairType = zero.getType();
             DBSPExpression count, sum;
             DBSPVariablePath accumulator = pairType.var();
@@ -872,17 +875,17 @@ public class AggregateCompiler implements ICompilerComponent {
             DBSPExpression aggregatedValue = this.getAggregatedValue().cast(
                     this.node, intermediateResultType, DBSPCastExpression.CastType.SqlUnsafe);
             DBSPType intermediateResultTypeNonNull = intermediateResultType.withMayBeNull(false);
-            DBSPExpression plusOne = intermediateResultTypeNonNull.to(IsNumericType.class).getOne();
+            DBSPExpression plusOne = new DBSPI64Literal(1);
 
             if (aggregatedValueType.mayBeNull)
                 plusOne = ExpressionCompiler.makeIndicator(
-                        node, intermediateResultTypeNonNull, aggregatedValue);
+                        node, countType.withMayBeNull(false), aggregatedValue);
             DBSPExpression weightedCount = new DBSPBinaryExpression(
-                    node, intermediateResultType.withMayBeNull(plusOne.getType().mayBeNull),
+                    node, countType.withMayBeNull(plusOne.getType().mayBeNull),
                     DBSPOpcode.MUL_WEIGHT, plusOne,
                     this.compiler.weightVar);
             count = this.incrementOperation(
-                    node, DBSPOpcode.AGG_ADD, intermediateResultType,
+                    node, DBSPOpcode.AGG_ADD, countType,
                     countAccumulator, weightedCount, this.filterArgument());
             DBSPExpression weightedSum = new DBSPBinaryExpression(
                     node, intermediateResultType, DBSPOpcode.MUL_WEIGHT,
@@ -893,16 +896,17 @@ public class AggregateCompiler implements ICompilerComponent {
             DBSPExpression increment = new DBSPTupleExpression(sum, count);
 
             DBSPVariablePath a = pairType.var();
+            DBSPExpression countCast = a.field(countIndex).cast(
+                    this.node, this.averageDivisorType(), DBSPCastExpression.CastType.SqlUnsafe);
             DBSPExpression divide = ExpressionCompiler.makeBinaryExpression(
-                    node, this.resultType, DBSPOpcode.DIV,
-                    a.field(sumIndex), a.field(countIndex));
+                    node, this.resultType, DBSPOpcode.DIV, a.field(sumIndex), countCast);
             divide = divide.cast(this.node, this.nullableResultType, DBSPCastExpression.CastType.SqlUnsafe);
             DBSPClosureExpression post = new DBSPClosureExpression(
                     node, divide, a.asParameter());
             DBSPTypeUser semigroup = new DBSPTypeUser(node, SEMIGROUP, "PairSemigroup", false,
-                    intermediateResultType, intermediateResultType,
+                    intermediateResultType, countType,
                     new DBSPTypeUser(node, SEMIGROUP, "DefaultOptSemigroup", false, intermediateResultTypeNonNull),
-                    new DBSPTypeUser(node, SEMIGROUP, "DefaultOptSemigroup", false, intermediateResultTypeNonNull));
+                    new DBSPTypeUser(node, SEMIGROUP, "DefaultOptSemigroup", false, countType.withMayBeNull(false)));
             return new NonLinearAggregate(
                     node, zero, this.makeRowClosure(increment, accumulator), post, postZero, semigroup);
         }

@@ -947,4 +947,38 @@ public class Regression4Tests extends SqlIoTest {
                   1 | 4| 1
                   3 | 3| 1"""));
     }
+
+    /** Aggregates over REAL values accumulate DOUBLE values */
+    @Test
+    public void issue8653() {
+        // Validated on Postgres, with a cast of the argument of SUM to DOUBLE
+        this.getCCS("""
+                CREATE TABLE t (r REAL, q REAL);
+                CREATE VIEW v AS SELECT AVG(r) AS a, SUM(q) AS s FROM t;""")
+                .step("INSERT INTO t VALUES (2e38, 100.11), (2e38, 46.98), (2e38, -600.11);", """
+                 a    | s       | weight
+                -------------------------
+                 2e38 | -453.02 | 1""");
+    }
+
+    /** The partial results of aggregates over DECIMAL values have the largest precision */
+    @Test
+    public void issue8653Decimal() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (a DECIMAL(4, 2), b DECIMAL(5, 4));
+                CREATE TABLE s (c DECIMAL(4, 4), d DECIMAL(38, 38));
+                CREATE LOCAL VIEW many AS SELECT a, b FROM t, UNNEST(SEQUENCE(1, 20000)) AS u(n);
+                CREATE VIEW sums AS SELECT AVG(a) AS a, AVG(b) AS b, VAR_POP(a) AS v FROM many;
+                CREATE VIEW scales AS SELECT AVG(c) AS c, AVG(d) AS d FROM s;""");
+        ccs.stepMultiView("""
+                INSERT INTO t VALUES (99.99, 1.5);
+                INSERT INTO s VALUES (0.6, 0.25), (0.6, 0.25);""", Map.of("sums", """
+                 a     | b   | v | weight
+                --------------------------
+                 99.99 | 1.5 | 0 | 1""", "scales", """
+                 c   | d    | weight
+                ---------------------
+                 0.6 | 0.25 | 1"""));
+    }
 }

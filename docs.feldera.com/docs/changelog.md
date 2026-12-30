@@ -74,6 +74,10 @@ Source edition can be found on github.
   a multiple of the slide, the windows started at other times.  A row in a
   gap between windows no longer produces a result.
 
+- Behavior change (SQL): `SUM` and `AVG` over `REAL` values add the values
+  as `DOUBLE`.  The type of the result is still `REAL`, but the last digits
+  can be different.
+
 - Behavior change (SQL): a window frame with `EXCLUDE` is an error for all
   window functions. `FIRST_VALUE`, `LAST_VALUE`, and aggregates over a whole
   partition ignored the clause. `EXCLUDE NO OTHERS`, the default, is accepted.
