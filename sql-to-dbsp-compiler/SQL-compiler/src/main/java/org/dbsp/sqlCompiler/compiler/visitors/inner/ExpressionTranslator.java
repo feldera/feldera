@@ -91,7 +91,7 @@ public class ExpressionTranslator extends TranslateVisitor<IDBSPInnerNode> imple
             return;
         DBSPExpression function = this.getE(node.function);
         DBSPExpression[] args = this.get(node.arguments);
-        DBSPExpression result = new DBSPApplyExpression(function, node.getType(), args);
+        DBSPExpression result = new DBSPApplyExpression(node.getNode(), function, node.getType(), args);
         this.map(node, result);
     }
 

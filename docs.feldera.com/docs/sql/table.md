@@ -85,9 +85,9 @@ HOP(data, DESCRIPTOR(timecol), slide, size [, offset ])
 Indicates a hopping window for `timecol`, covering rows within the
 interval of `size`, shifting every `slide` and optionally aligned at
 `offset`.  The type of the `timecol` has to be `TIMESTAMP` or
-`TIMESTAMP WITH TIME ZONE`.  The intervals must be compile-time
-constants, and be expressed as a "short" interval (i.e., days or
-smaller time units), because "long" SQL interval values are not
+`TIMESTAMP WITH TIME ZONE`.  The intervals must be constant and cannot
+depend on `NOW()`.  They must be expressed as a "short" interval (i.e.,
+days or smaller time units), because "long" SQL interval values are not
 constant values (e.g., the duration of a month is not a constant).
 `slide` and `size` must be positive.
 
@@ -161,8 +161,8 @@ sorted increasingly).
 SESSION(data, DESCRIPTOR(timecol) [, DESCRIPTOR(key) ], size)
 ```
 
-The type of the `timecol` has to be `TIMESTAMP`.  The `size` must be a
-positive compile-time constant.
+The type of the `timecol` has to be `TIMESTAMP`.  The `size` must be
+positive and constant; it cannot depend on `NOW()`.
 
 Here is an example:
 

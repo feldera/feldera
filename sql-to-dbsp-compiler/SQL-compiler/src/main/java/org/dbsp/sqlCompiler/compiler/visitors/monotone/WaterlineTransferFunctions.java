@@ -111,7 +111,7 @@ public class WaterlineTransferFunctions extends TranslateVisitor<WaterlineExpres
     IMaybeHasWaterline[] parameterTypes;
     /** Maps each declaration to its current value. */
     final DeclarationValue<WaterlineExpression> variables;
-    /** Expressions with a waterline which are guaranteed to have constant values */
+    /** Expressions which are guaranteed to have constant values */
     final ExpressionSet constantExpressions;
     /** Expressions with a waterline which are guaranteed to have constant and positive values
      * (They all must have numeric types) */
@@ -435,13 +435,18 @@ public class WaterlineTransferFunctions extends TranslateVisitor<WaterlineExpres
 
     @Override
     public void postorder(DBSPLiteral expression) {
+        boolean isNull = expression.isNull();
+        // A NULL literal is not a constant in this analysis: the rules for a constant operand,
+        // such as x - c or ROUND(x, c), do not apply to c = NULL, which makes the result NULL
+        // for every row.
+        if (!isNull)
+            this.constantExpressions.add(expression);
         if (!WaterlineTransferFunctions.typeCanHaveWaterline(expression.getType())) {
             IMaybeHasWaterline nmt = NoWaterline.noWaterline(expression.getType());
             WaterlineExpression result = new WaterlineExpression(expression, nmt, null);
             this.set(expression, result);
             return;
         }
-        boolean isNull = expression.isNull();
         DBSPType waterlineType = expression.getType().withMayBeNull(false);
         DBSPExpression waterline;
         if (isNull) {
@@ -458,11 +463,6 @@ public class WaterlineTransferFunctions extends TranslateVisitor<WaterlineExpres
         }
         WaterlineExpression result = new WaterlineExpression(
                 expression, new HasWaterline(expression.getType()), waterline);
-        // A NULL literal is not a constant in this analysis: the rules for a constant operand,
-        // such as x - c or ROUND(x, c), do not apply to c = NULL, which makes the result NULL
-        // for every row.
-        if (!isNull)
-            this.constantExpressions.add(expression);
         if (!isNull && expression.is(IsNumericLiteral.class) && expression.to(IsNumericLiteral.class).gt0())
             this.positiveExpressions.add(expression);
         this.set(expression, result);

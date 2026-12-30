@@ -115,6 +115,17 @@ public class TimeWindowGCIncrementalTests extends StreamingTestBase {
             new Shape("HOP, slide longer than size", L, 4,
                     WINDOW_SUMS + "TABLE(HOP(TABLE {T}, DESCRIPTOR(ts), INTERVAL 1 HOUR, INTERVAL 40 MINUTES)) " +
                     "GROUP BY window_start, window_end"),
+            new Shape("TUMBLE, computed size", L, 4,
+                    WINDOW_SUMS + "TABLE(TUMBLE(TABLE {T}, DESCRIPTOR(ts), CAST('60' AS INTERVAL MINUTE))) " +
+                    "GROUP BY window_start, window_end"),
+            new Shape("HOP, computed slide and size", L, 4,
+                    WINDOW_SUMS + "TABLE(HOP(TABLE {T}, DESCRIPTOR(ts), CAST('30' AS INTERVAL MINUTE), " +
+                    "(TIMESTAMP '2020-01-01 01:00:00' - TIMESTAMP '2020-01-01 00:00:00') MINUTES)) " +
+                    "GROUP BY window_start, window_end"),
+            new Shape("SESSION, computed size", L, 4,
+                    "SELECT k, window_start, window_end, COUNT(*) AS c FROM " +
+                    SESSION.replace("INTERVAL 10 MINUTES", "CAST('10' AS INTERVAL MINUTE)") +
+                    " GROUP BY k, window_start, window_end"),
             new Shape("SESSION rows", L, 7, WINDOW_ROWS + SESSION),
             new Shape("SESSION, GROUP BY k, start, end", L, 4,
                     "SELECT k, window_start, window_end, COUNT(*) AS c FROM " + SESSION +
@@ -184,6 +195,12 @@ public class TimeWindowGCIncrementalTests extends StreamingTestBase {
             HOP, size not a multiple of slide NOT NULL          | K
             HOP, slide longer than size                         | K
             HOP, slide longer than size NOT NULL                | K
+            TUMBLE, computed size                               | K
+            TUMBLE, computed size NOT NULL                      | K
+            HOP, computed slide and size                        | K
+            HOP, computed slide and size NOT NULL               | K
+            SESSION, computed size                              | KKKLNNRR
+            SESSION, computed size NOT NULL                     | KKKLNNRR
             SESSION rows                                        | KKKLNNRR
             SESSION rows NOT NULL                               | KKKLNNRR
             SESSION, GROUP BY k, start, end                     | KKKLNNRR

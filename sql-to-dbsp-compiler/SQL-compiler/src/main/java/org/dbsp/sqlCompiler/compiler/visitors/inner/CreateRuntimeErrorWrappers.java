@@ -3,13 +3,16 @@ package org.dbsp.sqlCompiler.compiler.visitors.inner;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.errors.SourcePosition;
 import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRange;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.AssertPositiveIntervalFunction;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.expandCasts.ExpandSafeCasts;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.expandCasts.ExpandUnsafeCasts;
 import org.dbsp.sqlCompiler.ir.IDBSPInnerNode;
+import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPCastExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPHandleErrorExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPUnwrapExpression;
+import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeSqlResult;
 import org.dbsp.util.Utilities;
 
 import java.util.HashMap;
@@ -93,6 +96,22 @@ public class CreateRuntimeErrorWrappers extends ExpressionTranslator {
         this.map(expression, handler);
     }
 
+    /** Translate {@code expression} to an error handler for {@code source}, which can fail */
+    private void wrapInHandler(DBSPExpression expression, DBSPExpression source) {
+        final DBSPHandleErrorExpression.RuntimeBehavior behavior;
+        final boolean hasSourcePosition = this.operatorContext != null;
+        SourcePositionRange pos = expression.getSourcePosition();
+        if (pos.isValid() && hasSourcePosition) {
+            behavior = DBSPHandleErrorExpression.RuntimeBehavior.PanicWithSource;
+        } else {
+            behavior = DBSPHandleErrorExpression.RuntimeBehavior.Panic;
+        }
+        DBSPHandleErrorExpression handler = new DBSPHandleErrorExpression(
+                expression.getNode(), this.getIndex(pos.start),
+                behavior, source, hasSourcePosition);
+        this.map(expression, handler);
+    }
+
     @Override
     public void postorder(DBSPUnwrapExpression expression) {
         if (this.translationMap.containsKey(expression))
@@ -104,18 +123,21 @@ public class CreateRuntimeErrorWrappers extends ExpressionTranslator {
             this.map(expression, unwrap);
             return;
         }
-        final DBSPHandleErrorExpression.RuntimeBehavior behavior;
-        final boolean hasSourcePosition = this.operatorContext != null;
-        SourcePositionRange pos = expression.getSourcePosition();
-        if (pos.isValid() && hasSourcePosition) {
-            behavior = DBSPHandleErrorExpression.RuntimeBehavior.PanicWithSource;
-        } else {
-            behavior = DBSPHandleErrorExpression.RuntimeBehavior.Panic;
+        this.wrapInHandler(expression, unwrap);
+    }
+
+    @Override
+    public void postorder(DBSPApplyExpression expression) {
+        if (this.translationMap.containsKey(expression))
+            return;
+        String name = expression.getFunctionName();
+        if (name == null || !name.startsWith(AssertPositiveIntervalFunction.NAME)) {
+            super.postorder(expression);
+            return;
         }
-        DBSPHandleErrorExpression handler = new DBSPHandleErrorExpression(
-                expression.getNode(), this.getIndex(pos.start),
-                behavior, unwrap, hasSourcePosition);
-        this.map(expression, handler);
+        DBSPExpression call = new DBSPApplyExpression(expression.getNode(), expression.function,
+                new DBSPTypeSqlResult(expression.getType()), this.get(expression.arguments));
+        this.wrapInHandler(expression, call);
     }
 
     /** Expand casts and build handlers for the produced errors */
