@@ -170,23 +170,9 @@ public class ExpandAggregates extends Passes {
                         // If the compared value is nullable, we cannot use Min, we need to use ArgMinSome, which
                         // ignores nulls in the first component
                         aggregation = DBSPMinMax.Aggregation.ArgMinSome;
-                        DBSPTypeTuple resultType = aggregationType.to(DBSPTypeTuple.class);
-                        Utilities.enforce(resultType.size() == 1);
-                        if (resultType.tupFields[0].mayBeNull) {
-                            // If ARG_MIN(a, b) has non-nullable b, we may need convert the result
-                            // of ArgMinSome to nullable.  Note that ArgMinSome produces Tup1<B>.
-                            DBSPVariablePath var = new DBSPTypeTuple(fields.tupFields[1]).ref().var();
-                            postProcessing = new DBSPTupleExpression(
-                                    var.deref().field(0)
-                                            .cast(mm.getNode(), resultType.tupFields[0],
-                                                    DBSPCastExpression.CastType.SqlUnsafe)
-                                            .applyCloneIfNeeded()
-                            ).closure(var);
-                        }
-                    } else {
-                        // ArgMin implemented as Min; use postProcessing to extract correct field
-                        postProcessing = this.refinePostProcessing(mm, aggregatedValueType, aggregationType);
                     }
+                    // Both Min and ArgMinSome return the pair; use postProcessing to extract the result
+                    postProcessing = this.refinePostProcessing(mm, aggregatedValueType, aggregationType);
                     break;
                 }
                 default:

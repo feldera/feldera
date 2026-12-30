@@ -3187,4 +3187,67 @@ public class IncrementalRegressionTests extends SqlIoTest {
                  4 | NaN | NaN | NaN | NaN | NaN | 2.0 | NaN | -2
                  4 | 0.0 | 0.0 | 0.0 |NULL |NULL | 0.0 | 0.0 | 1"""));
     }
+
+    /** ARG_MIN and ARG_MAX are NULL when all the compared values are NULL */
+    @Test
+    public void issue8634() {
+        // Validated on DuckDB
+        String views = """
+                CREATE LOCAL VIEW g AS SELECT item,
+                   ARG_MIN(bidder, price) AS mi, ARG_MAX(bidder, price) AS ma,
+                   ARG_MIN(b, price) AS bmi, ARG_MAX(b, price) AS bma, ARG_MIN(b, n) AS nmi,
+                   ARG_MIN(b, price) FILTER (WHERE n > 1) AS fmi, ARG_MAX(b, price) FILTER (WHERE n > 1) AS fma,
+                   ARG_MIN(b, r) AS rmi, ARG_MAX(r, price) AS rma
+                   FROM bids GROUP BY item;
+                CREATE LOCAL VIEW a AS SELECT ARG_MIN(b, price) AS ami, ARG_MAX(b, price) AS ama FROM bids WHERE item = 2;
+                CREATE VIEW v AS SELECT * FROM g CROSS JOIN a;""";
+        String table = """
+                CREATE TABLE bids (item INT, bidder VARCHAR, price INT, b VARCHAR NOT NULL, n INT NOT NULL, r ROW(k INT))""";
+        String insert = """
+                INSERT INTO bids VALUES
+                (1, 'Ann', NULL, 'a', 1, NULL), (1, 'Bob', 20, 'b', 2, ROW(20)), (1, 'Cid', 50, 'c', 3, ROW(50)),
+                (2, 'Dan', NULL, 'd', 1, NULL), (2, 'Eve', NULL, 'e', 2, NULL);""";
+        String expected = """
+                 item | mi  | ma  | bmi | bma | nmi | fmi | fma | rmi | rma    | ami | ama | weight
+                -----------------------------------------------------------------------------------
+                 1    | Bob | Cid | b   | c   | a   | b   | c   | b   | { 50 } |NULL |NULL | 1
+                 2    |NULL |NULL |NULL |NULL | d   |NULL |NULL |NULL |NULL    |NULL |NULL | 1""";
+        this.getCCS(table + " WITH ('append_only' = 'true');\n" + views).withStringTrim()
+                .step(insert, expected);
+
+        var ccs = this.getCCS(table + ";\n" + views).withStringTrim();
+        ccs.step(insert, expected);
+        // Group 1 has only NULL prices, group 2 receives a price
+        ccs.step("""
+                REMOVE FROM bids VALUES (1, 'Bob', 20, 'b', 2, ROW(20)), (1, 'Cid', 50, 'c', 3, ROW(50));
+                INSERT INTO bids VALUES (2, 'Hal', 9, 'h', 3, ROW(9));""", """
+                 item | mi  | ma  | bmi | bma | nmi | fmi | fma | rmi | rma    | ami | ama | weight
+                -----------------------------------------------------------------------------------
+                 1    | Bob | Cid | b   | c   | a   | b   | c   | b   | { 50 } |NULL |NULL | -1
+                 2    |NULL |NULL |NULL |NULL | d   |NULL |NULL |NULL |NULL    |NULL |NULL | -1
+                 1    |NULL |NULL |NULL |NULL | a   |NULL |NULL |NULL |NULL    | h   | h   | 1
+                 2    | Hal | Hal | h   | h   | d   | h   | h   | h   | { 9 }  | h   | h   | 1""");
+    }
+
+    /** ARG_MIN and ARG_MAX over a window are NULL when all the compared values in the frame are NULL */
+    @Test
+    public void issue8634window() {
+        // Validated on DuckDB
+        var ccs = this.getCCS("""
+                CREATE TABLE bids (item INT, price INT, b VARCHAR NOT NULL, n INT NOT NULL);
+                CREATE VIEW v AS SELECT item, n,
+                   ARG_MIN(b, price) OVER (PARTITION BY item ORDER BY n) AS mi,
+                   ARG_MAX(b, price) OVER (PARTITION BY item ORDER BY n) AS ma
+                   FROM bids;""").withStringTrim();
+        ccs.step("""
+                INSERT INTO bids VALUES (1, NULL, 'a', 1), (1, 20, 'b', 2), (1, 50, 'c', 3),
+                (2, NULL, 'd', 1), (2, NULL, 'e', 2);""", """
+                 item | n | mi  | ma  | weight
+                ------------------------------
+                 1    | 1 |NULL |NULL | 1
+                 1    | 2 | b   | b   | 1
+                 1    | 3 | b   | c   | 1
+                 2    | 1 |NULL |NULL | 1
+                 2    | 2 |NULL |NULL | 1""");
+    }
 }

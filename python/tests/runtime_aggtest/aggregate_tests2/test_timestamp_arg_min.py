@@ -97,9 +97,9 @@ class aggtst_timestamp_arg_min_where(TstView):
 
 class aggtst_timestamp_arg_min_where_gby(TstView):
     def __init__(self):
-        # checked manually
+        # Validated on DuckDB
         self.data = [
-            {"id": 0, "c1": datetime.datetime(2020, 6, 21, 14, 0, 0), "c2": None},
+            {"id": 0, "c1": None, "c2": None},
             {
                 "id": 1,
                 "c1": datetime.datetime(2024, 12, 5, 9, 15, 0),

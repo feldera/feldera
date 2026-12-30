@@ -66,6 +66,9 @@ Source edition can be found on github.
   not a valid timestamp, such as `'2025-02-30 10:00:00'`, is a runtime error,
   like the same `CAST` of a column.  The result was another timestamp.
 
+- Behavior change (SQL): `ARG_MIN` and `ARG_MAX` return `NULL` when all the
+  compared values are `NULL`.  They returned the value of one of the rows.
+
 - Behavior change (SQL): a window frame with `EXCLUDE` is an error for all
   window functions. `FIRST_VALUE`, `LAST_VALUE`, and aggregates over a whole
   partition ignored the clause. `EXCLUDE NO OTHERS`, the default, is accepted.
