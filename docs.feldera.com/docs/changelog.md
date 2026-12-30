@@ -19,6 +19,12 @@ Source edition can be found on github.
   restart writes the lost output again.  The default is off, so nothing
   changes for existing pipelines.
 
+- Kafka output: with exactly-once fault tolerance, a JSON output connector
+  with an `index` now writes no tombstones by default, and
+  `"tombstones_on_delete": true` is an error when the pipeline starts.
+  Before, the `debezium` format wrote a tombstone after each delete by
+  default, and the connector reported an error for each tombstone.
+
 - Checkpoints: a checkpoint now waits until each output connector has
   written an initial snapshot (`send_snapshot`) or a bootstrap re-emission
   that the checkpoint covers.  Before, a checkpoint did not wait for that

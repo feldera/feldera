@@ -558,14 +558,6 @@ continues from the last checkpoint before the error and writes the lost
 output again.  Correct the cause of the error first: if the connector
 reports an error again, the pipeline fails again.
 
-Some connectors report an error for output that they did write.  With
-exactly-once fault tolerance, a Kafka output connector with the `debezium`
-format and an `index` writes each delete event, and then reports an error
-for the tombstone that follows it.  With this setting, the first delete
-fails the pipeline.  In such a connector, set `"tombstones_on_delete": false`
-in the format configuration.  See [the Debezium
-format](/formats/json#the-debezium-format).
-
 ## Additional resources
 
 For more information, see:

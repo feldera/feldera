@@ -19677,6 +19677,68 @@ fn exactly_once_sink_ignores_output_buffer() {
     );
 }
 
+/// An exactly-once Kafka sink with a JSON `index` writes no tombstones by
+/// default, and refuses `"tombstones_on_delete": true`.  Other sinks keep
+/// their format configuration.
+#[test]
+fn exactly_once_kafka_sink_writes_no_tombstones() {
+    use super::exactly_once_tombstones;
+    use feldera_types::config::ConnectorConfig;
+
+    let connector = |transport: &str, index: bool, format_config: serde_json::Value| {
+        let mut config = json!({
+            "transport": {"name": transport, "config": {"topic": "t", "path": "f"}},
+            "format": {"name": "json", "config": format_config},
+        });
+        if index {
+            config["index"] = json!("idx");
+        }
+        serde_json::from_value::<ConnectorConfig>(config).unwrap()
+    };
+    let tombstones = |config: &ConnectorConfig| {
+        config.format.as_ref().unwrap().config["tombstones_on_delete"].clone()
+    };
+    let debezium = json!({"update_format": "debezium"});
+
+    // The default becomes `false`, with or without a format configuration.
+    for format_config in [debezium.clone(), serde_json::Value::Null] {
+        let mut config = connector("kafka_output", true, format_config);
+        exactly_once_tombstones("sink", &mut config, true).unwrap();
+        assert_eq!(tombstones(&config), json!(false));
+    }
+
+    // An explicit `false` stays, and an explicit `true` is an error.
+    let mut config = connector(
+        "kafka_output",
+        true,
+        json!({"update_format": "debezium", "tombstones_on_delete": false}),
+    );
+    exactly_once_tombstones("sink", &mut config, true).unwrap();
+    assert_eq!(tombstones(&config), json!(false));
+    let mut config = connector(
+        "kafka_output",
+        true,
+        json!({"update_format": "debezium", "tombstones_on_delete": true}),
+    );
+    let error = exactly_once_tombstones("sink", &mut config, true).unwrap_err();
+    assert!(
+        error.to_string().contains("cannot write tombstones"),
+        "unexpected error: {error}"
+    );
+
+    // Without exactly-once, without an index, or with another transport, the
+    // configuration does not change.
+    for (transport, index, exactly_once) in [
+        ("kafka_output", true, false),
+        ("kafka_output", false, true),
+        ("file_output", true, true),
+    ] {
+        let mut config = connector(transport, index, debezium.clone());
+        exactly_once_tombstones("sink", &mut config, exactly_once).unwrap();
+        assert_eq!(tombstones(&config), serde_json::Value::Null);
+    }
+}
+
 /// Under `exactly_once`, the controller ignores `enable_output_buffer` on a
 /// fault-tolerant sink (here `null_output`) but keeps it on a sink that is not
 /// fault tolerant (`file_output`).  The limits are too large to flush, so a

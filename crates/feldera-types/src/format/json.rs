@@ -222,7 +222,9 @@ pub struct JsonEncoderConfig {
     /// same key and a null value. Log compaction in Kafka uses tombstones to remove deleted keys.
     ///
     /// This option is only valid with an `index`. The default is `true` for the `debezium`
-    /// update format and `false` for the `insert_delete` update format.
+    /// update format and `false` for the `insert_delete` update format. A Kafka output
+    /// connector with exactly-once fault tolerance cannot write tombstones: for it, the
+    /// default is `false`, and `true` is an error.
     pub tombstones_on_delete: Option<bool>,
 }
 

@@ -8647,6 +8647,52 @@ fn exactly_once_output_buffer_config(
     }
 }
 
+/// Sets the default of `tombstones_on_delete` for an exactly-once Kafka sink.
+///
+/// Exactly-once Kafka output refuses a tombstone, which is a keyed message
+/// without a value, because log compaction can remove it (see
+/// `OutputPosition::substep` in the Kafka output transport). The JSON format
+/// with an `index` writes tombstones by default with the `debezium` update
+/// format, so each delete would report an error. Thus, for
+/// `exactly_once_sink`, the default is `false`, and `true` is an error.
+fn exactly_once_tombstones(
+    endpoint_name: &str,
+    config: &mut ConnectorConfig,
+    exactly_once_sink: bool,
+) -> Result<(), ControllerError> {
+    if !exactly_once_sink
+        || config.index.is_none()
+        || !matches!(config.transport, TransportConfig::KafkaOutput(_))
+    {
+        return Ok(());
+    }
+    let Some(format) = config
+        .format
+        .as_mut()
+        .filter(|format| format.name == "json")
+    else {
+        return Ok(());
+    };
+    if format.config.is_null() {
+        format.config = serde_json::json!({});
+    }
+    let Some(format_config) = format.config.as_object_mut() else {
+        // The encoder reports the error.
+        return Ok(());
+    };
+    match format_config.get("tombstones_on_delete") {
+        None => {
+            format_config.insert("tombstones_on_delete".into(), false.into());
+            Ok(())
+        }
+        Some(serde_json::Value::Bool(true)) => Err(ControllerError::invalid_encoder_configuration(
+            endpoint_name,
+            "a Kafka output connector with exactly-once fault tolerance cannot write tombstones: set 'tombstones_on_delete' to false or remove it",
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
 /// Buffer used by the output endpoint thread to accumulate outputs.
 struct OutputBuffer {
     #[allow(unused)]
@@ -11117,7 +11163,7 @@ impl ControllerInner {
         if in_process {
             check_process_output(endpoint_name, &endpoint_config.connector_config)?;
         }
-        let resolved_connector_config = resolve_connector_config(
+        let mut resolved_connector_config = resolve_connector_config(
             &self.secrets_dir,
             endpoint_name,
             &endpoint_config.connector_config,
@@ -11132,12 +11178,18 @@ impl ControllerInner {
             ));
         }
 
+        let exactly_once_sink = self.fault_tolerance == Some(FtModel::ExactlyOnce)
+            && endpoint.as_ref().is_some_and(|e| e.is_fault_tolerant());
         let output_buffer_config = exactly_once_output_buffer_config(
             endpoint_name,
             &endpoint_config.connector_config.output_buffer_config,
-            self.fault_tolerance == Some(FtModel::ExactlyOnce)
-                && endpoint.as_ref().is_some_and(|e| e.is_fault_tolerant()),
+            exactly_once_sink,
         );
+        exactly_once_tombstones(
+            endpoint_name,
+            &mut resolved_connector_config,
+            exactly_once_sink,
+        )?;
 
         // Create output pipeline, consisting of an encoder, output probe and
         // transport endpoint; run the pipeline in a separate thread.
