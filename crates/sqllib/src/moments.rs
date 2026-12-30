@@ -13,6 +13,15 @@ use dbsp::algebra::{F64, Semigroup};
 use feldera_macros::{IsNone, OrdRepr};
 use size_of::SizeOf;
 
+/// The deviation of `value` from the mean of copies of `value`: 0, or NaN for an infinity or NaN.
+fn deviation_from_self(value: F64) -> f64 {
+    if value.into_inner().is_finite() {
+        0.0
+    } else {
+        f64::NAN
+    }
+}
+
 /// Count, sum, and sum of squared deviations from the mean of a multiset of values.
 #[doc(hidden)]
 #[derive(
@@ -47,7 +56,7 @@ impl Moments {
         self.merge(&Self {
             count: weight,
             sum: F64::new(value.into_inner() * weight as f64),
-            m2: F64::new(0.0),
+            m2: F64::new(deviation_from_self(value)),
         })
     }
 
@@ -143,7 +152,7 @@ impl CoMoments {
             count: weight,
             sum_a: F64::new(a.into_inner() * w),
             sum_b: F64::new(b.into_inner() * w),
-            co_moment: F64::new(0.0),
+            co_moment: F64::new(deviation_from_self(a) * deviation_from_self(b)),
         })
     }
 

@@ -3138,4 +3138,53 @@ public class IncrementalRegressionTests extends SqlIoTest {
                  4 | 1  | 2
                  5 | 1  | 2""");
     }
+
+    /** Infinities and NaN, which are not equal to their mean */
+    @Test
+    public void issue8658() {
+        // Validated on Postgres
+        String aggregates = """
+                CAST(VAR_POP(x) %1$s AS VARCHAR) AS vp, CAST(STDDEV_POP(x) %1$s AS VARCHAR) AS dp,
+                CAST(COVAR_POP(x, y) %1$s AS VARCHAR) AS cp, CAST(VAR_SAMP(x) %1$s AS VARCHAR) AS vs,
+                CAST(COVAR_SAMP(x, y) %1$s AS VARCHAR) AS cs, CAST(REGR_SXX(x, y) %1$s AS VARCHAR) AS xx,
+                CAST(REGR_SYY(x, y) %1$s AS VARCHAR) AS yy
+                """;
+        var ccs = this.getCCS("CREATE TABLE t (k INT, x DOUBLE, y DOUBLE);\n" +
+                "CREATE VIEW grouped AS SELECT k, " + aggregates.formatted("") + "FROM t GROUP BY k;\n" +
+                "CREATE VIEW windows AS SELECT k, " + aggregates.formatted("OVER (PARTITION BY k)") + "FROM t;")
+                .withStringTrim();
+        ccs.stepMultiView("""
+                INSERT INTO t VALUES (1, 'Infinity', '0'), (2, 'NaN', '0'), (3, 'Infinity', '0'), (3, 'Infinity', '0'),
+                (4, 'Infinity', '0'), (4, '3', '2'), (5, 'Infinity', '0'), (5, '-Infinity', '0'), (6, '3', '1'),
+                (6, '5', '1'), (7, '1', 'Infinity'), (8, 'NaN', '1'), (8, '2', '3');""", Map.of("grouped", """
+                 k | vp  | dp  | cp  | vs  | cs  | xx  | yy  | weight
+                -------------------------------------------------------
+                 1 | NaN | NaN | NaN |NULL |NULL | 0.0 | NaN | 1
+                 2 | NaN | NaN | NaN |NULL |NULL | 0.0 | NaN | 1
+                 3 | NaN | NaN | NaN | NaN | NaN | 0.0 | NaN | 1
+                 4 | NaN | NaN | NaN | NaN | NaN | 2.0 | NaN | 1
+                 5 | NaN | NaN | NaN | NaN | NaN | 0.0 | NaN | 1
+                 6 | 1.0 | 1.0 | 0.0 | 2.0 | 0.0 | 0.0 | 2.0 | 1
+                 7 | 0.0 | 0.0 | NaN |NULL |NULL | NaN | 0.0 | 1
+                 8 | NaN | NaN | NaN | NaN | NaN | 2.0 | NaN | 1""", "windows", """
+                 k | vp  | dp  | cp  | vs  | cs  | xx  | yy  | weight
+                -------------------------------------------------------
+                 1 | NaN | NaN | NaN |NULL |NULL | 0.0 | NaN | 1
+                 2 | NaN | NaN | NaN |NULL |NULL | 0.0 | NaN | 1
+                 3 | NaN | NaN | NaN | NaN | NaN | 0.0 | NaN | 2
+                 4 | NaN | NaN | NaN | NaN | NaN | 2.0 | NaN | 2
+                 5 | NaN | NaN | NaN | NaN | NaN | 0.0 | NaN | 2
+                 6 | 1.0 | 1.0 | 0.0 | 2.0 | 0.0 | 0.0 | 2.0 | 2
+                 7 | 0.0 | 0.0 | NaN |NULL |NULL | NaN | 0.0 | 1
+                 8 | NaN | NaN | NaN | NaN | NaN | 2.0 | NaN | 2"""));
+        ccs.stepMultiView("REMOVE FROM t VALUES (4, 'Infinity', '0');", Map.of("grouped", """
+                 k | vp  | dp  | cp  | vs  | cs  | xx  | yy  | weight
+                -------------------------------------------------------
+                 4 | NaN | NaN | NaN | NaN | NaN | 2.0 | NaN | -1
+                 4 | 0.0 | 0.0 | 0.0 |NULL |NULL | 0.0 | 0.0 | 1""", "windows", """
+                 k | vp  | dp  | cp  | vs  | cs  | xx  | yy  | weight
+                -------------------------------------------------------
+                 4 | NaN | NaN | NaN | NaN | NaN | 2.0 | NaN | -2
+                 4 | 0.0 | 0.0 | 0.0 |NULL |NULL | 0.0 | 0.0 | 1"""));
+    }
 }
