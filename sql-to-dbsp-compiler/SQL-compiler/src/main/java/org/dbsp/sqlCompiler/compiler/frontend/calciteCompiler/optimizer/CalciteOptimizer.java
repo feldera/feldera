@@ -406,7 +406,8 @@ public class CalciteOptimizer implements IWritesLogs {
                             CoreRules.PROJECT_FILTER_TRANSPOSE,
                             CoreRules.FILTER_CORRELATE,
                             CoreRules.PROJECT_REMOVE,
-                            CoreRules.CORRELATE_UNCOLLECT_MERGE);
+                            CoreRules.CORRELATE_UNCOLLECT_MERGE,
+                            CoreRules.CORRELATE_UNCOLLECT_OUTER);
                 }
                 return this.builder.build();
             }
