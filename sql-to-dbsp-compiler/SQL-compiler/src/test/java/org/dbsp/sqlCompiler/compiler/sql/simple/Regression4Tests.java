@@ -9,6 +9,25 @@ import java.util.List;
 import java.util.Map;
 
 public class Regression4Tests extends SqlIoTest {
+    /** A constant in GROUP BY or ORDER BY must be an integer */
+    @Test
+    public void issue8718() {
+        // Validated on Postgres, which also rejects these programs
+        String table = "CREATE TABLE orders (city VARCHAR, amount INT);\n";
+        this.statementsFailingInCompilation(table +
+                "CREATE VIEW v AS SELECT city, COUNT(*) FROM orders GROUP BY 1.5;",
+                "Constant 1.5 indicating a column number in GROUP BY is not an integer");
+        this.statementsFailingInCompilation(table +
+                "CREATE VIEW v AS SELECT city, amount, COUNT(*) FROM orders GROUP BY 1, 2.0;",
+                "Constant 2.0 indicating a column number in GROUP BY is not an integer");
+        this.statementsFailingInCompilation(table +
+                "CREATE VIEW v AS SELECT city, COUNT(*) FROM orders GROUP BY ROLLUP(1e0);",
+                "Constant 1E0 indicating a column number in GROUP BY is not an integer");
+        this.statementsFailingInCompilation(table +
+                "CREATE VIEW v AS SELECT * FROM (SELECT city, amount FROM orders ORDER BY 2.7 DESC LIMIT 1) AS x;",
+                "Constant 2.7 indicating a column number in ORDER BY is not an integer");
+    }
+
     /** LEFT JOIN UNNEST accepts an array that a function with a lambda computes */
     @Test
     public void issue8708() {
