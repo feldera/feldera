@@ -343,18 +343,20 @@ public class Simplify extends ExpressionTranslator {
                         LocalDate.parse(trimmed, dateFormatter); // executed for exception
                         result = new DBSPDateLiteral(lit.getNode(), type, new DateString(trimmed));
                     } catch (DateTimeParseException | IllegalArgumentException ex) {
-                        this.compiler.reportWarning(expression.getSourcePosition(), "Suspicious argument",
-                                "String " + Utilities.singleQuote(text) +
-                                        " cannot be interpreted as a DATE");
+                        if (!RuntimeDateStrings.isDate(trimmed))
+                            this.compiler.reportWarning(expression.getSourcePosition(), "Suspicious argument",
+                                    "String " + Utilities.singleQuote(text) +
+                                            " cannot be interpreted as a DATE");
                     }
                 } else if (type.is(DBSPTypeTime.class)) {
                     try {
                         TimeString ts = new TimeString(trimmed);
                         result = new DBSPTimeLiteral(lit.getNode(), type, ts);
                     } catch (DateTimeParseException | IllegalArgumentException ex) {
-                        this.compiler.reportWarning(expression.getSourcePosition(), "Not a TIME",
-                                " String " + Utilities.singleQuote(text) +
-                                        " cannot be interpreted as a time");
+                        if (!RuntimeDateStrings.isTime(trimmed))
+                            this.compiler.reportWarning(expression.getSourcePosition(), "Not a TIME",
+                                    " String " + Utilities.singleQuote(text) +
+                                            " cannot be interpreted as a time");
                     }
                 } else if (type.is(DBSPTypeTimestamp.class)
                         // The literal would truncate the digits after the 6th, which the runtime rounds
@@ -364,9 +366,10 @@ public class Simplify extends ExpressionTranslator {
                         new DateString(trimmed.substring(0, 10)); // requires a year from 0001 through 9999
                         result = new DBSPTimestampLiteral(lit.getNode(), type, ts);
                     } catch (DateTimeException | IllegalArgumentException ex) {
-                        this.compiler.reportWarning(expression.getSourcePosition(), "Not a TIMESTAMP",
-                                " String " + Utilities.singleQuote(text) +
-                                        " cannot be interpreted as a timestamp");
+                        if (!RuntimeDateStrings.isTimestamp(trimmed))
+                            this.compiler.reportWarning(expression.getSourcePosition(), "Not a TIMESTAMP",
+                                    " String " + Utilities.singleQuote(text) +
+                                            " cannot be interpreted as a timestamp");
                     }
                 } else if (type.is(DBSPTypeDecimal.class)) {
                     try {
