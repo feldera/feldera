@@ -1403,6 +1403,16 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                 DBSPCastExpression.CastType.SqlSafe : DBSPCastExpression.CastType.SqlUnsafe);
     }
 
+    /** The index in {@code rowType} of the field that {@code row[field]} selects.
+     * {@code field} is a name, in any case, or a position starting from 1. */
+    private static int rowFieldIndex(RelDataType rowType, RexLiteral field) {
+        if (SqlTypeUtil.isCharacter(field.getType())) {
+            String name = Objects.requireNonNull(field.getValueAs(String.class));
+            return Objects.requireNonNull(rowType.getField(name, false, false)).getIndex();
+        }
+        return Objects.requireNonNull(field.getValueAs(Integer.class)) - 1;
+    }
+
     @Override
     public DBSPExpression visitCall(RexCall call) {
         if (call.getOperator() instanceof SqlQuantifyOperator quantified) {
@@ -2427,17 +2437,8 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                     opcode = DBSPOpcode.VARIANT_INDEX;
                 } else if (collectionType.is(DBSPTypeTuple.class)) {
                     Utilities.enforce(name.equals("ITEM"));
-                    DBSPTypeTuple tuple = collectionType.to(DBSPTypeTuple.class);
-                    Utilities.enforce(index.is(DBSPStringLiteral.class));
-                    DBSPStringLiteral lit = index.to(DBSPStringLiteral.class);
-                    Utilities.enforce(lit.value != null);
-                    String fieldName = lit.value.toJavaString();
-                    Utilities.enforce(tuple.originalStruct != null);
-                    DBSPTypeStruct.Field field = tuple.originalStruct.getField(
-                            new ProgramIdentifier(fieldName));
-                    Utilities.enforce(field != null);
-                    int fieldIndex = field.index;
-                    return op0.field(fieldIndex).applyCloneIfNeeded();
+                    RexLiteral field = (RexLiteral) call.operands.get(1);
+                    return op0.field(rowFieldIndex(call.operands.get(0).getType(), field)).applyCloneIfNeeded();
                 } else {
                     switch (name) {
                         case "ITEM": break;
