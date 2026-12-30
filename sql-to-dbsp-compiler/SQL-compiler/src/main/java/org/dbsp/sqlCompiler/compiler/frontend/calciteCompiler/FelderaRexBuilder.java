@@ -9,8 +9,6 @@ import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.util.NlsString;
-import org.apache.calcite.util.TimeString;
-import org.apache.calcite.util.TimestampString;
 import org.dbsp.util.Utilities;
 
 /** A RexBuilder that builds expressions with Feldera's semantics where Calcite's
@@ -45,18 +43,10 @@ public class FelderaRexBuilder extends RexBuilder {
             NlsString string = literal.getValueAs(NlsString.class);
             return string != null && Utilities.fractionalDigits(string.getValue().trim()) > type.getPrecision();
         }
-        if (SqlTypeUtil.isCharacter(type)) {
-            // For a value with fractional seconds Calcite generates the significant digits,
-            // the runtime generates 9 digits for a TIME and 6 for a TIMESTAMP
-            if (from == SqlTypeName.TIME) {
-                TimeString time = literal.getValueAs(TimeString.class);
-                return time != null && Utilities.hasFraction(time.toString());
-            }
-            if (from == SqlTypeName.TIMESTAMP) {
-                TimestampString timestamp = literal.getValueAs(TimestampString.class);
-                return timestamp != null && Utilities.hasFraction(timestamp.toString());
-            }
-        }
+        if (SqlTypeUtil.isCharacter(type) && (from == SqlTypeName.TIME || from == SqlTypeName.TIMESTAMP))
+            // Calcite generates as many fractional digits as the precision of the type.  The runtime
+            // generates none for a whole second, or else 9 digits for a TIME and 6 for a TIMESTAMP
+            return !literal.isNull() && literal.getType().getPrecision() > 0;
         return false;
     }
 }

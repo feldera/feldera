@@ -1124,12 +1124,15 @@ public class CastTests extends SqlIoTest {
                 new FoldedCasts("VARCHAR", false,
                         List.of("'2000-01-01 00:00:00.1234567'", "'2000-01-01 00:00:00.9999996'"),
                         List.of("TIMESTAMP")),
-                // Calcite would generate the significant fractional digits, the runtime generates
-                // 6 digits for a TIMESTAMP and 9 digits for a TIME
+                // Calcite would generate as many fractional digits as the precision of the type, the
+                // runtime generates none for a whole second, or else 6 for a TIMESTAMP and 9 for a TIME
                 new FoldedCasts("TIMESTAMP", false,
-                        List.of("TIMESTAMP '2020-01-01 10:00:00.5'", "TIMESTAMP '2020-01-01 10:00:00'"),
+                        List.of("TIMESTAMP '2020-01-01 10:00:00.5'", "TIMESTAMP '2020-01-01 10:00:00'",
+                                "TIMESTAMP '2020-01-01 10:00:00.000'", "CAST('2020-01-01 10:00:00' AS TIMESTAMP)"),
                         List.of("VARCHAR")),
-                new FoldedCasts("TIME", false, List.of("TIME '10:20:30.5'"), List.of("VARCHAR"))));
+                new FoldedCasts("TIME", false,
+                        List.of("TIME '10:20:30.5'", "TIME '10:20:30.0'", "CAST('10:20:30' AS TIME)"),
+                        List.of("VARCHAR"))));
     }
 
     /** Compile a program that compares each folded cast in {@code casts} with the runtime
