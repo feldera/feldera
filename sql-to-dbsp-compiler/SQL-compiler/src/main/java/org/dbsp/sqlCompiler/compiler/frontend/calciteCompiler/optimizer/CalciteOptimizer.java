@@ -438,7 +438,10 @@ public class CalciteOptimizer implements IWritesLogs {
                 CoreRules.SORT_REMOVE_REDUNDANT,
                 CoreRules.SORT_REMOVE_CONSTANT_KEYS));
         this.addStep(new SimpleOptimizerStep("Simplify correlates", 0,
-                CoreRules.PROJECT_CORRELATE_TRANSPOSE,
+                // Rule is unsound: it can make a correlated subquery read another column
+                // (https://issues.apache.org/jira/browse/CALCITE-8123), and it can compute a window function
+                // before the join (https://github.com/feldera/feldera/issues/8695)
+                // CoreRules.PROJECT_CORRELATE_TRANSPOSE,
                 CoreRules.FILTER_CORRELATE));
         this.addStep(merge);
         this.addStep(new SimpleOptimizerStep("Right joins to left joins", 0,
@@ -453,7 +456,7 @@ public class CalciteOptimizer implements IWritesLogs {
                         new FilterJoinRule.JoinConditionPushRule(),
                         new FilterJoinRule.FilterIntoJoinRule(),
                         // CoreRules.JOIN_CONDITION_PUSH,
-                        // CoreRules.FILTER_INTO_JOIN, // replaced by the rule above
+                        // CoreRules.FILTER_INTO_JOIN, // replaced by the rules above
                         CoreRules.EXPAND_FILTER_DISJUNCTION_GLOBAL,
                         CoreRules.EXPAND_JOIN_DISJUNCTION_GLOBAL,
                         INNER_JOIN_EXPAND_OR_TO_UNION,

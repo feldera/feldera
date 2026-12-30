@@ -2269,33 +2269,41 @@ public class Regression3Tests extends SqlIoTest {
                 "Window bound must not be NULL");
     }
 
+    /** A scalar subquery with a nested correlated subquery in a GROUP BY query */
     @Test
     public void issue8463() {
-        // Fails because of CALCITE-8073.  On Postgres, with the rows
-        // (0, 1, 10), (0, 1, 20), (0, 2, 100), (0, 2, 200), both views contain (21, 1), (201, 1)
-        this.statementsFailingInCompilation("""
+        // Validated on Postgres
+        var ccs = this.getCCS("""
                 CREATE TABLE t (id INT, k INT, v INT);
-                CREATE VIEW v AS
+                CREATE VIEW positive AS
                 SELECT MAX(v) + 1 AS m,
                        (SELECT COUNT(*) FROM t AS t2
                         WHERE t2.k = t1.k
                           AND t2.v > (SELECT MIN(v) FROM t AS t3 WHERE t3.k = t1.k)) AS c
                 FROM t AS t1
                 GROUP BY k
-                HAVING c > 0;""",
-                "Not yet implemented: It looks like the compiler could not decorrelate this query.");
-        // The query has a CTE, so the compiler also tries to compile the CTE as a local view
-        this.statementsFailingInCompilation("""
-                CREATE TABLE t (id INT, k INT, v INT);
-                CREATE VIEW v AS
+                HAVING c > 0;
+                CREATE VIEW cte AS
                 WITH s AS (SELECT * FROM t)
                 SELECT MAX(v) + 1 AS m,
                        (SELECT COUNT(*) FROM s AS t2
                         WHERE t2.k = t1.k
                           AND t2.v > (SELECT MIN(v) FROM s AS t3 WHERE t3.k = t1.k)) AS c
                 FROM s AS t1
-                GROUP BY k;""",
-                "Not yet implemented: It looks like the compiler could not decorrelate this query.");
+                GROUP BY k;""");
+        ccs.stepMultiView("""
+                INSERT INTO t VALUES (0, 1, 10), (0, 1, 20), (0, 2, 100), (0, 2, 200),
+                                     (5, 3, 7), (6, NULL, 1), (6, NULL, 2);""", Map.of("positive", """
+                 m   | c | weight
+                ------------------
+                  21 | 1 | 1
+                 201 | 1 | 1""", "cte", """
+                 m   | c | weight
+                ------------------
+                  21 | 1 | 1
+                 201 | 1 | 1
+                   8 | 0 | 1
+                   3 | 0 | 1"""));
     }
 
     @Test
