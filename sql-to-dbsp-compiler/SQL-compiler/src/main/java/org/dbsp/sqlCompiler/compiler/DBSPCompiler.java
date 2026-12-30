@@ -668,6 +668,9 @@ public class DBSPCompiler implements IWritesLogs, ICompilerComponent, IErrorRepo
         if (this.options.languageOptions.cteViews)
             parts = this.sqlToRelCompiler.hoistCtes(node);
         if (parts == null) {
+            // The validator changes the statement that it validates
+            ParsedStatement copy = new ParsedStatement(
+                    CteToLocalViews.deepCopy(node.statement()), node.visible());
             try {
                 RelStatement fe = this.sqlToRelCompiler.compileCreateView(
                         node, lateness, this.sources, /* retry */ true);
@@ -676,13 +679,13 @@ public class DBSPCompiler implements IWritesLogs, ICompilerComponent, IErrorRepo
                 Logger.INSTANCE.belowLevel(this, 1)
                         .append("Could not decorrelate query; retrying with CTEs as local views")
                         .newline();
-                parts = this.sqlToRelCompiler.hoistCtes(node);
+                parts = this.sqlToRelCompiler.hoistCtes(copy);
             }
             if (parts == null) {
                 // The rewrite turned out not to apply; compile again without
                 // retry, so the real error surfaces.
                 RelStatement fe = this.sqlToRelCompiler.compileCreateView(
-                        node, lateness, this.sources, /* retry */ false);
+                        copy, lateness, this.sources, /* retry */ false);
                 return fe == null ? Linq.list() : Linq.list(fe);
             }
         }

@@ -138,7 +138,7 @@ public class CteToLocalViews {
         }
     }
 
-    static SqlNode deepCopy(SqlNode node) {
+    public static SqlNode deepCopy(SqlNode node) {
         SqlShuttle copier = new SqlShuttle() {
             @Override
             public SqlNode visit(SqlLiteral literal) {
