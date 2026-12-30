@@ -81,8 +81,7 @@ digits`.`digits[`e`[`+-`]digits]
 Alternatively, you can use an explicit cast:
 
 ```sql
-REAL '1.23'  -- string style
-1.23::REAL   -- PostgreSQL style
+1.23::REAL
 ```
 
 ## Differences from IEEE 754
