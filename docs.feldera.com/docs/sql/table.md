@@ -91,6 +91,12 @@ smaller time units), because "long" SQL interval values are not
 constant values (e.g., the duration of a month is not a constant).
 `slide` and `size` must be positive.
 
+A window starts at each multiple of `slide`, counted from `1970-01-01
+00:00:00` plus `offset`.  A row belongs to all the windows with
+`window_start <= timecol < window_end`.  If `slide` is longer than
+`size` there are gaps between the windows; a row in a gap produces no
+rows in the result.
+
 Here is an example:
 
 ```sql
@@ -112,7 +118,9 @@ SELECT * FROM TABLE(
 ```
 
 applies hopping with 5-minute interval size on rows from table
-`orders` and shifting every 2 minutes.
+`orders` and shifting every 2 minutes.  A row with a `rowtime` of
+`2024-05-01 00:10:00` belongs to the windows that start at `00:06:00`,
+`00:08:00`, and `00:10:00`.
 
 The result is a table that has all the columns of the `orders` table,
 and in addition the following columns, defined by the `HOP`

@@ -139,7 +139,7 @@ public abstract class MonotoneFunction {
             new FirstArgumentMonotoneFunction("(round|truncate|trunc)_(d|f)#_i32", NEVER_FAILS),
             new FirstArgumentMonotoneFunction(
                     "tumble_(Timestamp|TimestampTz)#_ShortInterval(_Time|_ShortInterval)?", FAILS),
-            new FirstArgumentMonotoneFunction("hop_start_timestamp", NEVER_FAILS),
+            new FirstArgumentMonotoneFunction("hop_first_window_timestamp", NEVER_FAILS),
             new DateDiffMonotoneFunction("datediff_(day|hour|week|month|quarter|year)_Date_Date#"));
 
     /** The function called {@code name}, or Java null if it is never monotone. */

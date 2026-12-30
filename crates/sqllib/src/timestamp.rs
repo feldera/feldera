@@ -2586,9 +2586,9 @@ some_polymorphic_function3!(
     TimestampTz
 );
 
-// Start of first interval which contains ts, in microseconds
-#[doc(hidden)]
-pub fn hop_start(
+// Start of the first hop window that ends after ts, in microseconds.
+// The windows start at all the multiples of `period` from `start`.
+fn hop_first_window(
     ts: Timestamp,
     period: ShortInterval,
     size: ShortInterval,
@@ -2598,14 +2598,16 @@ pub fn hop_start(
     let size_us = size.microseconds();
     let period_us = period.microseconds();
     let start_us = start.microseconds();
-    ts_us - (ts_us - start_us).rem_euclid(period_us) + period_us - size_us
+    // A window that starts at or before ts - size ends at or before ts
+    let before = ts_us - size_us;
+    before - (before - start_us).rem_euclid(period_us) + period_us
 }
 
 // Helper function used by the monotonicity analysis for hop table functions.
 // The result is a lower bound for garbage collection, which may be below the
 // legal range of Timestamps, so it is not checked.
 #[doc(hidden)]
-pub fn hop_start_timestamp<T>(
+pub fn hop_first_window_timestamp<T>(
     ts: T,
     period: ShortInterval,
     size: ShortInterval,
@@ -2614,35 +2616,35 @@ pub fn hop_start_timestamp<T>(
 where
     T: Into<Timestamp> + From<Timestamp>,
 {
-    Timestamp::from_microseconds(hop_start(ts.into(), period, size, start)).into()
+    Timestamp::from_microseconds(hop_first_window(ts.into(), period, size, start)).into()
 }
 
 #[doc(hidden)]
-pub fn hop_Timestamp_ShortInterval_ShortInterval_ShortInterval(
+pub fn hop_windows_Timestamp_ShortInterval_ShortInterval_ShortInterval(
     ts: Timestamp,
     period: ShortInterval,
     size: ShortInterval,
     start: ShortInterval,
 ) -> Array<Timestamp> {
     let mut result = Vec::<Timestamp>::new();
-    let round = hop_start(ts, period, size, start);
-    let mut add = 0;
-    while add < size.microseconds() {
-        let window = Timestamp::from_microseconds(round + add);
-        result.push(legal_timestamp_rounding(ts, "HOP window", window));
-        add += period.microseconds();
+    let mut window = hop_first_window(ts, period, size, start);
+    // No window contains ts when it is in a gap between windows; then the first window starts after ts
+    while window <= ts.microseconds() {
+        let start = Timestamp::from_microseconds(window);
+        result.push(legal_timestamp_rounding(ts, "HOP window", start));
+        window += period.microseconds();
     }
     result.into()
 }
 
 #[doc(hidden)]
-pub fn hop_TimestampTz_ShortInterval_ShortInterval_ShortInterval(
+pub fn hop_windows_TimestampTz_ShortInterval_ShortInterval_ShortInterval(
     ts: TimestampTz,
     period: ShortInterval,
     size: ShortInterval,
     start: ShortInterval,
 ) -> Array<TimestampTz> {
-    hop_Timestamp_ShortInterval_ShortInterval_ShortInterval(ts.into(), period, size, start)
+    hop_windows_Timestamp_ShortInterval_ShortInterval_ShortInterval(ts.into(), period, size, start)
         .deref()
         .iter()
         .map(|t: &Timestamp| (*t).into())
@@ -2651,7 +2653,7 @@ pub fn hop_TimestampTz_ShortInterval_ShortInterval_ShortInterval(
 }
 
 #[doc(hidden)]
-pub fn hop_TimestampN_ShortInterval_ShortInterval_ShortInterval(
+pub fn hop_windows_TimestampN_ShortInterval_ShortInterval_ShortInterval(
     ts: Option<Timestamp>,
     period: ShortInterval,
     size: ShortInterval,
@@ -2660,13 +2662,13 @@ pub fn hop_TimestampN_ShortInterval_ShortInterval_ShortInterval(
     match ts {
         None => Vec::new().into(),
         Some(ts) => {
-            hop_Timestamp_ShortInterval_ShortInterval_ShortInterval(ts, period, size, start)
+            hop_windows_Timestamp_ShortInterval_ShortInterval_ShortInterval(ts, period, size, start)
         }
     }
 }
 
 #[doc(hidden)]
-pub fn hop_TimestampTzN_ShortInterval_ShortInterval_ShortInterval(
+pub fn hop_windows_TimestampTzN_ShortInterval_ShortInterval_ShortInterval(
     ts: Option<TimestampTz>,
     period: ShortInterval,
     size: ShortInterval,
@@ -2674,9 +2676,9 @@ pub fn hop_TimestampTzN_ShortInterval_ShortInterval_ShortInterval(
 ) -> Array<TimestampTz> {
     match ts {
         None => Vec::new().into(),
-        Some(ts) => {
-            hop_TimestampTz_ShortInterval_ShortInterval_ShortInterval(ts, period, size, start)
-        }
+        Some(ts) => hop_windows_TimestampTz_ShortInterval_ShortInterval_ShortInterval(
+            ts, period, size, start,
+        ),
     }
 }
 
@@ -5339,7 +5341,7 @@ mod test {
     #[test]
     fn window_starts_at_the_edges() {
         use super::{
-            hop_Timestamp_ShortInterval_ShortInterval_ShortInterval as hop,
+            hop_windows_Timestamp_ShortInterval_ShortInterval_ShortInterval as hop,
             tumble_Timestamp_ShortInterval as tumble,
         };
 
@@ -5360,6 +5362,35 @@ mod test {
             hop(timestamp("0001-01-10 12:00:00"), hour, two_days, zero).len(),
             48
         );
+    }
+
+    #[test]
+    fn hop_windows_contain_the_timestamp() {
+        use super::{
+            hop_first_window_timestamp as first_window,
+            hop_windows_Timestamp_ShortInterval_ShortInterval_ShortInterval as hop,
+        };
+
+        let timestamp = Timestamp::from_microseconds;
+        let interval = ShortInterval::from_microseconds;
+        for (period, size, start) in [(2, 5, 0), (2, 5, 1), (5, 7, -8), (2, 4, 0), (5, 2, 0)] {
+            let (p, s, o) = (interval(period), interval(size), interval(start));
+            let windows = |ts| -> Vec<i64> {
+                let starts = hop(timestamp(ts), p, s, o);
+                starts.iter().map(|w| w.microseconds()).collect()
+            };
+            for ts in -20..20 {
+                let expected: Vec<i64> = (-20..20)
+                    .map(|k| start + k * period)
+                    .filter(|w| *w <= ts && ts < w + size)
+                    .collect();
+                assert_eq!(windows(ts), expected);
+
+                // Garbage collection keeps the windows of ts and of later timestamps
+                let bound = first_window(timestamp(ts), p, s, o).microseconds();
+                assert!((ts..20).flat_map(windows).all(|w| bound <= w));
+            }
+        }
     }
 
     #[test]

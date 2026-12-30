@@ -62,7 +62,7 @@ public class ExpandHop extends CircuitCloneVisitor {
         hopArguments.add(start);
         DBSPType hopType = type.tupFields[nextIndex];
         DBSPType resultType = new DBSPTypeArray(hopType, false);
-        StringBuilder functionName = new StringBuilder("hop");
+        StringBuilder functionName = new StringBuilder("hop_windows");
         DBSPExpression[] operands = hopArguments.toArray(new DBSPExpression[0]);
         for (DBSPExpression op: hopArguments) {
             DBSPType t = op.getType();
