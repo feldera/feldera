@@ -92,6 +92,11 @@ public class FelderaRexExecutor extends RexExecutorImpl {
         // TODO: remove this check when https://issues.apache.org/jira/browse/CALCITE-8122 is fixed
         if (operator == SqlStdOperatorTable.LIKE)
             return true;
+        // MySQL skips the NULL arguments of this function, but Calcite adds a separator at the end
+        // if the last argument is NULL
+        // TODO: remove this check when https://issues.apache.org/jira/browse/CALCITE-8124 is fixed
+        if (operator == SqlLibraryOperators.CONCAT_WS)
+            return true;
         // Calcite ignores the case only for ASCII letters, and Feldera for all letters:
         // e.g., Calcite evaluates 'É' ILIKE 'é' to FALSE, and Feldera to TRUE
         if (operator == SqlLibraryOperators.ILIKE)
