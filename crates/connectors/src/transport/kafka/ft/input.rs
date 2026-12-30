@@ -629,20 +629,34 @@ impl KafkaFtInputReaderInner {
                 }
             },
         };
-        let next_offsets = initial_offsets
-            .iter()
-            .map(|o| match o {
-                Offset::Offset(offset) => *offset,
-                _ => 0,
-            })
-            .collect::<Vec<_>>();
-
-        let mut assignment = TopicPartitionList::new();
-
         let partitions = config
             .partitions
             .clone()
             .unwrap_or((0..initial_offsets.len() as i32).collect());
+
+        // A checkpoint taken before a partition's first message records its
+        // `next_offset`, so a symbolic offset needs the real one.  Not 0: a
+        // resume rejects an offset below the partition's start.
+        let next_offsets = initial_offsets
+            .iter()
+            .zip(&partitions)
+            .map(|(offset, &partition)| {
+                let watermarks = || {
+                    self.fetch_watermarks_while_starting(&config, partition, start_deadline)
+                        .map_err(|e| {
+                            anyhow!("error fetching watermarks for partition '{partition}': {e}")
+                        })
+                };
+                Ok(match offset {
+                    Offset::Offset(offset) => *offset,
+                    Offset::Beginning => watermarks()?.0,
+                    Offset::End => watermarks()?.1,
+                    _ => 0,
+                })
+            })
+            .collect::<AnyResult<Vec<_>>>()?;
+
+        let mut assignment = TopicPartitionList::new();
 
         for (partition, offset) in partitions.iter().zip(initial_offsets) {
             assignment
