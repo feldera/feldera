@@ -62,6 +62,10 @@ Source edition can be found on github.
   cannot depend on `NOW()`, like for `TUMBLE` and `HOP`.  Any other size is an
   error.
 
+- Behavior change (SQL): a `CAST` to `TIMESTAMP` of a constant string that is
+  not a valid timestamp, such as `'2025-02-30 10:00:00'`, is a runtime error,
+  like the same `CAST` of a column.  The result was another timestamp.
+
 - Behavior change (SQL): a window frame with `EXCLUDE` is an error for all
   window functions. `FIRST_VALUE`, `LAST_VALUE`, and aggregates over a whole
   partition ignored the clause. `EXCLUDE NO OTHERS`, the default, is accepted.

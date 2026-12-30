@@ -24,7 +24,6 @@
 package org.dbsp.sqlCompiler.ir.expression.literal;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import org.apache.calcite.avatica.util.DateTimeUtils;
 import org.apache.calcite.util.TimestampString;
 import org.dbsp.sqlCompiler.compiler.backend.JsonDecoder;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
@@ -39,7 +38,9 @@ import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.Objects;
 
@@ -47,15 +48,15 @@ public final class DBSPTimestampLiteral extends DBSPLiteral {
     /** Microseconds since 1970-01-01 */
     @Nullable public final Long value;
 
-    /** Returns the number of microseconds since the epoch. */
+    /** Returns the number of microseconds since the epoch.  Throws DateTimeException if a field is out of range. */
     static long getMicrosSinceEpoch(TimestampString ts) {
         var v = ts.toString();
         final int year = Integer.parseInt(v.substring(0, 4));
         final int month = Integer.parseInt(v.substring(5, 7));
         final int day = Integer.parseInt(v.substring(8, 10));
-        final long h = Long.parseLong(v.substring(11, 13));
-        final long m = Long.parseLong(v.substring(14, 16));
-        final long s = Long.parseLong(v.substring(17, 19));
+        final int h = Integer.parseInt(v.substring(11, 13));
+        final int m = Integer.parseInt(v.substring(14, 16));
+        final int s = Integer.parseInt(v.substring(17, 19));
         long micros = 0;
         if (v.length() >= 20) {
             // "1999-12-31 12:34:56" has 19 characters
@@ -66,12 +67,8 @@ public final class DBSPTimestampLiteral extends DBSPLiteral {
             for (int i = v.length(); i < 26; i++)
                 micros *= 10;
         }
-        final int d = DateTimeUtils.ymdToUnixDate(year, month, day);
-        return (d * DateTimeUtils.MILLIS_PER_DAY
-                + h * DateTimeUtils.MILLIS_PER_HOUR
-                + m * DateTimeUtils.MILLIS_PER_MINUTE
-                + s * DateTimeUtils.MILLIS_PER_SECOND) * 1000
-                + micros;
+        final long seconds = LocalDateTime.of(year, month, day, h, m, s).toEpochSecond(ZoneOffset.UTC);
+        return seconds * 1_000_000 + micros;
     }
 
     DBSPTimestampLiteral(CalciteObject node, DBSPType type, @Nullable Long value) {

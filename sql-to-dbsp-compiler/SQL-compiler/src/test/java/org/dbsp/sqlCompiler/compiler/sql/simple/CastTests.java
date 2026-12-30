@@ -1253,4 +1253,48 @@ public class CastTests extends SqlIoTest {
                     CAST with a FORMAT is not supported.
                     See https://docs.feldera.com/sql/unsupported-operations#cast-with-format""");
     }
+
+    /** A constant string with a field out of range is not a TIMESTAMP, like the same string in a column.
+     * The first four results are validated on DuckDB; the last two follow datetime.md. */
+    @Test
+    public void issue8665() {
+        this.qst("""
+                SELECT SAFE_CAST('2025-02-' || '30 10:00:00' AS TIMESTAMP);
+                 r
+                ---
+                NULL
+                (1 row)
+
+                SELECT SAFE_CAST('2025-13-' || '01 10:00:00' AS TIMESTAMP);
+                 r
+                ---
+                NULL
+                (1 row)
+
+                SELECT SAFE_CAST('2025-02-' || '28 10:60:00' AS TIMESTAMP);
+                 r
+                ---
+                NULL
+                (1 row)
+
+                SELECT SAFE_CAST('2024-02-' || '29 10:00:00.5' AS TIMESTAMP);
+                 r
+                ---
+                 2024-02-29 10:00:00.5
+                (1 row)
+
+                SELECT SAFE_CAST('0000-01-' || '01 00:00:00' AS TIMESTAMP);
+                 r
+                ---
+                NULL
+                (1 row)
+
+                SELECT SAFE_CAST('2025-02-' || '28 10:00:60' AS TIMESTAMP);
+                 r
+                ---
+                 2025-02-28 10:00:59.999999
+                (1 row)""");
+        this.runtimeConstantFail("SELECT CAST('2025-02-30 10:00:00' AS TIMESTAMP)",
+                "Failed to parse '2025-02-30 10:00:00' as a TIMESTAMP");
+    }
 }
