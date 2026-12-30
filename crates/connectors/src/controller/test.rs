@@ -11953,6 +11953,347 @@ fn check_output_error_during_checkpoint(
     controller.stop().unwrap();
 }
 
+/// An output error in the initial snapshot of a connector fails the pipeline,
+/// and no checkpoint covers the snapshot that the connector lost.
+#[engine_test(requires(Storage, Checkpoints, StaticStorageLayout))]
+pub fn failed_snapshot_blocks_checkpoint(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let tempdir = TempDir::new().unwrap();
+    let storage_dir = tempdir.path().join("storage");
+    create_dir(&storage_dir).unwrap();
+    let input_path = tempdir.path().join("input.csv");
+    File::create_new(&input_path).unwrap();
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 4,
+        "storage_config": { "path": storage_dir },
+        "storage": true,
+        "clock_resolution_usecs": null,
+        "fail_on_output_error": true,
+        "inputs": {
+            "test_input1": {
+                "stream": "test_input1",
+                "transport": {
+                    "name": "file_input",
+                    "config": { "path": input_path.display().to_string(), "follow": true },
+                },
+                "format": { "name": "csv" },
+            },
+        },
+        "outputs": {},
+    }))
+    .unwrap();
+    append_input(&input_path, 0..HELD_RECORDS);
+    let controller = engine
+        .controller(&identity(&[Some("output")]), &config, Box::new(|_, _| ()))
+        .unwrap();
+    controller.start();
+    wait_for_processed_records(&controller, HELD_RECORDS);
+    wait_for_earlier_commands(&controller);
+
+    let blocked = Arc::new(AtomicBool::new(false));
+    let hold = Arc::new(AtomicBool::new(true));
+    let endpoint_config: OutputEndpointConfig = serde_json::from_value(json!({
+        "stream": "test_output1",
+        "transport": { "name": "null_output" },
+        "format": { "name": "csv", "config": {} },
+        "send_snapshot": true,
+    }))
+    .unwrap();
+    controller
+        .add_output_endpoint(
+            "test_output1",
+            &endpoint_config,
+            Box::new(FailingOutputEndpoint::new(&blocked, &hold)),
+            None,
+        )
+        .unwrap();
+    wait(|| blocked.load(Ordering::Acquire), default_timeout_ms()).unwrap();
+
+    // The snapshot is still in flight, so the checkpoint has to wait for it.
+    let (sender, receiver) = oneshot::channel();
+    controller.start_checkpoint(Box::new(move |result| sender.send(result).unwrap()));
+    wait(|| checkpoint_dir_exists(&storage_dir), default_timeout_ms()).unwrap();
+    sleep(Duration::from_secs(1));
+    hold.store(false, Ordering::Release);
+    let result = receiver.blocking_recv().unwrap();
+    assert!(
+        result.is_err(),
+        "a checkpoint that covers the lost snapshot was published"
+    );
+    controller.stop().unwrap();
+}
+
+/// The configuration of the restart tests: `test_output1` writes to
+/// `output1`, and any output error fails the pipeline.
+fn lost_output_config(dir: &Path, model: &str) -> PipelineConfig {
+    let mut config = output_pause_config(
+        &dir.join("input.csv"),
+        &dir.join("output1.csv"),
+        &dir.join("output2.csv"),
+        &dir.join("storage"),
+        false,
+    );
+    config.global.fault_tolerance =
+        serde_json::from_value(json!({ "model": model, "checkpoint_interval": null })).unwrap();
+    config.global.fail_on_output_error = true;
+    // Without a program IR, a restart treats every connector as modified.
+    config.program_ir = Some(Arc::new(feldera_types::config::ProgramIr {
+        mir: Default::default(),
+        program_schema: json!({ "inputs": [], "outputs": [] }),
+        circuit_ir: None,
+        udf_library: None,
+    }));
+    config
+}
+
+/// Replaces `path` by a named pipe and returns a thread that opens its read
+/// end.  A write fails once the read end is closed.
+fn broken_file(path: &Path) -> std::thread::JoinHandle<File> {
+    let _ = std::fs::remove_file(path);
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let path = path.to_path_buf();
+    std::thread::spawn(move || File::open(path).unwrap())
+}
+
+type ReportedErrors = Arc<Mutex<Vec<Arc<ControllerError>>>>;
+
+fn start_lost_output_controller(
+    engine: &dyn PipelineTestEngine,
+    config: &PipelineConfig,
+) -> (Controller, ReportedErrors) {
+    start_lost_output_controller_with(engine, config, "output", ControllerOptions::default())
+}
+
+/// Like [`start_lost_output_controller`], with the program's persistent id
+/// for the output and the controller's options.
+fn start_lost_output_controller_with(
+    engine: &dyn PipelineTestEngine,
+    config: &PipelineConfig,
+    output_id: &str,
+    options: ControllerOptions,
+) -> (Controller, ReportedErrors) {
+    // A stopped controller can hold the storage lock for a moment, which does not
+    // matter to the new process of a real restart.
+    let storage = &config.storage_config.as_ref().unwrap().path;
+    let _ = std::fs::remove_file(Path::new(storage).join("feldera.pidlock"));
+    let errors = ReportedErrors::default();
+    // The server stops the controller from inside the error callback.
+    let started = Arc::new(Mutex::new(None::<Controller>));
+    let controller = engine
+        .controller_with_options(
+            &identity(&[Some(output_id)]),
+            config,
+            options,
+            Box::new({
+                let errors = errors.clone();
+                let started = started.clone();
+                move |e, _| {
+                    let failed = matches!(&*e, ControllerError::OutputEndpointFailure { .. });
+                    errors.lock().unwrap().push(e);
+                    if failed && let Some(controller) = started.lock().unwrap().take() {
+                        controller.initiate_stop();
+                    }
+                }
+            }),
+        )
+        .unwrap();
+    *started.lock().unwrap() = Some(controller.clone());
+    controller.start();
+    wait(|| !controller.is_replaying(), 10_000).unwrap();
+    (controller, errors)
+}
+
+/// A restart after a failure writes the lost output again.
+fn check_restart_writes_lost_output(engine: &dyn PipelineTestEngine, model: &str) {
+    init_test_logger();
+    let tempdir = TempDir::new().unwrap();
+    let dir = tempdir.path();
+    create_dir(dir.join("storage")).unwrap();
+    let input = dir.join("input.csv");
+    let output1 = dir.join("output1.csv");
+    File::create_new(&input).unwrap();
+    let config = lost_output_config(dir, model);
+
+    append_input(&input, 0..100);
+    let (controller, errors) = start_lost_output_controller(engine, &config);
+    wait_for_records(&controller, &[100, 100]);
+    controller.checkpoint().unwrap();
+    controller.stop().unwrap();
+    assert!(errors.lock().unwrap().is_empty());
+
+    // The destination breaks, and the connector loses 100..200.
+    let reader = broken_file(&output1);
+    let (controller, errors) = start_lost_output_controller(engine, &config);
+    drop(reader.join().unwrap());
+    append_input(&input, 100..200);
+    wait(|| !errors.lock().unwrap().is_empty(), default_timeout_ms()).unwrap();
+    assert!(matches!(
+        &*errors.lock().unwrap()[0],
+        ControllerError::OutputEndpointFailure { .. }
+    ));
+    let _ = controller
+        .checkpoint()
+        .map(|c| panic!("published {}", c.processed_records));
+    controller.stop().unwrap();
+
+    // The destination works again.
+    std::fs::remove_file(&output1).unwrap();
+    let (controller, errors) = start_lost_output_controller(engine, &config);
+    wait(
+        || std::fs::read_to_string(&output1).unwrap().lines().count() >= 100,
+        default_timeout_ms(),
+    )
+    .expect("the restart did not write the lost output again");
+    controller.stop().unwrap();
+    assert!(errors.lock().unwrap().is_empty());
+    check_file_contents(&output1, 100..200);
+}
+
+#[engine_test(requires(Storage, FaultTolerance))]
+pub fn restart_writes_lost_output_exactly_once(engine: &dyn PipelineTestEngine) {
+    check_restart_writes_lost_output(engine, "exactly_once");
+}
+
+#[engine_test(requires(Storage, FaultTolerance))]
+pub fn restart_writes_lost_output_at_least_once(engine: &dyn PipelineTestEngine) {
+    check_restart_writes_lost_output(engine, "at_least_once");
+}
+
+/// A restart after a failure sends a lost initial snapshot again.
+#[engine_test(requires(Storage, FaultTolerance))]
+pub fn restart_writes_lost_snapshot(engine: &dyn PipelineTestEngine) {
+    const ROWS: usize = 20_000;
+    init_test_logger();
+    let tempdir = TempDir::new().unwrap();
+    let dir = tempdir.path();
+    create_dir(dir.join("storage")).unwrap();
+    let input = dir.join("input.csv");
+    let output1 = dir.join("output1.csv");
+    File::create_new(&input).unwrap();
+    let mut config = lost_output_config(dir, "at_least_once");
+
+    append_input(&input, 0..ROWS);
+    let (controller, _) = start_lost_output_controller(engine, &config);
+    wait_for_records(&controller, &[ROWS, ROWS]);
+    controller.checkpoint().unwrap();
+    controller.stop().unwrap();
+
+    // The user asks for a snapshot.  Its write blocks, because the snapshot
+    // is larger than the buffer of the named pipe.
+    config
+        .outputs
+        .get_mut("test_output1")
+        .unwrap()
+        .connector_config
+        .send_snapshot = true;
+    let reader = broken_file(&output1);
+    let (controller, errors) = start_lost_output_controller(engine, &config);
+    let reader = reader.join().unwrap();
+    sleep(Duration::from_secs(2));
+    let (sender, receiver) = oneshot::channel();
+    controller.start_checkpoint(Box::new(move |result| sender.send(result).unwrap()));
+    sleep(Duration::from_secs(3));
+    assert!(errors.lock().unwrap().is_empty());
+    drop(reader);
+    wait(|| !errors.lock().unwrap().is_empty(), default_timeout_ms()).unwrap();
+    assert!(
+        receiver.blocking_recv().unwrap().is_err(),
+        "a checkpoint that covers the lost snapshot was published"
+    );
+    controller.stop().unwrap();
+
+    std::fs::remove_file(&output1).unwrap();
+    let (controller, _) = start_lost_output_controller(engine, &config);
+    let result = wait(
+        || std::fs::read_to_string(&output1).unwrap().lines().count() >= ROWS,
+        15_000,
+    );
+    controller.stop().unwrap();
+    result.expect("the restart did not send the lost snapshot again");
+}
+
+/// A restart after a failure sends a lost bootstrap re-emission again.
+///
+/// A changed program makes the bootstrap write the whole view again.  A
+/// checkpoint that covers no new input must wait for that output, or a restart
+/// from the checkpoint does not bootstrap again and the output is lost.
+#[engine_test(requires(Storage, FaultTolerance, Bootstrap))]
+pub fn restart_writes_lost_bootstrap_output(engine: &dyn PipelineTestEngine) {
+    const ROWS: usize = 20_000;
+    init_test_logger();
+    let tempdir = TempDir::new().unwrap();
+    let dir = tempdir.path();
+    create_dir(dir.join("storage")).unwrap();
+    let input = dir.join("input.csv");
+    let output1 = dir.join("output1.csv");
+    File::create_new(&input).unwrap();
+    // The program IR names the view's persistent id, so that the controller
+    // sees the same change as the circuit.
+    let config = |view: &str| {
+        let mut config = lost_output_config(dir, "at_least_once");
+        config.program_ir = Some(Arc::new(crate::server::test_http_helpers::test_program_ir(
+            view,
+        )));
+        config
+    };
+    let keep_program_diff = || ControllerOptions {
+        keep_program_diff: true,
+        ..ControllerOptions::default()
+    };
+
+    append_input(&input, 0..ROWS);
+    let (controller, _) =
+        start_lost_output_controller_with(engine, &config("v0"), "v0", keep_program_diff());
+    wait_for_records(&controller, &[ROWS, ROWS]);
+    controller.checkpoint().unwrap();
+    controller.stop().unwrap();
+
+    // The program changes, so the bootstrap writes the view again.  Its write
+    // blocks, because the output is larger than the buffer of the named pipe.
+    let reader = broken_file(&output1);
+    let (controller, errors) =
+        start_lost_output_controller_with(engine, &config("v1"), "v1", keep_program_diff());
+    let reader = reader.join().unwrap();
+    wait(
+        || !controller.status().bootstrap_in_progress(),
+        default_timeout_ms(),
+    )
+    .unwrap();
+    sleep(Duration::from_secs(2));
+    let (sender, receiver) = oneshot::channel();
+    controller.start_checkpoint(Box::new(move |result| sender.send(result).unwrap()));
+    sleep(Duration::from_secs(3));
+    assert!(errors.lock().unwrap().is_empty());
+    drop(reader);
+    wait(|| !errors.lock().unwrap().is_empty(), default_timeout_ms()).unwrap();
+    assert!(
+        receiver.blocking_recv().unwrap().is_err(),
+        "a checkpoint that covers the lost re-emission was published"
+    );
+    controller.stop().unwrap();
+
+    std::fs::remove_file(&output1).unwrap();
+    let (controller, _) =
+        start_lost_output_controller_with(engine, &config("v1"), "v1", keep_program_diff());
+    let result = wait(
+        || {
+            std::fs::read_to_string(&output1)
+                .map(|text| text.lines().count() >= ROWS)
+                .unwrap_or(false)
+        },
+        15_000,
+    );
+    controller.stop().unwrap();
+    result.expect("the restart did not write the lost re-emission again");
+}
+
 /// By default, an output error does not fail the pipeline.
 #[engine_test(requires(Storage, Checkpoints, StaticStorageLayout))]
 pub fn output_error_does_not_fail_pipeline_by_default(engine: &dyn PipelineTestEngine) {

@@ -19,6 +19,15 @@ Source edition can be found on github.
   restart writes the lost output again.  The default is off, so nothing
   changes for existing pipelines.
 
+- Checkpoints: a checkpoint now waits until each output connector has
+  written an initial snapshot (`send_snapshot`) or a bootstrap re-emission
+  that the checkpoint covers.  Before, a checkpoint did not wait for that
+  output if the pipeline had read no new input since the connector
+  started.  If the pipeline then stopped before the connector wrote it, a
+  restart from the checkpoint did not send it again, and the output was
+  lost.  A checkpoint can now take longer while a connector writes a large
+  snapshot or re-emission.
+
 - Incompatible change (REST API, HTTP input connector): the pipeline now
   refuses an `/ingress` request when input to the table stays on hold for
   about 20 seconds and the pipeline accepted no data from the request.

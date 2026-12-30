@@ -1392,6 +1392,22 @@ impl ControllerStatus {
             .load(Ordering::Acquire)
     }
 
+    /// The number of input records whose output every current output endpoint
+    /// has transmitted, for a checkpoint to wait on.
+    ///
+    /// This is [`Self::num_total_completed_records`], lowered to the progress
+    /// of each output endpoint.  That count never goes down, but an endpoint
+    /// that still owes an initial snapshot or a bootstrap re-emission starts
+    /// at zero (see [`Self::add_output`]).  Without this, a checkpoint that
+    /// covers no new input does not wait for that output, and a restart from
+    /// the checkpoint does not send it again.
+    pub fn num_checkpoint_completed_records(&self) -> u64 {
+        self.output_status()
+            .values()
+            .map(|endpoint| endpoint.num_total_processed_input_records())
+            .fold(self.num_total_completed_records(), u64::min)
+    }
+
     /// Get information about outstanding output records at each output endpoint.
     ///
     /// Returns a map of output endpoint names to the number of queued records, queued batches, and buffered records.

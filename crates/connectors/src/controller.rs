@@ -13577,7 +13577,7 @@ impl CheckpointThread {
             // Read the token before the count, so that output that an endpoint
             // counted before the stop does not cancel the checkpoint.
             let stopped = shutdown.is_cancelled();
-            let completed = status.num_total_completed_records();
+            let completed = status.num_checkpoint_completed_records();
             if completed >= threshold {
                 if long_wait.elapsed() > Duration::from_secs(10) {
                     info!(
