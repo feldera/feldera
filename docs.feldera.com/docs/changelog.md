@@ -10,6 +10,21 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Incompatible change (SQL): a cast of a string, or of a `VARIANT` that
+  holds a string, to `DECIMAL` now rounds correctly when the string has more
+  than 38 significant digits
+  ([#8550](https://github.com/feldera/feldera/issues/8550)).  The extra
+  digits were ignored before:
+  `CAST('20000000000000000000000000000000000000.6' AS DECIMAL(38, 0))`
+  gave `20000000000000000000000000000000000000` and now gives
+  `20000000000000000000000000000000000001`.  A value that rounds out of
+  range is now an error, or `NULL` with `SAFE_CAST`.  A pipeline that
+  resumes from a checkpoint of an older version keeps the old values, and a
+  later delete or update of such a row leaves wrong rows in its views or
+  stops the pipeline.  If your program casts such strings, clear the storage
+  of the pipeline when you move it to this version, and clear the tables
+  that its output connectors write.
+
 - Incompatible change (REST API, HTTP input connector): the pipeline now
   refuses an `/ingress` request when input to the table stays on hold for
   about 20 seconds and the pipeline accepted no data from the request.

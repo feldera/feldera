@@ -154,10 +154,46 @@ fn display_decimal(value: i128, s: usize, f: &mut std::fmt::Formatter) -> std::f
     f.pad_integral(value >= 0, "", unsafe { str::from_utf8_unchecked(&buf) })
 }
 
-/// Parses decimal string `s` into `(sig,exp)`, representing `sig * 10**exp`.
+/// The digits that [parse_decimal] dropped because they did not fit in `i128`,
+/// relative to one unit in the last digit that it kept.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Dropped {
+    /// No digits dropped, or all of them were zero.
+    Zero,
+
+    /// More than zero and less than 1/2.
+    BelowHalf,
+
+    /// Exactly 1/2.
+    Half,
+
+    /// More than 1/2.
+    AboveHalf,
+}
+
+impl Dropped {
+    /// Returns the new state after dropping digit `c`.
+    fn push(this: Option<Self>, c: char) -> Self {
+        match (this, c) {
+            (None, '0') => Self::Zero,
+            (None, '1'..='4') => Self::BelowHalf,
+            (None, '5') => Self::Half,
+            (None, _) => Self::AboveHalf,
+            (Some(Self::Zero), '1'..='9') => Self::BelowHalf,
+            (Some(Self::Half), '1'..='9') => Self::AboveHalf,
+            (Some(this), _) => this,
+        }
+    }
+}
+
+/// Parses decimal string `s` into `(sig,exp,dropped)`, representing `sig *
+/// 10**exp`, plus the digits that did not fit in `sig`.
+///
+/// The caller must round with `dropped` once, at the final scale.  Rounding
+/// `sig` here and then again at the final scale would round twice.
 ///
 /// Adds `scale` to the returned exponent, which is just a convenience.
-fn parse_decimal(s: &str, scale: i32) -> Result<(i128, i32), ParseDecimalError> {
+fn parse_decimal(s: &str, scale: i32) -> Result<(i128, i32, Dropped), ParseDecimalError> {
     // Accumulate digits into `value`.  Adjust `exponent` such that the
     // parsed value is `value / 10**exponent`.
     let mut value = 0;
@@ -171,6 +207,8 @@ fn parse_decimal(s: &str, scale: i32) -> Result<(i128, i32), ParseDecimalError> 
         Positive,
         Negative,
     }
+
+    let mut dropped = None;
 
     let mut iter = s.chars();
     while let Some(c) = iter.next() {
@@ -189,10 +227,13 @@ fn parse_decimal(s: &str, scale: i32) -> Result<(i128, i32), ParseDecimalError> 
                     if saw_dot {
                         exponent -= 1;
                     }
-                } else if !saw_dot {
-                    exponent = exponent
-                        .checked_add(1)
-                        .ok_or(ParseDecimalError::OutOfRange)?;
+                } else {
+                    dropped = Some(Dropped::push(dropped, c));
+                    if !saw_dot {
+                        exponent = exponent
+                            .checked_add(1)
+                            .ok_or(ParseDecimalError::OutOfRange)?;
+                    }
                 }
             }
             '.' => {
@@ -214,10 +255,10 @@ fn parse_decimal(s: &str, scale: i32) -> Result<(i128, i32), ParseDecimalError> 
                                 if value != 0 {
                                     Err(ParseDecimalError::OutOfRange)
                                 } else {
-                                    Ok((0, 0))
+                                    Ok((0, 0, Dropped::Zero))
                                 }
                             }
-                            IntErrorKind::NegOverflow => Ok((0, 0)),
+                            IntErrorKind::NegOverflow => Ok((0, 0, Dropped::Zero)),
                             _ => Err(ParseDecimalError::SyntaxError),
                         };
                     }
@@ -228,7 +269,7 @@ fn parse_decimal(s: &str, scale: i32) -> Result<(i128, i32), ParseDecimalError> 
                         if e > 0 && value != 0 {
                             return Err(ParseDecimalError::OutOfRange);
                         } else {
-                            return Ok((0, 0));
+                            return Ok((0, 0, Dropped::Zero));
                         }
                     }
                 };
@@ -237,6 +278,7 @@ fn parse_decimal(s: &str, scale: i32) -> Result<(i128, i32), ParseDecimalError> 
             _ => return Err(ParseDecimalError::SyntaxError),
         }
     }
+
     if !saw_digit {
         return Err(ParseDecimalError::SyntaxError);
     }
@@ -244,7 +286,7 @@ fn parse_decimal(s: &str, scale: i32) -> Result<(i128, i32), ParseDecimalError> 
         Some(Sign::Negative) => -value,
         _ => value,
     };
-    Ok((value, exponent))
+    Ok((value, exponent, dropped.unwrap_or(Dropped::Zero)))
 }
 
 /// Error that can be returned when parsing [Fixed] or [DynamicDecimal].
@@ -420,6 +462,12 @@ fn decimal_to_f64(value: i128, scale: u32) -> f64 {
 /// Returns `value * 10**exponent`, rounding to even if `exponent` is negative,
 /// or `None` if the result would be out of range for `i128`.
 fn i128_mul_pow10_round_even(value: i128, exponent: i32) -> Option<i128> {
+    i128_mul_pow10_round_even_dropped(value, exponent, Dropped::Zero)
+}
+
+/// Like [i128_mul_pow10_round_even], but `value` is followed by the digits
+/// that `dropped` describes, as returned by [parse_decimal].
+fn i128_mul_pow10_round_even_dropped(value: i128, exponent: i32, dropped: Dropped) -> Option<i128> {
     if value == 0 {
         // The power of 10 may be out of range
         return Some(0);
@@ -435,9 +483,11 @@ fn i128_mul_pow10_round_even(value: i128, exponent: i32) -> Option<i128> {
                 debug_assert!(divisor >= 2);
                 let quotient = value / divisor;
                 let remainder = value % divisor;
+                // `dropped` is less than one unit of `remainder`, so it only
+                // matters to break a tie.
                 let round_away_from_zero = match remainder.abs().cmp(&(divisor / 2)) {
                     Ordering::Less => false,
-                    Ordering::Equal => (quotient % 2) != 0,
+                    Ordering::Equal => dropped != Dropped::Zero || (quotient % 2) != 0,
                     Ordering::Greater => true,
                 };
                 if round_away_from_zero {
@@ -451,9 +501,24 @@ fn i128_mul_pow10_round_even(value: i128, exponent: i32) -> Option<i128> {
                 0
             }
         }
-        Ordering::Equal => value,
+        Ordering::Equal => {
+            // Round to even with the dropped digits.  This cannot overflow,
+            // because `parse_decimal` keeps `value.abs() <= i128::MAX - 8`.
+            let round_away_from_zero = match dropped {
+                Dropped::Zero | Dropped::BelowHalf => false,
+                Dropped::Half => (value % 2) != 0,
+                Dropped::AboveHalf => true,
+            };
+            if round_away_from_zero {
+                value + value.signum()
+            } else {
+                value
+            }
+        }
         Ordering::Greater => {
-            // Multiply by a positive exponent.
+            // Multiply by a positive exponent.  If `parse_decimal` dropped
+            // digits, then `value.abs() >= i128::MAX / 10`, so the result
+            // overflows or exceeds 38 digits anyway and `dropped` cannot matter.
             value.checked_mul(checked_pow10(exponent.cast_unsigned())?)?
         }
     })
@@ -587,6 +652,91 @@ mod test {
             println!("{s}: {:?}", s.parse::<F>());
             assert_eq!(s.parse::<F>(), expect.map(f));
         }
+
+        // Rounding past 38 digits of precision.
+        //
+        // These numbers have 38 digits before the decimal point.
+        fn p(s: &str) -> String {
+            s.parse::<Fixed<38, 0>>().unwrap().to_string()
+        }
+        assert_eq!(
+            p("20000000000000000000000000000000000000.4"),
+            "20000000000000000000000000000000000000"
+        );
+        assert_eq!(
+            p("20000000000000000000000000000000000000.5"),
+            "20000000000000000000000000000000000000"
+        );
+        assert_eq!(
+            p("20000000000000000000000000000000000000.50000000000000000000000000000000000000"),
+            "20000000000000000000000000000000000000"
+        );
+        assert_eq!(
+            p("20000000000000000000000000000000000000.500000000000000000000000000000000000001"),
+            "20000000000000000000000000000000000001"
+        );
+        assert_eq!(
+            p("20000000000000000000000000000000000000.6"),
+            "20000000000000000000000000000000000001"
+        );
+        assert_eq!(
+            p("19999999999999999999999999999999999999.4"),
+            "19999999999999999999999999999999999999"
+        );
+        assert_eq!(
+            p("19999999999999999999999999999999999999.5"),
+            "20000000000000000000000000000000000000"
+        );
+        assert_eq!(
+            p("19999999999999999999999999999999999999.500000000000"),
+            "20000000000000000000000000000000000000"
+        );
+        assert_eq!(
+            p("19999999999999999999999999999999999999.5000000000001"),
+            "20000000000000000000000000000000000000"
+        );
+        assert_eq!(
+            p("19999999999999999999999999999999999999.6"),
+            "20000000000000000000000000000000000000"
+        );
+
+        // Additional cases from issue 8550.
+        assert_eq!(
+            "0.234567890123456789012345678901234567896"
+                .parse::<Fixed<38, 38>>()
+                .unwrap()
+                .to_string(),
+            "0.2345678901234567890123456789012345679"
+        );
+        assert_eq!(
+            p("99999999999999999999999999999999999999.4"),
+            "99999999999999999999999999999999999999"
+        );
+        assert_eq!(
+            "99999999999999999999999999999999999999.5".parse::<Fixed<38, 0>>(),
+            Err(ParseDecimalError::OutOfRange)
+        );
+        assert_eq!(
+            "99999999999999999999999999999999999999.6".parse::<Fixed<38, 0>>(),
+            Err(ParseDecimalError::OutOfRange)
+        );
+
+        // Round only once, at the final scale, even when digits do not fit
+        // in `i128`.  Each of these has more than 39 significant digits.
+        fn q(s: &str) -> String {
+            s.parse::<Fixed<10, 0>>().unwrap().to_string()
+        }
+        let nines = "9".repeat(45);
+        let zeros = "0".repeat(45);
+        // Rounding the kept digits up to 1.5 first, then to even, gives 2.
+        assert_eq!(q(&format!("1.4{nines}")), "1");
+        assert_eq!(q(&format!("-1.4{nines}")), "-1");
+        // A non-zero dropped digit breaks a tie at the final scale.
+        assert_eq!(q(&format!("2.5{zeros}1")), "3");
+        assert_eq!(q(&format!("-2.5{zeros}1")), "-3");
+        assert_eq!(q(&format!("0.5{zeros}1")), "1");
+        // Dropped zeros do not break a tie.
+        assert_eq!(q(&format!("2.5{zeros}")), "2");
     }
 
     #[test]

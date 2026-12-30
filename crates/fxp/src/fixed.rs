@@ -9,8 +9,9 @@ use num_traits::{CheckedAdd, CheckedDiv, CheckedMul, CheckedSub, One, Zero};
 
 use crate::{
     Halfway, OutOfRange, ParseDecimalError, checked_pow10, debug_decimal, decimal_to_f64,
-    display_decimal, div_ceil, div_floor, i128_mul_pow10_round_even, parse_decimal, pow10,
-    round_inner, scaled_div, scaled_rem, u256::I256,
+    display_decimal, div_ceil, div_floor, i128_mul_pow10_round_even,
+    i128_mul_pow10_round_even_dropped, parse_decimal, pow10, round_inner, scaled_div, scaled_rem,
+    u256::I256,
 };
 
 /// Decimal real number with fixed precision and scale.
@@ -936,7 +937,8 @@ impl<const P: usize, const S: usize> TryFrom<f64> for Fixed<P, S> {
             return Err(OutOfRange);
         }
         let mut buf = ryu::Buffer::new();
-        let (sig, exp) =
+        // `ryu` writes at most 17 digits, so nothing is ever dropped.
+        let (sig, exp, _dropped) =
             parse_decimal(buf.format_finite(value), S as i32).map_err(|_| OutOfRange)?;
         Self::try_new_with_exponent(sig, exp).ok_or(OutOfRange)
     }
@@ -1364,8 +1366,10 @@ impl<const P: usize, const S: usize> FromStr for Fixed<P, S> {
     /// out-of-range values.  Rounds overprecise values to the nearest
     /// representable value, rounding halfway values to even.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (value, exponent) = parse_decimal(s, S as i32)?;
-        Self::try_new_with_exponent_round_even(value, exponent).ok_or(ParseDecimalError::OutOfRange)
+        let (value, exponent, dropped) = parse_decimal(s, S as i32)?;
+        i128_mul_pow10_round_even_dropped(value, exponent, dropped)
+            .and_then(Self::try_new)
+            .ok_or(ParseDecimalError::OutOfRange)
     }
 }
 
