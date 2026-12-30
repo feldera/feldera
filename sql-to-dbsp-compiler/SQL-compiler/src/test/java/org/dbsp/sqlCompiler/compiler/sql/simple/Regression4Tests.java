@@ -9,6 +9,78 @@ import java.util.List;
 import java.util.Map;
 
 public class Regression4Tests extends SqlIoTest {
+    /** A correlated subquery with a join reads the columns that the query names */
+    @Test
+    public void issue8692() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE orders (id INT, city INT, tier INT);
+                CREATE TABLE stores (city INT);
+                CREATE TABLE discounts (tier INT, percent INT);
+                CREATE VIEW scalar AS SELECT city,
+                (SELECT MAX(d.percent) FROM stores AS s JOIN discounts AS d ON d.tier = o.tier
+                 WHERE s.city = o.city) AS percent FROM orders AS o;
+                CREATE VIEW found AS SELECT city FROM orders AS o
+                WHERE EXISTS (SELECT 1 FROM stores AS s WHERE s.city = o.city
+                              AND o.tier IN (SELECT tier FROM discounts WHERE percent < 50));
+                CREATE VIEW lat AS SELECT o.city, q.percent FROM orders AS o LEFT JOIN LATERAL
+                (SELECT d.percent FROM stores AS s JOIN discounts AS d ON d.tier = o.tier
+                 WHERE s.city = o.city) AS q ON TRUE;""");
+        ccs.stepMultiView("""
+                INSERT INTO orders VALUES (1, 7, 3), (2, 3, 7), (3, 8, 3);
+                INSERT INTO stores VALUES (7), (3);
+                INSERT INTO discounts VALUES (3, 10), (7, 90);""", Map.of("scalar", """
+                 city | percent | weight
+                -------------------------
+                    7 |      10 | 1
+                    3 |      90 | 1
+                    8 |         | 1""", "found", """
+                 city | weight
+                ---------------
+                    7 | 1""", "lat", """
+                 city | percent | weight
+                -------------------------
+                    7 |      10 | 1
+                    3 |      90 | 1
+                    8 |         | 1"""));
+    }
+
+    /** A window function in QUALIFY reads the rows that a LATERAL join produces */
+    @Test
+    public void issue8695() {
+        // Validated on DuckDB
+        var ccs = this.getCCS("""
+                CREATE TABLE teams (id INT, city VARCHAR);
+                CREATE TABLE players (team INT, name VARCHAR);
+                CREATE VIEW first_name AS SELECT t.city, m.name FROM teams AS t
+                CROSS JOIN LATERAL (SELECT name FROM players AS p WHERE p.team = t.id) AS m
+                QUALIFY ROW_NUMBER() OVER (ORDER BY m.name) = 1;
+                CREATE VIEW first_team AS SELECT t.city FROM teams AS t
+                CROSS JOIN LATERAL (SELECT name FROM players AS p WHERE p.team = t.id) AS m
+                QUALIFY ROW_NUMBER() OVER (ORDER BY t.id) = 1;
+                CREATE VIEW two AS SELECT t.city FROM teams AS t
+                LEFT JOIN LATERAL (SELECT name FROM players AS p WHERE p.team = t.id) AS m ON TRUE
+                QUALIFY COUNT(*) OVER (PARTITION BY t.id) = 2;
+                CREATE VIEW many AS SELECT t.city, COUNT(*) OVER (PARTITION BY t.id) > 1 AS many FROM teams AS t
+                CROSS JOIN LATERAL (SELECT name FROM players AS p WHERE p.team = t.id) AS m;""").withStringTrim();
+        ccs.stepMultiView("""
+                INSERT INTO teams VALUES (1, 'Oslo'), (2, 'Rome');
+                INSERT INTO players VALUES (1, 'Ann'), (1, 'Joe'), (2, 'Kim');""", Map.of("first_name", """
+                 city | name | weight
+                ----------------------
+                 Oslo | Ann  | 1""", "first_team", """
+                 city | weight
+                ---------------
+                 Oslo | 1""", "two", """
+                 city | weight
+                ---------------
+                 Oslo | 2""", "many", """
+                 city | many  | weight
+                -----------------------
+                 Oslo | true  | 2
+                 Rome | false | 1"""));
+    }
+
     /** The pattern '_' matches a line feed in a constant string */
     @Test
     public void issue8698() {
