@@ -60,6 +60,30 @@ public class FloatingPointValueTests extends SqlIoTest {
     }
 
     @Test
+    public void issue8625() {
+        // Validated on Postgres
+        this.qst("""
+                SELECT 0e0 = -0e0, 0e0 <> -0e0, 0e0 > -0e0, 0e0 <= -0e0, 0e0 IS DISTINCT FROM -0e0, 0e0 IN (-0e0, 1e0),
+                       CASE 0e0 WHEN -0e0 THEN 1 ELSE 2 END, NULLIF(0e0, -0e0) IS NULL, 0e0 BETWEEN -1e0 AND -0e0;
+                 eq | ne | gt | le | d | in | c | n | b
+                ----------------------------------------
+                 t  | f  | f  | t  | f | t  | 1 | t | t
+                (1 row)
+
+                SELECT z = -z, z <> -z, z > -z, z <= -z, z IS DISTINCT FROM -z FROM (SELECT CAST(0 AS REAL) AS z);
+                 eq | ne | gt | le | d
+                -----------------------
+                 t  | f  | f  | t  | f
+                (1 row)
+
+                SELECT COUNT(*) FROM (SELECT 0e0 AS a) JOIN (SELECT -0e0 AS b) ON a = b;
+                 c
+                ---
+                 1
+                (1 row)""");
+    }
+
+    @Test
     public void zerosAreOneValue() {
         // Grouping, joins, and aggregates see one zero, and print it without a sign
         var ccs = this.getCCS("""
