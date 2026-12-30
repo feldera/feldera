@@ -71,6 +71,7 @@ import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeString;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTime;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTimestamp;
 import org.dbsp.util.FreshName;
+import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
@@ -79,6 +80,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 
 public class TypeCompiler implements ICompilerComponent {
     final DBSPCompiler compiler;
@@ -288,6 +290,23 @@ public class TypeCompiler implements ICompilerComponent {
             }
         }
         throw new UnimplementedException("Cast from " + right + " to " + left, left.getNode());
+    }
+
+    /** Throw if a ROW in {@code type} has two fields whose names are equal when case is ignored */
+    public static void checkRowFields(RelDataType type, SourcePositionRange position) {
+        if (type.isStruct()) {
+            Set<String> names = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            for (RelDataTypeField field : type.getFieldList()) {
+                if (!names.add(field.getName()))
+                    throw new CompilationError("ROW type with two fields named " +
+                            Utilities.singleQuote(field.getName()) + "; the names must differ in more than case",
+                            position);
+                checkRowFields(field.getType(), position);
+            }
+        }
+        for (RelDataType part : Linq.list(type.getComponentType(), type.getKeyType(), type.getValueType()))
+            if (part != null)
+                checkRowFields(part, position);
     }
 
     public static RelDataType removeDuplicateFields(RelDataType rowType) {

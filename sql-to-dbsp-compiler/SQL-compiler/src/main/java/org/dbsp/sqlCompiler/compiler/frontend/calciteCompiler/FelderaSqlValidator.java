@@ -31,6 +31,8 @@ import org.dbsp.sqlCompiler.compiler.errors.CompilationError;
 import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRange;
 import org.dbsp.sqlCompiler.compiler.errors.UnimplementedException;
 import org.dbsp.sqlCompiler.compiler.errors.UnsupportedException;
+import org.dbsp.sqlCompiler.compiler.frontend.TypeCompiler;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlSafeCastFunction;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer.RejectUnsupportedPlans;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.util.Linq;
@@ -304,6 +306,9 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
             this.checkUnsupported(call);
             this.checkCastFormat(call);
             this.checkTimeOperands(call);
+            if (call.getKind() == SqlKind.ROW || call.getKind() == SqlKind.CAST
+                    || call.getOperator() == SqlSafeCastFunction.INSTANCE)
+                TypeCompiler.checkRowFields(type, this.getPositionRange(call));
         }
         return type;
     }
