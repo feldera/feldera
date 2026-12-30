@@ -263,7 +263,7 @@ class aggtst_int_arg_min_where_gby(TstView):
 
 class aggtst_int_arg_min_where_gby_diff(TstView):
     def __init__(self):
-        # checked manually
+        # Validated on DuckDB, which ignores rows with a NULL value: for id 0 its f_c1 is 5
         self.data = [
             {
                 "id": 0,
@@ -279,13 +279,13 @@ class aggtst_int_arg_min_where_gby_diff(TstView):
             {
                 "id": 1,
                 "f_c1": None,
-                "f_c2": 5,
+                "f_c2": None,
                 "f_c3": 6,
                 "f_c4": 2,
                 "f_c5": 2,
                 "f_c6": 1,
                 "f_c7": None,
-                "f_c8": 5,
+                "f_c8": None,
             },
         ]
         self.sql = """CREATE MATERIALIZED VIEW int_arg_min_where_gby_diff AS SELECT

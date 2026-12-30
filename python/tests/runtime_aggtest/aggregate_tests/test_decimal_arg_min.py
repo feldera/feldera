@@ -64,9 +64,9 @@ class aggtst_decimal_arg_min_where(TstView):
 
 class aggtst_decimal_arg_min_where_gby(TstView):
     def __init__(self):
-        # checked manually
+        # Validated on DuckDB; for id 1 two rows have the minimum c1, so c2 can also be 7689.88
         self.data = [
-            {"id": 0, "c1": None, "c2": Decimal("3802.71")},
+            {"id": 0, "c1": None, "c2": None},
             {"id": 1, "c1": Decimal("5681.08"), "c2": Decimal("7335.88")},
         ]
         self.sql = """CREATE MATERIALIZED VIEW decimal_arg_min_where_gby AS SELECT

@@ -51,11 +51,13 @@ in the size of input values, such as `VAR_*` or `REGR_*`.
   <tr>
      <td><a id="arg_max"></a><code>ARG_MAX(value, compared)</code></td>
      <td>Returns a <code>value</code> for one of the rows containing the maximum value of <code>compared</code> in the group.
+         Rows where <code>compared</code> is <code>NULL</code> are ignored; the result is <code>NULL</code> if there are no other rows.
          The rule for selecting the value is not specified if there are multiple rows with the same maximum value.</td>
   </tr>
   <tr>
      <td><a id="arg_min"></a><code>ARG_MIN(value, compared)</code></td>
      <td>Returns a <code>value</code> for one of the rows containing the minimum value of <code>compared</code> in the group.
+         Rows where <code>compared</code> is <code>NULL</code> are ignored; the result is <code>NULL</code> if there are no other rows.
          The rule for selecting the value is not specified if there are multiple rows with the same minimum value.</td>
   </tr>
   <tr>

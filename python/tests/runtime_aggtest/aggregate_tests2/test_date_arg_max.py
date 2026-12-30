@@ -71,9 +71,9 @@ class aggtst_date_arg_max_where(TstView):
 
 class aggtst_date_arg_max_where_gby(TstView):
     def __init__(self):
-        # checked manually
+        # Validated on DuckDB
         self.data = [
-            {"id": 0, "c1": datetime.date(2020, 6, 21), "c2": None},
+            {"id": 0, "c1": None, "c2": None},
             {
                 "id": 1,
                 "c1": datetime.date(2020, 6, 21),

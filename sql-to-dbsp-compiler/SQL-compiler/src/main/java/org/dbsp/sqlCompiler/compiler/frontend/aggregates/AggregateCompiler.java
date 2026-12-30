@@ -571,8 +571,13 @@ public class AggregateCompiler implements ICompilerComponent {
                 node, opcode, accumulatorType, accumulator, aggregatedValue, this.filterArgument());
         final DBSPTypeUser semigroup = new DBSPTypeUser(node, SEMIGROUP, semigroupName, false, accumulatorType);
         var acc2 = accumulatorType.var();
-        DBSPClosureExpression postProcessing = ExpressionCompiler.expandTuple(node, acc2.field(1))
-                .closure(acc2);
+        DBSPExpression value = ExpressionCompiler.expandTuple(node, acc2.field(1));
+        if (dataType.getFieldType(1).mayBeNull) {
+            // The compared value of the result is NULL only when all the compared values are NULL
+            Utilities.enforce(this.resultType.mayBeNull);
+            value = new DBSPIfExpression(node, acc2.field(0).is_null(), this.resultType.none(), value);
+        }
+        DBSPClosureExpression postProcessing = value.closure(acc2);
 
         if (this.filterArgument >= 0) {
             aggregate = new NonLinearAggregate(

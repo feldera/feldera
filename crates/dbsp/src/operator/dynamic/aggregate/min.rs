@@ -141,8 +141,9 @@ where
     }
 }
 
-/// Given a tuple `Tup1<(Option<K>, V)>`, this aggregator that returns
-/// the smallest V for the smallest value K that is not None.  This is
+/// Given tuples `Tup1<(Option<K>, V)>`, this aggregator returns the
+/// tuple with the smallest V for the smallest value K that is not None,
+/// or a tuple with a K of None if all the values K are None.  This is
 /// useful for implementing the SQL ARG_MIN operator.  Notice that the
 /// ARG_MIN(a, b) function returns the smallest a for the smallest b
 /// in the collection (it compares first on b); however, the compiler
@@ -179,7 +180,7 @@ where
     R: DBWeight + MonoidValue,
 {
     type Accumulator = Tup1<(Option<K>, V)>;
-    type Output = Tup1<V>;
+    type Output = Tup1<(Option<K>, V)>;
     type Semigroup = ArgMinSomeSemigroup<K, V>;
 
     fn aggregate<VTrait, RTrait>(
@@ -226,6 +227,6 @@ where
     }
 
     fn finalize(&self, accumulator: Self::Accumulator) -> Self::Output {
-        Tup1::new(accumulator.0.1)
+        accumulator
     }
 }

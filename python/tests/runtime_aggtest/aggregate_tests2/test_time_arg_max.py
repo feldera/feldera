@@ -57,9 +57,9 @@ class aggtst_time_arg_max_where(TstView):
 
 class aggtst_time_arg_max_where_gby(TstView):
     def __init__(self):
-        # checked manually
+        # Validated on DuckDB
         self.data = [
-            {"id": 0, "c1": datetime.time(14, 0, 0), "c2": None},
+            {"id": 0, "c1": None, "c2": None},
             {"id": 1, "c1": datetime.time(14, 0, 0), "c2": datetime.time(18, 0, 0)},
         ]
         self.sql = """CREATE MATERIALIZED VIEW time_arg_max_where_gby AS SELECT

@@ -904,7 +904,7 @@ public class WaterlineAnalysis extends CircuitVisitor {
         // The output column (payload) has no waterline.
         // ARG_MIN is not a special case: over a non-nullable compared column it is converted
         // to Min(compared, payload); over a nullable one it is implemented as ArgMinSome,
-        // which only returns payload, so it is rejected here.
+        // whose output contains only payload, so it is rejected here.
         if (minMax.aggregation != DBSPMinMax.Aggregation.Min &&
                 minMax.aggregation != DBSPMinMax.Aggregation.MinSome1)
             return false;
