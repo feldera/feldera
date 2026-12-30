@@ -291,4 +291,24 @@ public class LambdaClosureTests extends SqlIoTest {
                 ---------
                  2  | 0""");
     }
+
+    @Test
+    public void issue8635() {
+        // Validated on DuckDB
+        var ccs = this.getCCS("""
+                CREATE TABLE T(a INT, b INT, l INT ARRAY);
+                CREATE VIEW V AS SELECT a,
+                  SORT_ARRAY(TRANSFORM(ARRAY_AGG(b) OVER (ORDER BY a), x -> x + 1)) AS y,
+                  SORT_ARRAY(TRANSFORM(ARRAY_AGG(b) OVER (ORDER BY a), x -> x + T.a)) AS z,
+                  ARRAY_EXISTS(ARRAY[SUM(b) OVER (ORDER BY a)], x -> x > 9) AS e,
+                  CARDINALITY(TRANSFORM(l, x -> x + 1)) + COUNT(*) OVER (ORDER BY a) AS n,
+                  SUM(CARDINALITY(TRANSFORM(l, x -> x + 1))) OVER (ORDER BY a) AS s
+                FROM T
+                QUALIFY ARRAY_EXISTS(ARRAY_AGG(b) OVER (ORDER BY a), x -> x < 5);""");
+        ccs.stepWeightOne("INSERT INTO T VALUES(1, 6, ARRAY[10]), (2, 3, ARRAY[20, 30]), (3, 9, ARRAY[5]);", """
+                 a | y | z | e | n | s
+                -----------------------
+                 2 | { 4, 7 } | { 5, 8 } | false | 4 | 3
+                 3 | { 4, 7, 10 } | { 6, 9, 12 } | true | 4 | 4""");
+    }
 }
