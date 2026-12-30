@@ -171,7 +171,9 @@ public class AggregateCompiler implements ICompilerComponent {
         } else if (argList.size() == 1) {
             int fieldNumber = call.getArgList().get(0);
             this.aggArgument = this.eComp.inputIndex(this.node, fieldNumber).applyCloneIfNeeded();
-            if (this.aggArgument.getType().is(DBSPTypeNull.class)) {
+            // SINGLE_VALUE comes from a scalar subquery, which can select NULL
+            if (this.aggArgument.getType().is(DBSPTypeNull.class)
+                    && !(this.aggFunction instanceof SqlSingleValueAggFunction)) {
                 throw new CompilationError("Argument of aggregate has NULL type",
                         CalciteObject.create(call.getParserPosition()));
             }

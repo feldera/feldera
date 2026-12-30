@@ -9,6 +9,43 @@ import java.util.List;
 import java.util.Map;
 
 public class Regression4Tests extends SqlIoTest {
+    /** A scalar subquery can select NULL */
+    @Test
+    public void issue8675() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE orders (id INT);
+                CREATE TABLE settings (id INT, name VARCHAR);
+                CREATE VIEW v AS SELECT id, (SELECT NULL FROM settings) AS note FROM orders;
+                CREATE VIEW w AS SELECT id FROM orders WHERE (SELECT NULL FROM settings) IS NULL;
+                CREATE VIEW x AS SELECT id, (SELECT NULL FROM settings s WHERE s.id = o.id) AS note FROM orders o;
+                CREATE VIEW y AS SELECT id, COALESCE((SELECT NULL FROM settings), id + 1) AS note FROM orders;""");
+        ccs.stepMultiView("INSERT INTO orders VALUES (1), (7);", Map.of("v", """
+                 id | note | weight
+                --------------------
+                  1 |      | 1
+                  7 |      | 1""", "w", """
+                 id | weight
+                -------------
+                  1 | 1
+                  7 | 1""", "x", """
+                 id | note | weight
+                --------------------
+                  1 |      | 1
+                  7 |      | 1""", "y", """
+                 id | note | weight
+                --------------------
+                  1 |    2 | 1
+                  7 |    8 | 1"""));
+        String empty = """
+                 id | note | weight
+                --------------------""";
+        ccs.stepMultiView("INSERT INTO settings VALUES (1, 'a');", Map.of(
+                "v", empty, "w", """
+                 id | weight
+                -------------""", "x", empty, "y", empty));
+    }
+
     /** A correlated subquery with a join reads the columns that the query names */
     @Test
     public void issue8692() {
