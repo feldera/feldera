@@ -94,8 +94,10 @@ import org.apache.calcite.sql.SqlLiteral;
 import org.apache.calcite.sql.SqlMapTypeNameSpec;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlNodeList;
+import org.apache.calcite.sql.SqlNumericLiteral;
 import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.SqlOperatorTable;
+import org.apache.calcite.sql.SqlOrderBy;
 import org.apache.calcite.sql.SqlRowTypeNameSpec;
 import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.SqlSetOption;
@@ -987,6 +989,37 @@ public class SqlToRelCompiler implements IWritesLogs {
                 return SqlArrayAggFunction.INSTANCE.createCall(newCall.getFunctionQuantifier(),
                         newCall.getParserPosition(), newCall.getOperandList());
             return newCall;
+        }
+    }
+
+    /** Rejects GROUP BY and ORDER BY a number that is not an integer.  Differs from Calcite, which
+     * removes the fraction, and uses the result as the position of a column. */
+    private class RejectNonIntegerPositions extends SqlBasicVisitor<Void> {
+        void check(SqlNodeList list, String clause) {
+            for (SqlNode node : list)
+                this.check(node, clause);
+        }
+
+        void check(SqlNode node, String clause) {
+            if (node instanceof SqlNumericLiteral literal && !literal.isInteger()) {
+                SqlParserPos position = SqlToRelCompiler.this.sourcePositionRemap.apply(node.getParserPosition());
+                throw new CompilationError(new SourcePositionRange(position), "Illegal expression",
+                        "Constant " + literal + " indicating a column number in " + clause + " is not an integer");
+            }
+            switch (node.getKind()) {
+                case DESCENDING, NULLS_FIRST, NULLS_LAST, GROUPING_SETS, ROLLUP, CUBE, ROW ->
+                        ((SqlCall) node).getOperandList().forEach(operand -> this.check(operand, clause));
+                default -> {}
+            }
+        }
+
+        @Override
+        public Void visit(SqlCall call) {
+            if (call instanceof SqlSelect select && select.getGroup() != null)
+                this.check(select.getGroup(), "GROUP BY");
+            else if (call instanceof SqlOrderBy orderBy)
+                this.check(orderBy.orderList, "ORDER BY");
+            return super.visit(call);
         }
     }
 
@@ -2319,6 +2352,7 @@ public class SqlToRelCompiler implements IWritesLogs {
     /** Validates 'query'.  A set operation chain with mixed column types is validated
      * in the left-deep form, since its casts depend on the grouping. */
     public SqlNode validate(SqlNode query) {
+        query.accept(new RejectNonIntegerPositions());
         try {
             return this.getValidator().validate(query);
         } catch (BalanceSetOperations.MixedTypes ex) {
