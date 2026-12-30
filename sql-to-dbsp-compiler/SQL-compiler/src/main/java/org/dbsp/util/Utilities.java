@@ -772,10 +772,4 @@ public class Utilities {
             return 0;
         return fraction.length();
     }
-
-    /** True if the TIME or TIMESTAMP string {@code value} has a fraction of a second that is not zero */
-    public static boolean hasFraction(String value) {
-        int period = value.indexOf('.');
-        return period >= 0 && value.substring(period + 1).chars().anyMatch(c -> c != '0');
-    }
 }
