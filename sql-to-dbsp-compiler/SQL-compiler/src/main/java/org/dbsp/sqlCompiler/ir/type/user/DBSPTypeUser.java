@@ -92,6 +92,15 @@ public class DBSPTypeUser extends DBSPType {
     }
 
     @Override
+    public boolean sameFieldNames(DBSPType type) {
+        DBSPType[] otherArgs = type.to(DBSPTypeUser.class).typeArgs;
+        for (int i = 0; i < this.typeArgs.length; i++)
+            if (!this.typeArgs[i].sameFieldNames(otherArgs[i]))
+                return false;
+        return true;
+    }
+
+    @Override
     public boolean sameType(DBSPType type) {
         if (!super.sameNullability(type))
             return false;

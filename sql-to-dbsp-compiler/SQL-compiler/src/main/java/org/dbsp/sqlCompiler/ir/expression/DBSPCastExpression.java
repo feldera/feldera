@@ -366,7 +366,9 @@ public final class DBSPCastExpression extends DBSPExpression {
             return false;
         return context.equivalent(this.source, otherExpression.source) &&
                 this.safe == otherExpression.safe &&
-                this.hasSameType(other);
+                this.hasSameType(other) &&
+                this.type.sameFieldNames(otherExpression.type) &&
+                this.source.getType().sameFieldNames(otherExpression.source.getType());
     }
 
     @SuppressWarnings("unused")

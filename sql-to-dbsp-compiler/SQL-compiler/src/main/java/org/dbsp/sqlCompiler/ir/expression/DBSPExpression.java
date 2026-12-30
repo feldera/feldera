@@ -287,7 +287,7 @@ public abstract class DBSPExpression
 
     public DBSPExpression cast(CalciteObject node, DBSPType to, DBSPCastExpression.CastType safe) {
         DBSPType fromType = this.getType();
-        if (fromType.sameType(to)) {
+        if (fromType.sameType(to) && fromType.sameFieldNames(to)) {
             return this;
         }
         return new DBSPCastExpression(node, this, to, safe);

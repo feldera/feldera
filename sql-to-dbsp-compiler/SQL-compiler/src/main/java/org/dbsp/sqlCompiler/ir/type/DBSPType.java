@@ -84,6 +84,12 @@ public abstract class DBSPType extends DBSPNode implements IDBSPInnerNode {
     /** True if this type and the other type represent the same underlying type. */
     public abstract boolean sameType(DBSPType other);
 
+    /** True if the ROW types within this type and within {@code other} have the same field names, which
+     * {@link #sameType} ignores.  The two types must be the same except for nullability. */
+    public boolean sameFieldNames(DBSPType other) {
+        return true;
+    }
+
     @SuppressWarnings("BooleanMethodIsAlwaysInverted")
     public boolean sameNullability(DBSPType other) {
         return this.mayBeNull == other.mayBeNull;
