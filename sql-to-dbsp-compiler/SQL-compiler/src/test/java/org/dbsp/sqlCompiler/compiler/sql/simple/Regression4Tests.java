@@ -9,6 +9,26 @@ import java.util.List;
 import java.util.Map;
 
 public class Regression4Tests extends SqlIoTest {
+    /** The pattern '_' matches a line feed in a constant string */
+    @Test
+    public void issue8698() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (id INT);
+                CREATE VIEW v AS SELECT U&'a\\000Ab' LIKE 'a_b' AS a, U&'a\\000Ab' LIKE 'a%b' AS b,
+                U&'a\\000Ab' NOT LIKE 'a_b' AS c, 'abc' LIKE 'a!_c' ESCAPE '!' AS d,
+                U&'a\\000D\\000Ab' LIKE 'a_b' AS e;
+                CREATE VIEW w AS SELECT id FROM t WHERE U&'a\\000Ab' LIKE 'a_b';""");
+        ccs.stepMultiView("INSERT INTO t VALUES (1), (2);", Map.of("v", """
+                 a    | b    | c     | d     | e     | weight
+                ---------------------------------------------
+                 true | true | false | false | false | 1""", "w", """
+                 id | weight
+                -------------
+                  1 | 1
+                  2 | 1"""));
+    }
+
     /** The common type of a BIGINT UNSIGNED and a DECIMAL holds all the values of BIGINT UNSIGNED */
     @Test
     public void issue8700() {

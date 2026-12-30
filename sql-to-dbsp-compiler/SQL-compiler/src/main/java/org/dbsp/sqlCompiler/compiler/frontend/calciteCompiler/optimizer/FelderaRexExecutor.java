@@ -12,6 +12,7 @@ import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.fun.SqlLibraryOperators;
+import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlSafeCastFunction;
 
@@ -86,6 +87,10 @@ public class FelderaRexExecutor extends RexExecutorImpl {
         SqlOperator operator = call.getOperator();
         // Calcite has no implementation of this function
         if (operator == SqlSafeCastFunction.INSTANCE)
+            return true;
+        // In Calcite '_' does not match a line terminator
+        // TODO: remove this check when https://issues.apache.org/jira/browse/CALCITE-8122 is fixed
+        if (operator == SqlStdOperatorTable.LIKE)
             return true;
         // Calcite ignores the case only for ASCII letters, and Feldera for all letters:
         // e.g., Calcite evaluates 'É' ILIKE 'é' to FALSE, and Feldera to TRUE
