@@ -426,4 +426,25 @@ public class StructTests extends SqlIoTest {
                  Paris | France
                  Lyon  | France""");
     }
+
+    @Test
+    public void issue8636() {
+        // Validated on DuckDB
+        var ccs = this.getCCS("""
+                CREATE TABLE orders (id INT, qty INT, item ROW(name VARCHAR, "Size" INT));
+                CREATE VIEW v AS
+                SELECT id,
+                       CAST(ROW(qty) AS ROW(q INT NULL))['q'] AS q,
+                       CAST(ROW(id, qty) AS ROW(i INT, q INT NULL))[2] AS second,
+                       s['Q'] AS upper_case,
+                       item['NAME'] AS name,
+                       item['size'] AS size
+                FROM (SELECT *, CAST(ROW(qty) AS ROW(q INT NULL)) AS s FROM orders) AS o;""");
+        ccs.withStringTrim().stepWeightOne(
+                "INSERT INTO orders VALUES (1, 5, ROW('pen', 7)), (2, NULL, NULL)", """
+                 id | q | second | upper_case | name | size
+                --------------------------------------------
+                 1  | 5 | 5      | 5          | pen  | 7
+                 2  |   |        |            |NULL  |""");
+    }
 }
