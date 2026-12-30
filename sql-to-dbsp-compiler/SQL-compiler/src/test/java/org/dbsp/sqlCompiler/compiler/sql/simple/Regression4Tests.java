@@ -20,6 +20,19 @@ import java.util.List;
 import java.util.Map;
 
 public class Regression4Tests extends SqlIoTest {
+    /** CONCAT_WS of constants ignores a NULL argument in any position */
+    @Test
+    public void issue8624() {
+        // Validated on MySQL
+        this.getCCS("""
+                CREATE VIEW v AS SELECT CONCAT_WS('-', 'a', NULL) AS a, CONCAT_WS('-', NULL, 'a', NULL, 'b', NULL) AS b,
+                CONCAT_WS('-', NULL, NULL) AS c, CONCAT_WS('-', 'a', '', NULL) AS d, CONCAT_WS(NULL, 'a', 'b') AS e;""")
+                .withStringTrim().step("", """
+                 a | b   | c | d  | e    | weight
+                ----------------------------------
+                 a | a-b |   | a- |NULL  | 1""");
+    }
+
     /** A string literal keeps the line ends of the program, also in the body of a function */
     @Test
     public void issue8652() throws IOException {
