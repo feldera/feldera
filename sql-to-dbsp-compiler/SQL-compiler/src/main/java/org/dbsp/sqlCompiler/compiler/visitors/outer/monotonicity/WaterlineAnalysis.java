@@ -246,7 +246,7 @@ public class WaterlineAnalysis extends CircuitVisitor {
         // HOP drops the rows with a NULL timestamp
         DBSPExpression timestamp = fields[node.timestampIndex].deepCopy()
                 .unwrapIfNullable(node.getNode(), "HOP of a NULL timestamp");
-        fields[varType.size()] = new DBSPApplyExpression("hop_start_timestamp", windowType,
+        fields[varType.size()] = new DBSPApplyExpression("hop_first_window_timestamp", windowType,
                 timestamp, node.interval, node.size, node.start);
         fields[varType.size() + 1] = fields[varType.size()].deepCopy();
         DBSPExpression body = new DBSPTupleExpression(fields);

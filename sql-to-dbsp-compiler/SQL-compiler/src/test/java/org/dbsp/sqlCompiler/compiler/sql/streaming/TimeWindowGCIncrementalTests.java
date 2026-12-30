@@ -109,6 +109,12 @@ public class TimeWindowGCIncrementalTests extends StreamingTestBase {
             new Shape("HOP with offset", L, 4,
                     WINDOW_SUMS + "TABLE(HOP(TABLE {T}, DESCRIPTOR(ts), INTERVAL 30 MINUTES, INTERVAL 1 HOUR, " +
                     "INTERVAL 10 MINUTES)) GROUP BY window_start, window_end"),
+            new Shape("HOP, size not a multiple of slide", L, 4,
+                    WINDOW_SUMS + "TABLE(HOP(TABLE {T}, DESCRIPTOR(ts), INTERVAL 25 MINUTES, INTERVAL 1 HOUR)) " +
+                    "GROUP BY window_start, window_end"),
+            new Shape("HOP, slide longer than size", L, 4,
+                    WINDOW_SUMS + "TABLE(HOP(TABLE {T}, DESCRIPTOR(ts), INTERVAL 1 HOUR, INTERVAL 40 MINUTES)) " +
+                    "GROUP BY window_start, window_end"),
             new Shape("SESSION rows", L, 7, WINDOW_ROWS + SESSION),
             new Shape("SESSION, GROUP BY k, start, end", L, 4,
                     "SELECT k, window_start, window_end, COUNT(*) AS c FROM " + SESSION +
@@ -174,6 +180,10 @@ public class TimeWindowGCIncrementalTests extends StreamingTestBase {
             HOP, GROUP BY start, end NOT NULL                   | K
             HOP with offset                                     | K
             HOP with offset NOT NULL                            | K
+            HOP, size not a multiple of slide                   | K
+            HOP, size not a multiple of slide NOT NULL          | K
+            HOP, slide longer than size                         | K
+            HOP, slide longer than size NOT NULL                | K
             SESSION rows                                        | KKKLNNRR
             SESSION rows NOT NULL                               | KKKLNNRR
             SESSION, GROUP BY k, start, end                     | KKKLNNRR

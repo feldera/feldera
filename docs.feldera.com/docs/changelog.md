@@ -69,6 +69,11 @@ Source edition can be found on github.
 - Behavior change (SQL): `ARG_MIN` and `ARG_MAX` return `NULL` when all the
   compared values are `NULL`.  They returned the value of one of the rows.
 
+- Behavior change (SQL): the windows of `HOP` always start at a multiple of
+  the slide and contain the timestamps of their rows.  When the size was not
+  a multiple of the slide, the windows started at other times.  A row in a
+  gap between windows no longer produces a result.
+
 - Behavior change (SQL): a window frame with `EXCLUDE` is an error for all
   window functions. `FIRST_VALUE`, `LAST_VALUE`, and aggregates over a whole
   partition ignored the clause. `EXCLUDE NO OTHERS`, the default, is accepted.
