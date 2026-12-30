@@ -270,6 +270,35 @@ public class MetadataTests extends BaseSQLTests {
         }
     }
 
+    /** Only a string that the runtime cannot cast gives a warning.  Validated on the runtime. */
+    @Test
+    public void testDateTimeStringWarnings() {
+        DBSPCompiler compiler = this.chattyCompiler();
+        compiler.submitStatementsForCompilation("""
+                CREATE TABLE t(ts TIMESTAMP);
+                CREATE VIEW v AS SELECT * FROM t WHERE ts > '2025-02-28';
+                CREATE VIEW accepted AS SELECT
+                  CAST('2025-02-28 10:00:60' AS TIMESTAMP) AS a, CAST('2025-2-8 1:2:3.5' AS TIMESTAMP) AS b,
+                  CAST('2025-2-8' AS DATE) AS c, CAST('+2025-02- 28' AS DATE) AS d,
+                  CAST('1:2:3' AS TIME) AS e, CAST('23:59:60' AS TIME) AS f;
+                CREATE VIEW refused AS SELECT
+                  CAST('2025-02-30' AS TIMESTAMP) AS a, CAST('2025-2-8 24:00:00' AS TIMESTAMP) AS b,
+                  CAST('2025-2-30' AS DATE) AS c, CAST('2025-002-08' AS DATE) AS d,
+                  CAST('10:20' AS TIME) AS e, CAST('23:59:61' AS TIME) AS f;""");
+        compiler.getFinalCircuit(true);
+        Assert.assertEquals(0, compiler.messages.errorCount());
+        Assert.assertEquals(6, compiler.messages.warningCount());
+        for (String value : List.of("2025-02-30", "2025-2-8 24:00:00"))
+            TestUtil.assertMessagesContain(compiler.messages,
+                    "String '" + value + "' cannot be interpreted as a timestamp");
+        for (String value : List.of("2025-2-30", "2025-002-08"))
+            TestUtil.assertMessagesContain(compiler.messages,
+                    "String '" + value + "' cannot be interpreted as a DATE");
+        for (String value : List.of("10:20", "23:59:61"))
+            TestUtil.assertMessagesContain(compiler.messages,
+                    "String '" + value + "' cannot be interpreted as a time");
+    }
+
     @Test
     public void testLongLineSnippets() {
         // Lines of 343 and 347 characters; column 'y' starts at column 180 of line 1
