@@ -3019,8 +3019,8 @@ public class CalciteToDBSPCompiler extends RelVisitor
             declaredStruct = declare.getRowTypeAsStruct(this.compiler().typeCompiler);
             if (!declaredStruct.sameType(struct)) {
                 // Use the declared type rather than the inferred type
-                DBSPTypeTuple viewType = struct.toTuple();
-                DBSPTypeTuple sinkType = declaredStruct.toTuple();
+                DBSPTypeTuple viewType = view.getRowTypeAsTuple(this.compiler().typeCompiler);
+                DBSPTypeTuple sinkType = declare.getRowTypeAsTuple(this.compiler().typeCompiler);
                 DBSPVariablePath var = viewType.ref().var();
                 DBSPExpression cast = new DBSPTupleExpression(DBSPTypeTuple.flatten(var.deref()), false)
                         .pointwiseCast(sinkType);
