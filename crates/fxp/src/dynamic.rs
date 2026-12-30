@@ -381,10 +381,13 @@ impl FromStr for DynamicDecimal {
     ///
     /// This accepts the same forms as [f64::from_str], except that it rejects
     /// infinities and NaNs (which `Fixed` does not support), as well as
-    /// out-of-range values.  Rounds overprecise values to the nearest
-    /// representable value, rounding halfway values to even.
+    /// out-of-range values.  Truncates digits beyond the precision of `i128`.
+    ///
+    /// This truncates, instead of rounding, because conversion to [Fixed]
+    /// truncates.  Two truncations give the same result as one, but a rounding
+    /// followed by a truncation does not.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (sig, exponent) = parse_decimal(s, 0)?;
+        let (sig, exponent, _dropped) = parse_decimal(s, 0)?;
         match (sig, exponent) {
             (0, _) => Ok(Self::ZERO),
             (_, 1..) => {

@@ -356,6 +356,21 @@ mod test {
             F::try_from(99999999).unwrap()
         );
         assert!(serde_json::from_str::<F>("999999999").is_err());
+
+        // Deserialization truncates, also for digits beyond `i128`.
+        let nines = "9".repeat(45);
+        assert_eq!(
+            serde_json::from_str::<F>("1.239").unwrap(),
+            F::try_from(1.23).unwrap()
+        );
+        assert_eq!(
+            serde_json::from_str::<F>(&format!("1.23{nines}")).unwrap(),
+            F::try_from(1.23).unwrap()
+        );
+        assert_eq!(
+            serde_json::from_str::<F>(&format!("\"-1.23{nines}\"")).unwrap(),
+            F::try_from(-1.23).unwrap()
+        );
     }
 
     #[test]
