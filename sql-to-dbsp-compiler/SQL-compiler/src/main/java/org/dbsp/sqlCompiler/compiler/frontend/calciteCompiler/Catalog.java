@@ -62,10 +62,17 @@ public class Catalog extends AbstractSchema {
     }
 
     boolean addDefinition(ProgramIdentifier id, IErrorReporter reporter, RelStatement statement) {
+        return this.addDefinition(id, id, reporter, statement);
+    }
+
+    /** @param id        Name used by the compiler
+     * @param sourceName Name used in the program; different for DECLARE RECURSIVE VIEW */
+    private boolean addDefinition(ProgramIdentifier id, ProgramIdentifier sourceName,
+                                  IErrorReporter reporter, RelStatement statement) {
         String name = id.name();
         if (this.definition.containsKey(name)) {
             reporter.reportError(statement.getPosition(), "Duplicate declaration",
-                    id.singleQuote() + " already defined");
+                    sourceName.singleQuote() + " already defined");
             RelStatement previous = this.definition.get(name);
             reporter.reportError(previous.getPosition(), "Duplicate declaration",
                     "Location of previous definition", true);
@@ -80,7 +87,7 @@ public class Catalog extends AbstractSchema {
         String name = id.name();
         Table table = statement.getEmulatedTable();
         this.tableMap.put(name, table);
-        return this.addDefinition(id, reporter, statement);
+        return this.addDefinition(id, statement.relationName, reporter, statement);
     }
 
     @Override

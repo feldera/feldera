@@ -2922,10 +2922,10 @@ public class SqlToRelCompiler implements IWritesLogs {
             columns.add(meta);
         }
         var result = new DeclareViewStatement(node, ProgramIdentifier.fromSqlId(cv.name), columns);
-        Utilities.putNew(this.declaredViews, ProgramIdentifier.fromSqlId(cv.name), result);
         boolean success = this.calciteCatalog.addTable(result, this.errorReporter);
         if (!success)
             return null;
+        Utilities.putNew(this.declaredViews, result.relationName, result);
         return result;
     }
 

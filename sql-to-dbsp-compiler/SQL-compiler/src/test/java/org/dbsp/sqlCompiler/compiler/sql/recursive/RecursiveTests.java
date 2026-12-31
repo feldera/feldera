@@ -630,6 +630,12 @@ public class RecursiveTests extends BaseSQLTests {
                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
                     2|CREATE VIEW W AS SELECT v FROM V;""");
 
+        // Recursive view declared twice
+        this.statementsFailingInCompilation("""
+                DECLARE RECURSIVE VIEW V(v INT);
+                DECLARE RECURSIVE VIEW V(v INT);
+                CREATE VIEW V AS SELECT v FROM V;""", "error: Duplicate declaration: 'v' already defined");
+
         // Recursive view is not recursive
         sql = """
                 DECLARE RECURSIVE VIEW V(v INT NOT NULL);
