@@ -108,6 +108,10 @@ public class FelderaRexExecutor extends RexExecutorImpl {
         // e.g., Calcite evaluates 'É' ILIKE 'é' to FALSE, and Feldera to TRUE
         if (operator == SqlLibraryOperators.ILIKE)
             return true;
+        // Calcite ends a word at each letter that is not ASCII, and Feldera does not:
+        // e.g., Calcite evaluates INITCAP('crème') to 'CrèMe', and Feldera to 'Crème'
+        if (operator == SqlStdOperatorTable.INITCAP)
+            return true;
         // Calcite evaluates Java regular expressions, and Feldera Rust regular expressions:
         // e.g., the digit '٣' matches '\d' only in Rust
         if (operator == SqlLibraryOperators.RLIKE)
