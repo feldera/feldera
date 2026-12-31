@@ -51,6 +51,17 @@ Source edition can be found on github.
   - The type of the result is `REAL` or `DOUBLE` instead of `DECIMAL`.
   - Modulus by zero returns `NaN` instead of a runtime error.
 
+- Incompatible change (SQL): the columns that `UNNEST` creates have names in
+  lower case: `key` and `value` for a map, and `ordinality` for `WITH
+  ORDINALITY` ([#8742](https://github.com/feldera/feldera/issues/8742)).  The
+  names were in upper case, so a program could use them only in quotes.
+  - Remove the quotes from `"KEY"`, `"VALUE"`, and `"ORDINALITY"`.
+  - The columns of a `SELECT *` view have the new names in its output.
+  - If another table in the query has a column with the same name, write the
+    name of the table in front of the column, e.g., `t.value`.
+  - If the array holds `ROW` values that have a field `ordinality`, give new
+    names to all columns, e.g., `UNNEST(a) WITH ORDINALITY AS t(x, y, pos)`.
+
 - Behavior change (SQL): `SIGN` of a `DECIMAL` value has type `DECIMAL(1, 0)`
   instead of the type of its argument, which cannot always hold 1 or -1.
 

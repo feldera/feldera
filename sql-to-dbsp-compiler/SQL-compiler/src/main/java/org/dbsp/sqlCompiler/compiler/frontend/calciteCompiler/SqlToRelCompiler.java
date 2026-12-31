@@ -102,6 +102,7 @@ import org.apache.calcite.sql.SqlRowTypeNameSpec;
 import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.SqlSetOption;
 import org.apache.calcite.sql.SqlTypeNameSpec;
+import org.apache.calcite.sql.SqlUnnestOperator;
 import org.apache.calcite.sql.SqlUserDefinedTypeNameSpec;
 import org.apache.calcite.sql.SqlUtil;
 import org.apache.calcite.sql.SqlWithItem;
@@ -157,6 +158,7 @@ import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CaseInse
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.ExternalFunction;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlArrayAggFunction;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlLowercaseUnnestOperator;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlSafeCastFunction;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlUserDefinedAggregationFunction;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer.CalciteOptimizer;
@@ -1025,6 +1027,20 @@ public class SqlToRelCompiler implements IWritesLogs {
         }
     }
 
+    /** Replace calls to Calcite's UNNEST with calls to {@link SqlLowercaseUnnestOperator} */
+    static class ReplaceUnnest extends SqlShuttle {
+        @Override
+        public @org.checkerframework.checker.nullness.qual.Nullable SqlNode visit(SqlCall call) {
+            SqlCall newCall = Objects.requireNonNull((SqlCall) super.visit(call));
+            if (newCall.getOperator() instanceof SqlUnnestOperator unnest) {
+                SqlUnnestOperator operator = unnest.withOrdinality ?
+                        SqlLowercaseUnnestOperator.UNNEST_WITH_ORDINALITY : SqlLowercaseUnnestOperator.UNNEST;
+                return operator.createCall(newCall.getParserPosition(), newCall.getOperandList());
+            }
+            return newCall;
+        }
+    }
+
     /** Rejects GROUP BY and ORDER BY a number that is not an integer.  Differs from Calcite, which
      * removes the fraction, and uses the result as the position of a column. */
     private class RejectNonIntegerPositions extends SqlBasicVisitor<Void> {
@@ -1175,6 +1191,8 @@ public class SqlToRelCompiler implements IWritesLogs {
         node = Objects.requireNonNull(replace1.visitNode(node));
         ReplaceArrayAgg replace2 = new ReplaceArrayAgg();
         node = Objects.requireNonNull(replace2.visitNode(node));
+        ReplaceUnnest replace3 = new ReplaceUnnest();
+        node = Objects.requireNonNull(replace3.visitNode(node));
         node = Objects.requireNonNull(new Utf8Strings(this.sourcePositionRemap).visitNode(node));
         return node;
     }
