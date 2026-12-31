@@ -1,6 +1,6 @@
 numpy==2.2.0
 pandas==2.2.3
-pyarrow==23.0.1
+pyarrow==26.0.1
 pyiceberg[s3fs,glue,sql-sqlite,pyiceberg-core]==0.11.1
 # Transitive dependency via pyiceberg.
 pydantic==2.13.4
