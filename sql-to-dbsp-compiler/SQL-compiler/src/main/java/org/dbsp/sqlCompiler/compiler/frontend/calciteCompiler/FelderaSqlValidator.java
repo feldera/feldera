@@ -15,14 +15,18 @@ import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlNodeList;
 import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.SqlOperatorTable;
+import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.SqlSelectKeyword;
+import org.apache.calcite.sql.SqlUtil;
 import org.apache.calcite.sql.SqlWindow;
 import org.apache.calcite.sql.fun.SqlDatePartFunction;
 import org.apache.calcite.sql.fun.SqlInOperator;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql.util.SqlBasicVisitor;
 import org.apache.calcite.sql.validate.SelectScope;
+import org.apache.calcite.sql.validate.SqlNameMatcher;
 import org.apache.calcite.sql.validate.SqlValidatorCatalogReader;
 import org.apache.calcite.sql.validate.SqlValidatorImpl;
 import org.apache.calcite.sql.validate.SqlValidatorScope;
@@ -43,6 +47,7 @@ import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -155,6 +160,71 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
                         8563, "You can write the RIGHT or FULL join as a subquery, for example " +
                         "(SELECT * FROM a FULL JOIN b USING (" + name + ")) AS t.",
                         CalciteObject.create(this.sourcePositionRemap.apply(join.getParserPosition())));
+    }
+
+    /** True if 'name' is the alias of an output column of 'select' that is not the input column 'name' */
+    private boolean isOutputAlias(SqlSelect select, String name) {
+        SqlNameMatcher matcher = this.getCatalogReader().nameMatcher();
+        for (SqlNode item : select.getSelectList()) {
+            String alias = SqlValidatorUtil.alias(item);
+            if (alias != null && matcher.matches(alias, name) &&
+                    !(SqlUtil.stripAs(item) instanceof SqlIdentifier id && matcher.matches(Utilities.last(id.names), name)))
+                return true;
+        }
+        return false;
+    }
+
+    /** Throw if a name in HAVING is both a grouped column and the alias of another output column.
+     * Calcite uses the output column if GROUP BY has the grouped column inside ROLLUP, CUBE, or
+     * GROUPING SETS, or if the grouped column is the common column of a join. */
+    // TODO: remove this check when https://issues.apache.org/jira/browse/CALCITE-8134 is fixed
+    @Override
+    protected void validateHavingClause(SqlSelect select) {
+        SqlNodeList group = select.getGroup();
+        if (group != null && select.getHaving() != null) {
+            Set<String> grouped = new HashSet<>();
+            group.accept(new SqlBasicVisitor<Void>() {
+                @Override
+                public Void visit(SqlIdentifier id) {
+                    grouped.add(Utilities.last(id.names));
+                    return null;
+                }
+
+                @Override
+                public Void visit(SqlCall call) {
+                    return switch (call.getKind()) {
+                        // ROW is a list of columns in parentheses, AS is the common column of a join
+                        case GROUP_BY_DISTINCT, ROLLUP, CUBE, GROUPING_SETS, ROW, AS -> super.visit(call);
+                        default -> null;
+                    };
+                }
+            });
+            // Calcite uses the grouped column if it is an element of GROUP BY
+            for (SqlNode node : group)
+                if (node instanceof SqlIdentifier id)
+                    grouped.remove(Utilities.last(id.names));
+            select.getHaving().accept(new SqlBasicVisitor<Void>() {
+                @Override
+                public Void visit(SqlIdentifier id) {
+                    if (id.isSimple() && grouped.contains(id.getSimple()) && isOutputAlias(select, id.getSimple()))
+                        throw new UnimplementedException("In HAVING, " + Utilities.singleQuote(id.getSimple()) +
+                                " is the name of both a grouped column and another output column.",
+                                8623, "You can write the grouped column with the name of its table, for example t." +
+                                id.getSimple() + ".",
+                                CalciteObject.create(sourcePositionRemap.apply(id.getParserPosition())));
+                    return null;
+                }
+
+                @Override
+                public Void visit(SqlCall call) {
+                    // In the arguments of an aggregate Calcite uses the input column
+                    boolean aggregate = call.getOperator().isAggregator() && call.getKind() != SqlKind.GROUPING;
+                    return aggregate || call.isA(SqlKind.QUERY) || call.getKind() == SqlKind.LAMBDA
+                            ? null : super.visit(call);
+                }
+            });
+        }
+        super.validateHavingClause(select);
     }
 
     /** True if the expression has a ROW type */

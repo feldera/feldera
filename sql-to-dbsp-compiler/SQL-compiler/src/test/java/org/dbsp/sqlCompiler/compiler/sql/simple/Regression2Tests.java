@@ -33,6 +33,7 @@ import java.io.PrintStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 public class Regression2Tests extends SqlIoTest {
     @Test
@@ -1949,5 +1950,51 @@ public class Regression2Tests extends SqlIoTest {
         this.statementsFailingInCompilation(
                 "CREATE VIEW V AS SELECT TIMESTAMP '2020-01-01 10:00:00' - TIMESTAMP WITH TIME ZONE '2020-01-01 10:00:00 UTC'",
                 "Cannot apply '-' to arguments of type '<TIMESTAMP(0)> - <TIMESTAMP WITH TIME ZONE(0)>'");
+    }
+
+    @Test
+    public void issue8623() {
+        String tables = """
+                CREATE TABLE sales (amount INT, shop INT);
+                CREATE TABLE shops (shop INT, city INT);
+                """;
+        for (String query : List.of(
+                "SUM(amount) AS shop FROM sales GROUP BY ROLLUP (shop) HAVING shop > 10",
+                "SUM(amount) AS shop FROM sales GROUP BY CUBE ((shop, amount)) HAVING amount = 1 OR shop > 10",
+                "SUM(amount) AS shop FROM sales GROUP BY GROUPING SETS ((shop), ROLLUP (shop)) HAVING shop > 10",
+                "SUM(amount) AS shop FROM sales JOIN shops USING (shop) GROUP BY shop HAVING shop > 10",
+                "SUM(amount) AS shop FROM sales NATURAL FULL JOIN shops GROUP BY ROLLUP (shop) HAVING shop > 10"))
+            this.statementsFailingInCompilation(tables + "CREATE VIEW v AS SELECT " + query + ";", """
+                    In HAVING, 'shop' is the name of both a grouped column and another output column.
+                    This is tracked by issue https://github.com/feldera/feldera/issues/8623
+                    You can write the grouped column with the name of its table, for example t.shop.""");
+        // Validated on Postgres, with HAVING SUM(amount) > 2 for the view alias
+        var ccs = this.getCCS(tables + """
+                CREATE VIEW qualified AS SELECT SUM(amount) AS shop FROM sales
+                    GROUP BY ROLLUP (shop) HAVING sales.shop > 10;
+                CREATE VIEW grouped AS SELECT SUM(amount) AS shop FROM sales
+                    GROUP BY shop HAVING shop > 10;
+                CREATE VIEW same AS SELECT shop, SUM(amount) AS total FROM sales
+                    GROUP BY ROLLUP (shop) HAVING shop > 10;
+                CREATE VIEW aggregate AS SELECT SUM(amount) AS shop FROM sales
+                    GROUP BY ROLLUP (shop) HAVING SUM(shop) > 20;
+                CREATE VIEW alias AS SELECT SUM(amount) AS total FROM sales
+                    GROUP BY ROLLUP (shop) HAVING total > 2;""");
+        ccs.stepMultiView("INSERT INTO sales VALUES (1, 10), (2, 20);", Map.of("qualified", """
+                 shop | weight
+                ---------------
+                 2 | 1""", "grouped", """
+                 shop | weight
+                ---------------
+                 2 | 1""", "same", """
+                 shop | total | weight
+                -----------------------
+                 20 | 2 | 1""", "aggregate", """
+                 shop | weight
+                ---------------
+                 3 | 1""", "alias", """
+                 total | weight
+                ----------------
+                 3 | 1"""));
     }
 }
