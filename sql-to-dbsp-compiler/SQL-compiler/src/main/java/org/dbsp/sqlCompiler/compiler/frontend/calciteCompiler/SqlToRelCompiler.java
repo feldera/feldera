@@ -1040,6 +1040,49 @@ public class SqlToRelCompiler implements IWritesLogs {
         }
     }
 
+    /** Rejects a ROLLUP or CUBE that produces the same grouping set more than once, such as ROLLUP (a, a).
+     * Calcite removes the duplicate sets, so the result has too few rows. */
+    // TODO: remove this check when https://issues.apache.org/jira/browse/CALCITE-8128 is fixed
+    private class RejectDuplicateGroupingSets extends SqlBasicVisitor<Void> {
+        /** The columns of an operand, which can be a list, as in ROLLUP ((a, b), c) */
+        List<SqlNode> columns(SqlNode operand) {
+            if (operand instanceof SqlNodeList list)
+                return list.getList();
+            return operand.getKind() == SqlKind.ROW ? ((SqlCall) operand).getOperandList() : List.of(operand);
+        }
+
+        @Override
+        public Void visit(SqlCall call) {
+            switch (call.getKind()) {
+                // DISTINCT removes the duplicate sets
+                case GROUP_BY_DISTINCT -> { return null; }
+                case ROLLUP, CUBE -> this.check(call);
+                default -> {}
+            }
+            return super.visit(call);
+        }
+
+        /** An operand that adds no column to the other operands (for ROLLUP: to the previous ones)
+         * produces a duplicate set */
+        void check(SqlCall call) {
+            List<SqlNode> operands = call.getOperandList();
+            for (int i = 0; i < operands.size(); i++) {
+                List<SqlNode> others = new ArrayList<>();
+                for (int j = 0; j < (call.getKind() == SqlKind.ROLLUP ? i : operands.size()); j++)
+                    if (j != i)
+                        others.addAll(this.columns(operands.get(j)));
+                boolean duplicate = this.columns(operands.get(i)).stream().allMatch(
+                        column -> others.stream().anyMatch(other -> other.equalsDeep(column, Litmus.IGNORE)));
+                if (duplicate) {
+                    SqlParserPos position = SqlToRelCompiler.this.sourcePositionRemap.apply(
+                            operands.get(i).getParserPosition());
+                    throw new UnimplementedException(call.getKind() + " with a repeated column", 8537,
+                            "Use GROUPING SETS instead", CalciteObject.create(position));
+                }
+            }
+        }
+    }
+
     /** Warns about the hints that the HintStrategyTable does not register; Calcite ignores them */
     private class WarnUnknownHints extends SqlBasicVisitor<Void> {
         @Override
@@ -2373,6 +2416,7 @@ public class SqlToRelCompiler implements IWritesLogs {
         validated.accept(new WarnFloatingPointEquality(
                 this.getValidator(), this.errorReporter, this.sourcePositionRemap));
         validated.accept(new RejectFilter());
+        validated.accept(new RejectDuplicateGroupingSets());
         validated.accept(new WarnUnknownHints());
         validated.accept(new WarnNullIndex());
         validated.accept(this.usedDeclarations.recordCalls());
