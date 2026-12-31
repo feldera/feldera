@@ -76,6 +76,7 @@ import org.apache.calcite.util.mapping.Mappings;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 
 import org.checkerframework.checker.nullness.qual.Nullable;
 
@@ -608,19 +609,28 @@ public abstract class ReduceExpressionsRule<C extends org.apache.calcite.rel.rul
         // Apply our custom rewrite rules
         changed = changed || new RexOptimize(simplify.rexBuilder).mutate(expList);
 
+        // Calcite's map also replaces a constant with another constant: the predicate
+        // ARRAY[1] = ARRAY[2] replaces each array with the other one, without an end
+        // TODO: use Calcite's map when https://issues.apache.org/jira/browse/CALCITE-8138 is fixed
+        final ImmutableMap<RexNode, RexNode> constants = ImmutableMap.copyOf(
+                Maps.filterKeys(predicates.constantMap, e -> !RexUtil.isConstant(e)));
+
         // Find reducible expressions.
         final List<RexNode> constExps = new ArrayList<>();
         List<Boolean> addCasts = new ArrayList<>();
         findReducibleExps(rel.getCluster().getTypeFactory(), expList,
-                predicates.constantMap, constExps, addCasts, treatDynamicCallsAsConstant);
+                // predicates.constantMap, constExps, addCasts, treatDynamicCallsAsConstant);
+                constants, constExps, addCasts, treatDynamicCallsAsConstant);
         if (constExps.isEmpty()) {
             return changed;
         }
 
         final List<RexNode> constExps2 = Lists.newArrayList(constExps);
-        if (!predicates.constantMap.isEmpty()) {
+        // if (!predicates.constantMap.isEmpty()) {
+        if (!constants.isEmpty()) {
             final List<Map.Entry<RexNode, RexNode>> pairs =
-                    Lists.newArrayList(predicates.constantMap.entrySet());
+                    // Lists.newArrayList(predicates.constantMap.entrySet());
+                    Lists.newArrayList(constants.entrySet());
             RexReplacer replacer =
                     new RexReplacer(simplify, unknownAs, Pair.left(pairs),
                             Pair.right(pairs), Collections.nCopies(pairs.size(), false));

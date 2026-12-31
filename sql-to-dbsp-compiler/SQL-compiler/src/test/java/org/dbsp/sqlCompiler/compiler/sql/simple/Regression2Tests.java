@@ -2133,4 +2133,29 @@ public class Regression2Tests extends SqlIoTest {
                 ------------------------------------------
                  Crème Élan | Crème Élan | École 1ère | 1""");
     }
+
+    // An endless loop in the optimizer ends after about 40 seconds, when the stack of the test overflows
+    @Test(timeout = 20_000)
+    public void issue8724() {
+        // Validated on Postgres, except the MAP
+        var ccs = this.getCCS("""
+                CREATE VIEW different AS SELECT x FROM (VALUES ARRAY[1, 2]) AS a (x) WHERE x = ARRAY[3, 4];
+                CREATE VIEW equal AS SELECT x[1] AS f FROM (VALUES ARRAY[1, 2]) AS a (x) WHERE x = ARRAY[1, 2];
+                CREATE VIEW joined AS SELECT COUNT(*) AS c
+                    FROM (VALUES ARRAY[1, 2]) AS a (x) JOIN (VALUES ARRAY[3, 4]) AS b (x) ON a.x = b.x;
+                CREATE VIEW maps AS SELECT COUNT(*) AS c
+                    FROM (SELECT MAP[1, 2] AS x) AS a JOIN (SELECT MAP[3, 4] AS x) AS b ON a.x = b.x;""");
+        ccs.stepMultiView("", Map.of("different", """
+                 x | weight
+                ------------""", "equal", """
+                 f | weight
+                ------------
+                 1 | 1""", "joined", """
+                 c | weight
+                ------------
+                 0 | 1""", "maps", """
+                 c | weight
+                ------------
+                 0 | 1"""));
+    }
 }
