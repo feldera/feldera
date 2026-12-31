@@ -2071,4 +2071,53 @@ public class Regression2Tests extends SqlIoTest {
                  2  | true  | true   | 1
                  3  | false | false  | 1"""));
     }
+
+    @Test
+    public void issue8697() {
+        String table = "CREATE TABLE payments (day INT, amount INT);\n";
+        for (String clauses : List.of(
+                "ORDER BY RANK() OVER (ORDER BY SUM(amount))",
+                "ORDER BY 1 + RANK() OVER (PARTITION BY MAX(day) ORDER BY 1) DESC",
+                "ORDER BY SUM(SUM(amount)) OVER ()",
+                "ORDER BY FIRST_VALUE(SUM(amount)) IGNORE NULLS OVER (ORDER BY 1)",
+                "WINDOW w AS (ORDER BY SUM(amount)) ORDER BY RANK() OVER w"))
+            this.statementsFailingInCompilation(table +
+                    "CREATE VIEW v AS SELECT label FROM (SELECT 'paid' AS label FROM payments " + clauses + ") AS s;", """
+                    Aggregate expression is illegal in the ORDER BY or WINDOW clause of a SELECT that is not an aggregate query.
+                    This is tracked by issue https://github.com/feldera/feldera/issues/8697
+                    You can add GROUP BY () to the SELECT.""");
+        // Validated on Postgres
+        var ccs = this.getCCS(table + """
+                CREATE VIEW total AS SELECT label FROM (
+                    SELECT 'paid' AS label FROM payments GROUP BY ()
+                    ORDER BY RANK() OVER (ORDER BY SUM(amount))) AS s;
+                CREATE VIEW days AS SELECT label FROM (
+                    SELECT 'paid' AS label FROM payments GROUP BY day
+                    ORDER BY RANK() OVER (ORDER BY SUM(amount))) AS s;
+                CREATE VIEW having_count AS SELECT label FROM (
+                    SELECT 'paid' AS label FROM payments HAVING COUNT(*) > 1
+                    ORDER BY RANK() OVER (ORDER BY SUM(amount))) AS s;
+                CREATE VIEW subquery AS SELECT label FROM (
+                    SELECT 'paid' AS label FROM payments
+                    ORDER BY RANK() OVER (ORDER BY (SELECT SUM(amount) FROM payments))) AS s;
+                CREATE VIEW running AS SELECT label FROM (
+                    SELECT 'paid' AS label FROM payments
+                    ORDER BY SUM(amount) OVER (ORDER BY day)) AS s;""").withStringTrim();
+        ccs.stepMultiView("INSERT INTO payments VALUES (1, 5), (1, 8), (2, 3);", Map.of("total", """
+                 label | weight
+                ----------------
+                 paid | 1""", "days", """
+                 label | weight
+                ----------------
+                 paid | 2""", "having_count", """
+                 label | weight
+                ----------------
+                 paid | 1""", "subquery", """
+                 label | weight
+                ----------------
+                 paid | 3""", "running", """
+                 label | weight
+                ----------------
+                 paid | 3"""));
+    }
 }
