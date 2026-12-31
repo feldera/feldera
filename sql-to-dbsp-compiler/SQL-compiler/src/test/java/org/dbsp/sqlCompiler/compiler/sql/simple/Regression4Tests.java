@@ -20,6 +20,60 @@ import java.util.List;
 import java.util.Map;
 
 public class Regression4Tests extends SqlIoTest {
+    /** A subquery in an ON condition cannot contain a subquery that uses the right input of the join */
+    @Test
+    public void issue8694() {
+        String tables = """
+                CREATE TABLE a (x INT);
+                CREATE TABLE b (k INT, m INT);
+                CREATE TABLE c (k INT, v INT);
+                CREATE TABLE d (k INT, b INT);
+                """;
+        String subquery = "(SELECT MAX(c.v) FROM c WHERE c.k IN (SELECT d.k FROM d WHERE d.b = b.k))";
+        for (String join : List.of("JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"))
+            this.statementsFailingInCompilation(tables +
+                    "CREATE VIEW v AS SELECT a.x, b.k FROM a " + join + " b ON a.x = " + subquery,
+                    """
+                    Subquery in the ON condition of a JOIN that contains another subquery that uses columns of the right input of the JOIN
+                    This is tracked by issue https://github.com/feldera/feldera/issues/8694
+                    Compute the subquery in the right input instead""");
+
+        // Validated on Postgres
+        var ccs = this.getCCS(tables +
+                // Computes the subquery in the right input
+                "CREATE VIEW p AS SELECT a.x, s.k FROM a LEFT JOIN (SELECT b.k, " + subquery +
+                " AS v FROM b) s ON a.x = s.v;\n" +
+                // The subquery uses the left input
+                "CREATE VIEW l AS SELECT a.x, b.k FROM b LEFT JOIN a ON a.x = " + subquery + ";\n" +
+                // The nested subquery does not use the join
+                """
+                CREATE VIEW n AS SELECT a.x, b.k FROM a LEFT JOIN b
+                ON EXISTS (SELECT 1 FROM c WHERE c.k = b.k + 6 AND c.k IN (SELECT d.k FROM d WHERE d.b = 1));
+                -- The subquery uses both inputs
+                CREATE VIEW t AS SELECT a.x, b.k FROM a JOIN b
+                ON EXISTS (SELECT 1 FROM c WHERE c.v = a.x AND c.k IN (SELECT d.k FROM d WHERE d.b = b.k));""");
+        ccs.stepMultiView("""
+                INSERT INTO a VALUES (100), (200);
+                INSERT INTO b VALUES (1, 2), (3, 4);
+                INSERT INTO c VALUES (7, 100), (8, 200), (9, 300);
+                INSERT INTO d VALUES (7, 1), (8, 2), (9, 3);""", Map.of("p", """
+                 x | k | weight
+                ----------------
+                 100 | 1 | 1
+                 200 |   | 1""", "l", """
+                 x | k | weight
+                ----------------
+                 100 | 1 | 1
+                     | 3 | 1""", "n", """
+                 x | k | weight
+                ----------------
+                 100 | 1 | 1
+                 200 | 1 | 1""", "t", """
+                 x | k | weight
+                ----------------
+                 100 | 1 | 1"""));
+    }
+
     /** A window function over a single row is not moved to the other input of a join */
     @Test
     public void issue8536() {
