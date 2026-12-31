@@ -9,7 +9,9 @@ import org.apache.calcite.plan.hep.HepProgramBuilder;
 import org.apache.calcite.rel.RelHomogeneousShuttle;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelVisitor;
+import org.apache.calcite.rel.core.Aggregate;
 import org.apache.calcite.rel.core.Correlate;
+import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.core.JoinRelType;
 import org.apache.calcite.rel.core.Project;
@@ -24,6 +26,7 @@ import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.sql2rel.CorrelateProjectExtractor;
 import org.apache.calcite.sql2rel.RelDecorrelator;
 import org.apache.calcite.tools.RelBuilder;
+import org.apache.calcite.util.ImmutableBitSet;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
 import org.dbsp.sqlCompiler.compiler.IErrorReporter;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.SqlToRelCompiler;
@@ -137,6 +140,18 @@ public class CalciteOptimizer implements IWritesLogs {
                             left -> left.operand(RelNode.class).anyInputs(),
                             right -> right.operand(Project.class).predicate(CalciteOptimizer::noWindow).inputs(
                                     values -> values.operand(Values.class).predicate(Values::isSingleValue).noInputs())))
+                    .toRule();
+
+    // Bug in the Calcite rule FILTER_AGGREGATE_TRANSPOSE: it moves a condition that reads no columns
+    // below an aggregate with an empty grouping set, such as ROLLUP.  This is wrong because the empty
+    // grouping set produces a row even if the condition removes all input rows.
+    // TODO: use the Calcite rule when https://issues.apache.org/jira/browse/CALCITE-8060 is fixed
+    static final RelOptRule FILTER_AGGREGATE_TRANSPOSE =
+            CoreRules.FILTER_AGGREGATE_TRANSPOSE.config
+                    .withOperandSupplier(b -> b.operand(Filter.class).oneInput(
+                            input -> input.operand(Aggregate.class)
+                                    .predicate(aggregate -> !aggregate.getGroupSets().contains(ImmutableBitSet.of()))
+                                    .anyInputs()))
                     .toRule();
 
     public interface CalciteOptimizerStep {
@@ -602,7 +617,7 @@ public class CalciteOptimizer implements IWritesLogs {
                 CoreRules.PROJECT_WINDOW_TRANSPOSE,
                 CoreRules.PROJECT_SET_OP_TRANSPOSE,
                 CoreRules.FILTER_PROJECT_TRANSPOSE,
-                CoreRules.FILTER_AGGREGATE_TRANSPOSE
+                FILTER_AGGREGATE_TRANSPOSE
                 // Rule is unsound, replaced with UnusedFields done later.
                 //CoreRules.PROJECT_JOIN_TRANSPOSE
         ));

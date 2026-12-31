@@ -20,6 +20,34 @@ import java.util.List;
 import java.util.Map;
 
 public class Regression4Tests extends SqlIoTest {
+    /** A HAVING condition that reads no columns removes the row of an empty grouping set */
+    @Test
+    public void issue8456() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (s VARCHAR);
+                CREATE VIEW r AS SELECT COUNT(*) AS c FROM t GROUP BY ROLLUP (s)
+                HAVING PARSE_JSON('1') = PARSE_JSON('2');
+                CREATE VIEW g AS SELECT * FROM (SELECT COUNT(*) AS c FROM t GROUP BY GROUPING SETS ((s), ())) AS d
+                WHERE PARSE_JSON('1') = PARSE_JSON('2');
+                CREATE VIEW k AS SELECT COUNT(*) AS c FROM t GROUP BY ROLLUP (s)
+                HAVING PARSE_JSON('1') = PARSE_JSON('1');
+                CREATE VIEW n AS SELECT COUNT(*) AS c, s FROM t GROUP BY ROLLUP (s) HAVING s IS NULL;""");
+        ccs.withStringTrim().stepMultiView("INSERT INTO t VALUES ('a'), ('a'), ('b');", Map.of("r", """
+                 c | weight
+                ------------""", "g", """
+                 c | weight
+                ------------""", "k", """
+                 c | weight
+                ------------
+                 1 | 1
+                 2 | 1
+                 3 | 1""", "n", """
+                 c | s | weight
+                ----------------
+                 3 |NULL | 1"""));
+    }
+
     /** A subquery in an ON condition cannot contain a subquery that uses the right input of the join */
     @Test
     public void issue8694() {
