@@ -6,7 +6,6 @@ import org.apache.calcite.rel.CorrelateInvariantChecker;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Correlate;
 import org.apache.calcite.rel.rules.TransformationRule;
-import org.apache.calcite.sql2rel.RelDecorrelator;
 
 /** The Calcite decorrelator is all or nothing: if it fails to decorrelate a query, it does nothing
  * for subqueries.  This optimization pass finds trees rooted at a Correlate node without any
@@ -28,9 +27,8 @@ public class InnerDecorrelator
                 return;
         }
 
-        RelNode rel = RelDecorrelator.decorrelateQuery(stripped, call.builder());
-        if (rel != null
-                && !CalciteOptimizer.containsCorrelate(rel)
+        RelNode rel = CalciteOptimizer.decorrelate(stripped, call.builder());
+        if (!CalciteOptimizer.containsCorrelate(rel)
                 // This is necessary due to https://issues.apache.org/jira/browse/CALCITE-8073
                 && CorrelateInvariantChecker.violations(rel).isEmpty()
                 // This is necessary due to https://issues.apache.org/jira/browse/CALCITE-7024
