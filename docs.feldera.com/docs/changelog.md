@@ -109,6 +109,10 @@ Source edition can be found on github.
   nanoseconds to a `DATE` has type `TIMESTAMP`. The type was `DATE`, which
   lost the time.
 
+- Behavior change (SQL): comparisons between `DECIMAL` values with different
+  types [do not round the values](/sql/comparisons#comparing-numbers). A value
+  with too many digits for the common type causes a runtime error.
+
 - A support bundle with `no_user_data` now has `logs.txt`. Before, the option
   left out the log. The pipeline log lines at the debug level that give the
   text of an error, a panic message, or a value that a connector keeps out of

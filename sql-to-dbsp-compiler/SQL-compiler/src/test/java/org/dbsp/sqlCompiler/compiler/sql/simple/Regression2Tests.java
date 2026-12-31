@@ -1997,4 +1997,78 @@ public class Regression2Tests extends SqlIoTest {
                 ----------------
                  3 | 1"""));
     }
+
+    @Test
+    public void issue8641() {
+        String tables = """
+                CREATE TABLE prices (id INT, whole DECIMAL, price DECIMAL(10, 2), listed DECIMAL(38, 2), paid DECIMAL(38, 3));
+                """;
+        String views = """
+                CREATE VIEW compare AS SELECT id, whole = price AS eq, whole < price AS lt, listed <> paid AS neq,
+                    listed IS NOT DISTINCT FROM paid AS same FROM prices;
+                CREATE VIEW constants AS SELECT id, whole = 4.75 AS eq, whole < 4.75 AS lt, whole IN (4.75, 6.0) AS isin,
+                    whole BETWEEN 4.75 AND 6.5 AS btw FROM prices;
+                CREATE VIEW joined AS SELECT a.id, b.id AS other FROM prices a JOIN prices b ON a.whole = b.price;
+                CREATE VIEW leftjoin AS SELECT a.id, b.id AS other FROM prices a LEFT JOIN prices b ON a.listed = b.paid;
+                CREATE VIEW subquery AS SELECT id FROM prices WHERE listed IN (SELECT paid FROM prices);
+                """;
+        // Validated on Postgres
+        var ccs = this.getCCS(tables + views);
+        ccs.stepMultiView("INSERT INTO prices VALUES (1, 4, 4.75, 1.23, 1.234), (2, 6, 6, 2.5, 2.5);", Map.of("compare", """
+                 id | eq    | lt    | neq   | same  | weight
+                --------------------------------------------
+                 1  | false | true  | true  | false | 1
+                 2  | true  | false | false | true  | 1""", "constants", """
+                 id | eq    | lt    | isin  | btw   | weight
+                --------------------------------------------
+                 1  | false | true  | false | false | 1
+                 2  | false | false | true  | true  | 1""", "joined", """
+                 id | other | weight
+                ---------------------
+                 2  | 2     | 1""", "leftjoin", """
+                 id | other | weight
+                ---------------------
+                 1  |       | 1
+                 2  | 2     | 1""", "subquery", """
+                 id | weight
+                -------------
+                 2  | 1"""));
+
+        // The operands are cast to DECIMAL(38, 2)
+        DBSPCompiler compiler = this.testCompiler();
+        compiler.submitStatementsForCompilation(tables + "CREATE VIEW v AS SELECT id FROM prices WHERE whole = price;");
+        this.runtimeFail(compiler, "INSERT INTO prices VALUES (1, 1000000000000000000000000000000000000, 1, 1, 1);",
+                "line 2 column 46: Cannot represent 1000000000000000000000000000000000000 as DECIMAL(38, 2)");
+    }
+
+    /** The DECIMAL values inside ARRAY, MAP, and ROW values are not rounded when they are compared */
+    @Test
+    public void issue8641nested() {
+        // Validated on Postgres, which has no MAP
+        var ccs = this.getCCS("""
+                CREATE TABLE T (id INT, w DECIMAL, d DECIMAL(10, 2), wa DECIMAL ARRAY, da DECIMAL(10, 2) ARRAY);
+                CREATE VIEW arrays AS SELECT id, wa = da AS eq, wa < da AS lt,
+                    ARRAY[wa] IS NOT DISTINCT FROM ARRAY[da] AS nested FROM T;
+                CREATE VIEW maps AS SELECT id, MAP[1, w] = MAP[1, d] AS vals, MAP[w, 1] = MAP[d, 1] AS keys FROM T;
+                CREATE VIEW rws AS SELECT id, ROW(w, 1) IS NOT DISTINCT FROM ROW(d, 1) AS same,
+                    ARRAY[ROW(w, 1)] = ARRAY[ROW(d, 1)] AS nested FROM T;""");
+        ccs.stepMultiView("""
+                INSERT INTO T VALUES (1, 4, 4.75, ARRAY[4], ARRAY[4.75]), (2, 5, 5, ARRAY[5], ARRAY[5]),
+                    (3, 4, 3.99, ARRAY[4], ARRAY[3.99]);""", Map.of("arrays", """
+                 id | eq    | lt    | nested | weight
+                --------------------------------------
+                 1  | false | true  | false  | 1
+                 2  | true  | false | true   | 1
+                 3  | false | false | false  | 1""", "maps", """
+                 id | vals  | keys  | weight
+                -----------------------------
+                 1  | false | false | 1
+                 2  | true  | true  | 1
+                 3  | false | false | 1""", "rws", """
+                 id | same  | nested | weight
+                ------------------------------
+                 1  | false | false  | 1
+                 2  | true  | true   | 1
+                 3  | false | false  | 1"""));
+    }
 }

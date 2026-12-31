@@ -121,6 +121,43 @@ but always return a Boolean value (sometimes nullable):
   </tr>
 </table>
 
+## Comparing numbers of different types {#comparing-numbers}
+
+To compare two numbers of different types, the compiler converts them
+to a common type:
+
+| Types of the operands | Common type |
+|-----------------------|-------------|
+| two signed integer types | the wider type |
+| `DECIMAL(p1, s1)` and `DECIMAL(p2, s2)` | `DECIMAL(p, s)`, where `s` is the larger of `s1` and `s2`, and `p` leaves enough digits before the decimal point for both types |
+| `DECIMAL` and a signed integer type | the same rule; the integer type counts as a `DECIMAL` with scale 0 |
+| `REAL` or `DOUBLE`, and a signed integer type or `DECIMAL` | the floating point type |
+| `REAL` and `DOUBLE` | `DOUBLE` |
+
+The conversion to a `DECIMAL` type does not round, so the comparison is
+exact: the `DECIMAL(5, 0)` value `4` is less than the `DECIMAL(5, 2)`
+value `4.75`.  The conversion to a floating point type can round, so
+two different numbers can compare as equal.
+
+A `DECIMAL` type has at most 38 digits.  When the common type needs
+more, it is `DECIMAL(38, s)`.  A value that has more than `38 - s`
+digits before the decimal point does not fit in this type, and the
+comparison causes a run time error.  For example:
+
+```sql
+CREATE TABLE prices(total DECIMAL, price DECIMAL(10, 2));
+CREATE VIEW v AS SELECT * FROM prices WHERE total = price;
+```
+
+The type of `total` is `DECIMAL(38, 0)`, so both columns are converted to
+`DECIMAL(38, 2)`, and a `total` with more than 36 digits causes an error.
+A smaller precision for `total`, such as `DECIMAL(30, 0)`, avoids it.
+
+These rules apply to `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `IS [NOT]
+DISTINCT FROM`, `IN`, comparisons with `SOME` or `ANY`, `CASE x WHEN v`,
+and the shared columns of `NATURAL JOIN` and `JOIN ... USING`.  They also
+apply to the numbers inside `ARRAY`, `MAP`, and `ROW` values.
+
 ## Comparing floating point values {#comparing-floating-point-values}
 
 Floating point arithmetic rounds its results, so two computations of
