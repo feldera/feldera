@@ -2526,6 +2526,13 @@ fn check_unordered(
 /// `exactly_once` model, so the Kafka output is the fault-tolerant one.
 fn check_output_errors(engine: &dyn PipelineTestEngine, topic: &str, fault_tolerant: bool) {
     init_test_logger();
+    // The local port of a client connection refuses other connections, because
+    // nothing listens on it, and no other process can take it while the
+    // connection is open.  A socket that is bound but does not listen would not
+    // do: macOS drops a connection to it instead of refusing it.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let broker = client.local_addr().unwrap().to_string();
     // The connector retries until `initialization_timeout`, because the
     // broker could be down only for a short time.
     let mut config = json!({
@@ -2538,7 +2545,7 @@ fn check_output_errors(engine: &dyn PipelineTestEngine, topic: &str, fault_toler
                 "transport": {
                     "name": "kafka_output",
                     "config": {
-                        "bootstrap.servers": "localhost:11111",
+                        "bootstrap.servers": broker,
                         "topic": topic,
                         "initialization_timeout": "5s",
                     }
