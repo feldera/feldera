@@ -477,14 +477,20 @@ public class KeyAnalysis extends CircuitVisitor {
         this.copy(node);
     }
 
+    /** A view with LATENESS ignores late changes, so it can keep the old version of a row next to
+     * the new one.  A key which includes all the LATENESS columns has a single version. */
     @Override
     public void postorder(DBSPViewBaseOperator node) {
-        this.copy(node);
+        List<Column> lateness = new ArrayList<>();
+        for (int i = 0; i < node.metadata.size(); i++)
+            if (node.metadata.columns.get(i).lateness != null)
+                lateness.add(Column.none(i));
+        this.set(node, this.getKeys(node.input()).including(lateness), this.getEquivalence(node.input()));
         Logger.INSTANCE.belowLevel(this, 1)
                 .append("view ")
                 .appendSupplier(() -> node.viewName.name())
                 .append(" keys ")
-                .appendSupplier(() -> this.getKeys(node.input()).toString())
+                .appendSupplier(() -> this.getKeys(node.outputPort()).toString())
                 .newline();
     }
 

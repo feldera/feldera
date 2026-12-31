@@ -1,6 +1,7 @@
 package org.dbsp.sqlCompiler.compiler.visitors.outer.keys;
 
 import org.dbsp.sqlCompiler.ir.type.CollectionShape.Column;
+import org.dbsp.util.Linq;
 import org.dbsp.util.Logger;
 
 import java.util.ArrayList;
@@ -102,6 +103,11 @@ public final class Keys {
         for (KeyColumns key : this.keys)
             result.add(key.without(columns));
         return Keys.of(result);
+    }
+
+    /** The keys which include all the specified columns */
+    public Keys including(Collection<Column> columns) {
+        return Keys.of(Linq.where(this.keys, key -> Linq.all(columns, key::contains)));
     }
 
     /** Every key in the output rows of an operator; see {@link KeyColumns#map}. */

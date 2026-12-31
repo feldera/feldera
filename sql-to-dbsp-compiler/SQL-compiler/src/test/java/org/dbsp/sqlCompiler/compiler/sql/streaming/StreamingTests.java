@@ -1882,6 +1882,29 @@ public class StreamingTests extends StreamingTestBase {
         ccs.visit(visitor);
     }
 
+    /** The last change of group 1 deletes a late row; LATENESS ignores the deletion, so w has two rows
+     * for k = 1, and the self-join has 2 * 2 rows. */
+    @Test
+    public void issue8731() {
+        CompilerCircuitStream ccs = this.getCCS("""
+                CREATE TABLE t(k INT, ts INT);
+                CREATE LOCAL VIEW w AS SELECT k, MAX(ts) AS ts FROM t GROUP BY k;
+                LATENESS w.ts 0;
+                CREATE VIEW v AS SELECT a.k FROM w a LEFT JOIN w b ON a.k = b.k;""");
+        ccs.step("INSERT INTO t VALUES (1, 1);", """
+                 k | weight
+                ------------
+                 1 | 1""");
+        ccs.step("INSERT INTO t VALUES (2, 2);", """
+                 k | weight
+                ------------
+                 2 | 1""");
+        ccs.step("INSERT INTO t VALUES (1, 3);", """
+                 k | weight
+                ------------
+                 1 | 3""");
+    }
+
     /** A view's LATENESS declarations combine with the waterlines inferred for its other
      * columns (issue 1906): 'x' is filtered by its declaration, while 'ts' keeps the waterline
      * of table 't', so emit_final on 'ts' compiles and fires. */

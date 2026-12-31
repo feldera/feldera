@@ -150,6 +150,19 @@ public class KeyAnalysisTests extends SqlIoTest {
         this.assertKeys("CREATE VIEW v AS SELECT *, SUM(c) OVER (PARTITION BY a ORDER BY b) AS s FROM t;", "[[0, 1]]");
     }
 
+    /** A view with LATENESS can keep the old version of a row, except for a key with the LATENESS column */
+    @Test
+    public void viewWithLateness() {
+        this.assertNoKeys("""
+                CREATE LOCAL VIEW w AS SELECT a, MAX(c) AS c FROM m GROUP BY a;
+                LATENESS w.c 0;
+                CREATE VIEW v AS SELECT * FROM w;""");
+        this.assertKeys("""
+                CREATE LOCAL VIEW w AS SELECT a, b, MAX(c) AS c FROM m GROUP BY a, b;
+                LATENESS w.b 0;
+                CREATE VIEW v AS SELECT * FROM w;""", "[[0, 1]]");
+    }
+
     /** A column selected twice holds the same data in both places, so the key a distinct adds
      * names that data once instead of listing both columns. */
     @Test
