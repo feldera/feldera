@@ -602,20 +602,49 @@ public class SqlToRelCompiler implements IWritesLogs {
             super(typeFactory, validator);
         }
 
-        /** The type in which the comparison of two values is computed.
-         * A DECIMAL type compared with BIGINT UNSIGNED has enough digits for all BIGINT UNSIGNED values. */
+        /** The type in which the comparison of two values is computed */
         @Override
         @Nullable
         public RelDataType commonTypeForBinaryComparison(@Nullable RelDataType left, @Nullable RelDataType right) {
             RelDataType result = super.commonTypeForBinaryComparison(left, right);
-            if (result == null || result.getSqlTypeName() != SqlTypeName.DECIMAL
-                    || !Linq.any(List.of(left, right), t -> t.getSqlTypeName() == SqlTypeName.UBIGINT))
-                return result;
-            int scale = result.getScale();
-            int integerDigits = Math.max(CustomTypeFactory.UBIGINT_DIGITS, result.getPrecision() - scale);
-            // createSqlType limits the precision to the maximum
-            RelDataType decimal = this.factory.createSqlType(SqlTypeName.DECIMAL, integerDigits + scale, scale);
-            return this.factory.createTypeWithNullability(decimal, result.isNullable());
+            return result == null ? null : this.keepScale(result, left, right);
+        }
+
+        /** The type 'common' of 'left' and 'right', without rounding.
+         * If no DECIMAL type has enough digits for both values, Calcite lowers the scale, which rounds the values.
+         * Keep the larger scale, like Spark and DuckDB; the cast fails at runtime for a value that has too
+         * many digits before the decimal point. */
+        private RelDataType keepScale(RelDataType common, RelDataType left, RelDataType right) {
+            if (left.equals(right))
+                return common;
+            SqlTypeName name = common.getSqlTypeName();
+            RelDataType result;
+            if (name == SqlTypeName.DECIMAL && SqlTypeUtil.isExactNumeric(left) && SqlTypeUtil.isExactNumeric(right)) {
+                int integerDigits = common.getPrecision() - common.getScale();
+                if (Linq.any(List.of(left, right), t -> t.getSqlTypeName() == SqlTypeName.UBIGINT))
+                    integerDigits = Math.max(CustomTypeFactory.UBIGINT_DIGITS, integerDigits);
+                int scale = Math.max(left.getScale(), right.getScale());
+                // createSqlType limits the precision to the maximum
+                result = this.factory.createSqlType(SqlTypeName.DECIMAL, integerDigits + scale, scale);
+            } else if (left.getSqlTypeName() != name || right.getSqlTypeName() != name) {
+                return common;
+            } else if (name == SqlTypeName.ARRAY) {
+                result = this.factory.createArrayType(this.keepScale(
+                        common.getComponentType(), left.getComponentType(), right.getComponentType()), -1);
+            } else if (name == SqlTypeName.MAP) {
+                result = this.factory.createMapType(
+                        this.keepScale(common.getKeyType(), left.getKeyType(), right.getKeyType()),
+                        this.keepScale(common.getValueType(), left.getValueType(), right.getValueType()));
+            } else if (name == SqlTypeName.ROW) {
+                List<RelDataType> fields = new ArrayList<>();
+                for (int i = 0; i < common.getFieldCount(); i++)
+                    fields.add(this.keepScale(common.getFieldList().get(i).getType(),
+                            left.getFieldList().get(i).getType(), right.getFieldList().get(i).getType()));
+                result = this.factory.createStructType(common.getStructKind(), fields, common.getFieldNames());
+            } else {
+                return common;
+            }
+            return this.factory.createTypeWithNullability(result, common.isNullable());
         }
     }
 
