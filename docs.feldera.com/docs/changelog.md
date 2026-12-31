@@ -105,6 +105,10 @@ Source edition can be found on github.
   window functions. `FIRST_VALUE`, `LAST_VALUE`, and aggregates over a whole
   partition ignored the clause. `EXCLUDE NO OTHERS`, the default, is accepted.
 
+- Behavior change (SQL): `TIMESTAMPADD` of milliseconds, microseconds, or
+  nanoseconds to a `DATE` has type `TIMESTAMP`. The type was `DATE`, which
+  lost the time.
+
 - A support bundle with `no_user_data` now has `logs.txt`. Before, the option
   left out the log. The pipeline log lines at the debug level that give the
   text of an error, a panic message, or a value that a connector keeps out of

@@ -46,6 +46,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import org.apache.calcite.avatica.util.TimeUnit;
 
 import static java.util.Objects.requireNonNull;
 import static org.apache.calcite.sql.type.OperandTypes.*;
@@ -121,6 +122,7 @@ public class CustomFunctions {
         this.functions.add(SequenceFunction.INSTANCE);
         this.functions.add(SignFunction.INSTANCE);
         this.functions.add(SplitPartFunction.INSTANCE);
+        this.functions.add(TimestampAddFunction.INSTANCE);
         this.functions.add(ToIntFunction.INSTANCE);
         this.functions.add(ToJsonFunction.INSTANCE);
         this.functions.add(TruncFunction.INSTANCE);
@@ -475,6 +477,41 @@ public class CustomFunctions {
                     """
                     runtime_aggtest/illarg_tests2/test_{date_time_fn,numeric_type_fn}.py|
                     runtime_aggtest/unsigned_int_tests/test_un_int_arith_fn.py""");
+        }
+    }
+
+    /** Calcite gives TIMESTAMPADD of milliseconds, microseconds, or nanoseconds to a DATE the type DATE,
+     * which loses the time */
+    // TODO: use the Calcite function when https://issues.apache.org/jira/browse/CALCITE-8129 is fixed
+    public static class TimestampAddFunction extends NonOptimizedFunction {
+        public static final TimestampAddFunction INSTANCE = new TimestampAddFunction();
+
+        private TimestampAddFunction() {
+            super("TIMESTAMPADD", SqlKind.TIMESTAMP_ADD, TimestampAddFunction::returnType,
+                    SqlStdOperatorTable.TIMESTAMP_ADD.getOperandTypeChecker(), SqlFunctionCategory.TIMEDATE,
+                    "datetime#timestampadd", "runtime_aggtest/illarg_tests2/test_date_time_fn.py");
+        }
+
+        public static boolean isSubsecond(@Nullable TimeUnit unit) {
+            return unit == TimeUnit.MILLISECOND || unit == TimeUnit.MICROSECOND || unit == TimeUnit.NANOSECOND;
+        }
+
+        static RelDataType returnType(SqlOperatorBinding binding) {
+            RelDataType type = SqlStdOperatorTable.TIMESTAMP_ADD.inferReturnType(binding);
+            if (type.getSqlTypeName() != SqlTypeName.DATE
+                    || !isSubsecond(binding.getOperandLiteralValue(0, TimeUnit.class)))
+                return type;
+            RelDataTypeFactory factory = binding.getTypeFactory();
+            return factory.createTypeWithNullability(
+                    factory.createSqlType(SqlTypeName.TIMESTAMP), type.isNullable());
+        }
+
+        @Override
+        public void validateCall(SqlCall call, SqlValidator validator,
+                                 SqlValidatorScope scope, SqlValidatorScope operandScope) {
+            SqlCall calciteCall = SqlStdOperatorTable.TIMESTAMP_ADD.createCall(
+                    call.getParserPosition(), call.getOperandList());
+            SqlStdOperatorTable.TIMESTAMP_ADD.validateCall(calciteCall, validator, scope, operandScope);
         }
     }
 

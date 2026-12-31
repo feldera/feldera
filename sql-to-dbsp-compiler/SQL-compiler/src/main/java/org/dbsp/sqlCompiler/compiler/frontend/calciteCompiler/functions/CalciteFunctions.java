@@ -448,8 +448,6 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
                     """
                     runtime_aggtest/illarg_tests2/test_{date_time_fn,numeric_type_fn}.py|
                     runtime_aggtest/unsigned_int_tests/test_un_int_arith_fn.py""", false),
-            new Func(SqlStdOperatorTable.TIMESTAMP_ADD, "TIMESTAMPADD", SqlLibrary.STANDARD,
-                    "datetime#timestampadd","runtime_aggtest/illarg_tests2/test_date_time_fn.py", false),
             new Func(SqlStdOperatorTable.TIMESTAMP_DIFF, "TIMESTAMPDIFF", SqlLibrary.STANDARD,
                     "datetime#date_timestampdiff,datetime#timestamp_timestampdiff",
                     "runtime_aggtest/illarg_tests2/test_date_time_fn.py", false),
@@ -749,7 +747,7 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
         return SqlOperatorTables.chain(
                 // Every standard library function that Feldera defines again must be hidden here.
                 // The lookup finds this table first, so otherwise the Calcite function is used.
-                // These are the JSON_* functions, ABS, MOD, ROUND, SIGN, TUMBLE, HOP, SESSION, and %.
+                // These are the JSON_* functions, ABS, MOD, ROUND, SIGN, TIMESTAMPADD, TUMBLE, HOP, SESSION, and %.
                 new HidingOperatorTable(
                         SqlLibraryOperatorTableFactory.INSTANCE.getOperatorTable(SqlLibrary.STANDARD),
                         operator -> operator.getName().startsWith("JSON_") ||
@@ -757,6 +755,7 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
                                 operator == SqlStdOperatorTable.MOD ||
                                 operator == SqlStdOperatorTable.ROUND ||
                                 operator == SqlStdOperatorTable.SIGN ||
+                                operator == SqlStdOperatorTable.TIMESTAMP_ADD ||
                                 operator == SqlStdOperatorTable.TUMBLE ||
                                 operator == SqlStdOperatorTable.HOP ||
                                 operator == SqlStdOperatorTable.SESSION ||

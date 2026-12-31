@@ -7,6 +7,7 @@ import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDataTypeSpec;
 import org.apache.calcite.sql.SqlIdentifier;
 import org.apache.calcite.sql.SqlIntervalQualifier;
+import org.apache.calcite.sql.SqlJdbcFunctionCall;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlLiteral;
 import org.apache.calcite.sql.SqlNode;
@@ -32,12 +33,14 @@ import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRange;
 import org.dbsp.sqlCompiler.compiler.errors.UnimplementedException;
 import org.dbsp.sqlCompiler.compiler.errors.UnsupportedException;
 import org.dbsp.sqlCompiler.compiler.frontend.TypeCompiler;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions.TimestampAddFunction;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlSafeCastFunction;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer.RejectUnsupportedPlans;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
+import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -105,6 +108,17 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
         RelDataType type = Utilities.last(fields).getValue();
         list.set(list.size() - 1, column);
         fields.set(fields.size() - 1, Map.entry(name, type));
+    }
+
+    /** Replace {fn TIMESTAMPADD(...)}, for which Calcite uses its own operator, with TIMESTAMPADD(...) */
+    // TODO: remove this method when https://issues.apache.org/jira/browse/CALCITE-8129 is fixed
+    @Override
+    @Nullable
+    protected SqlNode performUnconditionalRewrites(@Nullable SqlNode node, boolean underFrom) {
+        if (node instanceof SqlCall call && call.getOperator() instanceof SqlJdbcFunctionCall function
+                && function.getName().equals("{fn TIMESTAMPADD}"))
+            node = TimestampAddFunction.INSTANCE.createCall(call.getParserPosition(), call.getOperandList());
+        return super.performUnconditionalRewrites(node, underFrom);
     }
 
     @Override

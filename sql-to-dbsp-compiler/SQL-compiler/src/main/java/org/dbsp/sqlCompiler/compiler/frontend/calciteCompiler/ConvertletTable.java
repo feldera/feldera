@@ -105,6 +105,7 @@ import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions.ModFunction;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions.PercentRemainderOperator;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions.TimestampAddFunction;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlSafeCastFunction;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -339,7 +340,7 @@ public class ConvertletTable extends ReflectiveConvertletTable {
         final SqlRexConvertlet floorCeilConvertlet = new ConvertletTable.FloorCeilConvertlet();
         registerOp(SqlStdOperatorTable.FLOOR, floorCeilConvertlet);
         registerOp(SqlStdOperatorTable.CEIL, floorCeilConvertlet);
-        registerOp(SqlStdOperatorTable.TIMESTAMP_ADD, new ConvertletTable.TimestampAddConvertlet());
+        registerOp(TimestampAddFunction.INSTANCE, new ConvertletTable.TimestampAddConvertlet());
         registerOp(SqlStdOperatorTable.TIMESTAMP_DIFF,
                 new ConvertletTable.TimestampDiffConvertlet());
 
@@ -2037,8 +2038,10 @@ public class ConvertletTable extends ReflectiveConvertletTable {
                                     rexBuilder.makeIntervalLiteral(multiplier, qualifier), op1);
             }
 
-            return rexBuilder.makeCall(pos, SqlStdOperatorTable.DATETIME_PLUS,
-                    op2, interval2Add);
+            // Differs from Calcite, where a DATE plus a fraction of a second is a DATE
+            RexNode start = TimestampAddFunction.isSubsecond(unit) && op2.getType().getSqlTypeName() == SqlTypeName.DATE ?
+                    rexBuilder.makeCast(pos, type, op2) : op2;
+            return rexBuilder.makeCall(pos, SqlStdOperatorTable.DATETIME_PLUS, start, interval2Add);
         }
     }
 

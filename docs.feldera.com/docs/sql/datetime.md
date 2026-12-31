@@ -234,7 +234,7 @@ integer or floating point type rounds down to whole milliseconds.
   <tr>
     <td><a id="timestampadd"></a><code>TIMESTAMPADD</code>(<em>unit</em>, integer, timestamp)</td>
     <td></td>
-    <td>Adding anything to a <code>TIMESTAMP</code> value produces <code>TIMESTAMP</code> result; Adding an interval of hours, minutes, or seconds to a <code>DATE</code> produces a <code>TIMESTAMP</code> result; Adding an interval of days, months, or longer to a <code>DATE</code> produces a <code>DATE</code> result; Adding an interval of hours, minutes, or seconds to a <code>TIME</code> produces a <code>TIME</code> result. </td>
+    <td>Adding anything to a <code>TIMESTAMP</code> value produces <code>TIMESTAMP</code> result; Adding an interval of hours, minutes, seconds, or fractions of a second to a <code>DATE</code> produces a <code>TIMESTAMP</code> result; Adding an interval of days, months, or longer to a <code>DATE</code> produces a <code>DATE</code> result; Adding an interval of hours, minutes, or seconds to a <code>TIME</code> produces a <code>TIME</code> result. </td>
      <td>Adds an interval in the specified unit to a timestamp or date/time literal. The added value can be negative.</td>
      <td></td>
    </tr>
