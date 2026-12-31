@@ -19,6 +19,7 @@ import org.apache.calcite.rel.core.Uncollect;
 import org.apache.calcite.rel.core.Values;
 import org.apache.calcite.rel.hint.Hintable;
 import org.apache.calcite.rel.hint.RelHint;
+import org.apache.calcite.rel.logical.LogicalTableScan;
 import org.apache.calcite.rel.rules.CoreRules;
 import org.apache.calcite.rel.rules.PruneEmptyRules;
 import org.apache.calcite.rel.rules.SingleValuesOptimizationRules;
@@ -30,6 +31,7 @@ import org.apache.calcite.util.ImmutableBitSet;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
 import org.dbsp.sqlCompiler.compiler.IErrorReporter;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.SqlToRelCompiler;
+import org.dbsp.util.Linq;
 import org.dbsp.util.IWritesLogs;
 import org.dbsp.util.Logger;
 
@@ -51,6 +53,26 @@ public class CalciteOptimizer implements IWritesLogs {
             strippedInputs.add(stripRecursively(input));
         }
         return stripped.copy(node.getTraitSet(), strippedInputs);
+    }
+
+    /** A copy of the plan 'node' that shares no node with the original */
+    static RelNode copyPlan(RelNode node) {
+        if (node instanceof LogicalTableScan scan)
+            // TableScan.copy returns the same object
+            return LogicalTableScan.create(scan.getCluster(), scan.getTable(), scan.getHints());
+        return node.copy(node.getTraitSet(), Linq.map(node.getInputs(), CalciteOptimizer::copyPlan));
+    }
+
+    /** Give the right input of each Correlate nodes of its own.  A HEP planner merges equal nodes, so
+     * a subquery can share a scan with the rest of the plan.  The decorrelator adds columns to the nodes of
+     * a subquery, and looks up what it added by node, so it would use these columns for the other scan too. */
+    static RelNode separateSubqueries(RelNode node) {
+        if (!containsCorrelate(node))
+            return node;
+        List<RelNode> inputs = Linq.map(node.getInputs(), CalciteOptimizer::separateSubqueries);
+        if (node instanceof Correlate)
+            inputs = List.of(inputs.get(0), copyPlan(inputs.get(1)));
+        return node.copy(node.getTraitSet(), inputs);
     }
 
     public static boolean containsCorrelate(RelNode node) {
@@ -568,7 +590,7 @@ public class CalciteOptimizer implements IWritesLogs {
 
             @Override
             public RelNode optimize(RelNode rel, int level) {
-                return RelDecorrelator.decorrelateQuery(rel, CalciteOptimizer.this.builder);
+                return RelDecorrelator.decorrelateQuery(separateSubqueries(rel), CalciteOptimizer.this.builder);
             }
 
             @Override

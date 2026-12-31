@@ -28,7 +28,8 @@ public class InnerDecorrelator
                 return;
         }
 
-        RelNode rel = RelDecorrelator.decorrelateQuery(stripped, call.builder());
+        RelNode rel = RelDecorrelator.decorrelateQuery(
+                CalciteOptimizer.separateSubqueries(stripped), call.builder());
         if (rel != null
                 && !CalciteOptimizer.containsCorrelate(rel)
                 // This is necessary due to https://issues.apache.org/jira/browse/CALCITE-8073
