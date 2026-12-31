@@ -350,6 +350,8 @@ public class CalciteOptimizer implements IWritesLogs {
         removeSubqueries.addRuleCollection(0,
                 // First: the rules below would turn the IN sub-query into a join
                 new InUnnestToInListRule(),
+                // Before JOIN_SUB_QUERY_TO_CORRELATE, which is wrong for the joins that this rule rejects
+                new RejectJoinSubQueryRule(),
                 CoreRules.FILTER_SUB_QUERY_TO_CORRELATE,
                 CoreRules.PROJECT_SUB_QUERY_TO_CORRELATE,
                 CoreRules.JOIN_SUB_QUERY_TO_CORRELATE);
