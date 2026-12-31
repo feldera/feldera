@@ -20,6 +20,57 @@ import java.util.List;
 import java.util.Map;
 
 public class Regression4Tests extends SqlIoTest {
+    /** ROLLUP and CUBE with duplicate grouping sets are rejected */
+    @Test
+    public void issue8537() {
+        for (String group : List.of("ROLLUP (a, a)", "ROLLUP (a, t.A)", "ROLLUP (a, b, a)",
+                "ROLLUP ((a, b), b)", "ROLLUP (a + 1, a + 1)", "GROUPING SETS (b, ROLLUP (a, a))"))
+            this.statementsFailingInCompilation("CREATE TABLE t (a INT, b INT);\n" +
+                    "CREATE VIEW v AS SELECT MAX(a), COUNT(*) FROM t GROUP BY " + group, """
+                    ROLLUP with a repeated column
+                    This is tracked by issue https://github.com/feldera/feldera/issues/8537
+                    Use GROUPING SETS instead""");
+        for (String group : List.of("CUBE (a, a)", "CUBE (b, (a, b))"))
+            this.statementsFailingInCompilation("CREATE TABLE t (a INT, b INT);\n" +
+                    "CREATE VIEW v AS SELECT COUNT(*) FROM t GROUP BY " + group,
+                    "CUBE with a repeated column");
+
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (a INT, b INT, c INT);
+                CREATE VIEW g AS SELECT a, COUNT(*) AS n FROM t GROUP BY GROUPING SETS ((a, a), (a), ());
+                CREATE VIEW d AS SELECT a, COUNT(*) AS n FROM t GROUP BY DISTINCT ROLLUP (a, a);
+                CREATE VIEW r AS SELECT a, b, c, COUNT(*) AS n FROM t GROUP BY ROLLUP ((a, b), (b, c));
+                CREATE VIEW s AS SELECT a, b, COUNT(*) AS n FROM t GROUP BY ROLLUP (a, (a, b));
+                CREATE VIEW q AS SELECT a, b, c, COUNT(*) AS n FROM t GROUP BY CUBE ((a, b), (b, c));""");
+        ccs.stepMultiView("INSERT INTO t VALUES (1, 2, 3);", Map.of("g", """
+                 a | n | weight
+                ----------------
+                 1 | 1 | 1
+                 1 | 1 | 1
+                   | 1 | 1""", "d", """
+                 a | n | weight
+                ----------------
+                 1 | 1 | 1
+                   | 1 | 1""", "r", """
+                 a | b | c | n | weight
+                ------------------------
+                 1 | 2 | 3 | 1 | 1
+                 1 | 2 |   | 1 | 1
+                   |   |   | 1 | 1""", "s", """
+                 a | b | n | weight
+                --------------------
+                 1 | 2 | 1 | 1
+                 1 |   | 1 | 1
+                   |   | 1 | 1""", "q", """
+                 a | b | c | n | weight
+                ------------------------
+                 1 | 2 | 3 | 1 | 1
+                 1 | 2 |   | 1 | 1
+                   | 2 | 3 | 1 | 1
+                   |   |   | 1 | 1"""));
+    }
+
     /** A HAVING condition that reads no columns removes the row of an empty grouping set */
     @Test
     public void issue8456() {
