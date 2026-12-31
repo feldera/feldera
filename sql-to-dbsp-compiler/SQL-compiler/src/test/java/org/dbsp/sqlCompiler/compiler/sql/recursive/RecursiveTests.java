@@ -621,6 +621,15 @@ public class RecursiveTests extends BaseSQLTests {
         sql = "DECLARE RECURSIVE VIEW V(v INT);";
         this.shouldWarn(sql, "Unused view declaration");
 
+        // Declared recursive view used but not defined
+        this.statementsFailingInCompilation("""
+                DECLARE RECURSIVE VIEW V(v INT);
+                CREATE VIEW W AS SELECT v FROM V;""", """
+                error: View not defined: Recursive view 'v' is declared but not defined
+                    1|DECLARE RECURSIVE VIEW V(v INT);
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                    2|CREATE VIEW W AS SELECT v FROM V;""");
+
         // Recursive view is not recursive
         sql = """
                 DECLARE RECURSIVE VIEW V(v INT NOT NULL);
