@@ -16048,6 +16048,11 @@
                 "nullable": true,
                 "minimum": 0
               },
+              "max_transaction_size": {
+                "type": "string",
+                "description": "Largest size of one Redis transaction, such as `\"256Mi\"`. Not set by\ndefault.\n\nWithout this setting, the connector writes each batch as one transaction\n(`MULTI`/`EXEC`), so a reader sees all of a batch or none of it. Redis\n7.4 and later do not accept a transaction that is larger than the\nserver's `client-query-buffer-limit` (1 GiB by default), so a batch that\nis larger than that limit is lost.\n\nWith this setting, the connector writes a larger batch as several\ntransactions, each bounded by this size. A reader can then see a part of\na batch. A key that the batch updates never disappears between two\ntransactions: the connector sends no `DEL` for a key that the batch\nsets, and sends the other `DEL` commands after every `SET` of the batch.\nAn update that is larger than this size gets a transaction of its own.\n\nRedis counts each `SET` as the length of its key and value plus 27\nbytes, and each `DEL` as the length of its key plus 19 bytes. Set this\nbelow the server's `client-query-buffer-limit`. It must be greater\nthan 0.",
+                "nullable": true
+              },
               "timeout": {
                 "type": "string",
                 "description": "Time limit for each network operation, for example `10s`.\n\nThe connector waits at most this long to connect to Redis, and to send\neach part of about 8 MiB of a batch. Redis replies to a batch only after\nit runs the whole transaction, so the connector waits longer for that\nreply while Redis is busy. On a slow network, increase this value.\n\nStopping the pipeline ends any wait immediately. Defaults to `10s`.",
