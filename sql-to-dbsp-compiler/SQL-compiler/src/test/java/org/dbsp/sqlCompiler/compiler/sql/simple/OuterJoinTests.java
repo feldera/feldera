@@ -19,6 +19,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.List;
+import java.util.Map;
 
 public class OuterJoinTests extends SqlIoTest {
     @Override
@@ -896,5 +897,50 @@ public class OuterJoinTests extends SqlIoTest {
                  x | y | y | x | weight
                 ------------------------
                  0 |   |   |   | 1""");
+    }
+
+    /** A second USING or NATURAL join on the common column of a RIGHT or FULL join is rejected;
+     * the error suggests an equivalent program */
+    @Test
+    public void issue8563() {
+        String tables = """
+                CREATE TABLE t1 (k INT, x INT);
+                CREATE TABLE t2 (k INT, y INT);
+                CREATE TABLE t3 (k INT, z INT);
+                """;
+        for (String join : List.of(
+                "t1 FULL JOIN t2 USING (k) JOIN t3 USING (k)",
+                "t1 RIGHT JOIN t2 USING (k) JOIN t3 USING (k)",
+                "t1 NATURAL FULL JOIN t2 NATURAL LEFT JOIN t3",
+                "t1 LEFT JOIN t2 USING (k) FULL JOIN t3 USING (k) JOIN t1 AS t4 USING (k)",
+                "t3 JOIN (t1 FULL JOIN t2 USING (k)) USING (k)"))
+            this.statementsFailingInCompilation(tables + "CREATE VIEW v AS SELECT z FROM " + join + ";", """
+                    Column 'k' is the common column of a RIGHT or FULL join and of another join with USING or NATURAL.
+                    This is tracked by issue https://github.com/feldera/feldera/issues/8563
+                    You can write the RIGHT or FULL join as a subquery, for example (SELECT * FROM a FULL JOIN b USING (k)) AS t.""");
+        // Validated on Postgres
+        var ccs = this.getCCS(tables + """
+                CREATE VIEW fulljoin AS SELECT k, x, y, z FROM
+                  (SELECT * FROM t1 FULL JOIN t2 USING (k)) AS t JOIN t3 USING (k);
+                CREATE VIEW rightjoin AS SELECT k, x, y, z FROM
+                  (SELECT * FROM t1 RIGHT JOIN t2 USING (k)) AS t JOIN t3 USING (k);
+                CREATE VIEW last AS SELECT k, x, y, z FROM t1 LEFT JOIN t2 USING (k) FULL JOIN t3 USING (k);""");
+        ccs.stepMultiView("""
+                INSERT INTO t1 VALUES (1, 10), (2, 11);
+                INSERT INTO t2 VALUES (2, 20), (3, 21);
+                INSERT INTO t3 VALUES (1, 30), (3, 31), (4, 32);""", Map.of("fulljoin", """
+                 k | x | y | z | weight
+                ------------------------
+                 1 | 10 |    | 30 | 1
+                 3 |    | 21 | 31 | 1""", "rightjoin", """
+                 k | x | y | z | weight
+                ------------------------
+                 3 |    | 21 | 31 | 1""", "last", """
+                 k | x | y | z | weight
+                ------------------------
+                 1 | 10 |    | 30 | 1
+                 2 | 11 | 20 |    | 1
+                 3 |    |    | 31 | 1
+                 4 |    |    | 32 | 1"""));
     }
 }
