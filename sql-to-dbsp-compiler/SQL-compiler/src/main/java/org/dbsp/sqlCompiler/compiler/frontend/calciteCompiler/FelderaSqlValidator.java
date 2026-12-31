@@ -227,6 +227,39 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
         super.validateHavingClause(select);
     }
 
+    /** Throw if the only aggregates of 'select' are inside OVER in ORDER BY, or in the WINDOW clause.
+     * Calcite rejects the other aggregates in the ORDER BY of a SELECT that is not an aggregate query,
+     * but does not find these, and then the SELECT returns all the input rows. */
+    // TODO: remove this check when https://issues.apache.org/jira/browse/CALCITE-8137 is fixed
+    @Override
+    protected void validateOrderList(SqlSelect select) {
+        if (!this.isAggregate(select)) {
+            SqlBasicVisitor<Void> findAggregate = new SqlBasicVisitor<>() {
+                @Override
+                public Void visit(SqlCall call) {
+                    if (call.isA(SqlKind.QUERY))
+                        return null;
+                    boolean hasAggregate = switch (call.getKind()) {
+                        case WINDOW -> isOverAggregateWindow(call);
+                        case OVER -> windowFunction(call) instanceof SqlCall function &&
+                                Linq.any(function.getOperandList(), o -> isOverAggregateWindow(o));
+                        default -> false;
+                    };
+                    if (hasAggregate)
+                        throw new UnimplementedException("Aggregate expression is illegal in the ORDER BY or WINDOW " +
+                                "clause of a SELECT that is not an aggregate query.",
+                                8697, "You can add GROUP BY () to the SELECT.",
+                                CalciteObject.create(sourcePositionRemap.apply(call.getParserPosition())));
+                    return super.visit(call);
+                }
+            };
+            select.getWindowList().accept(findAggregate);
+            if (select.getOrderList() != null)
+                select.getOrderList().accept(findAggregate);
+        }
+        super.validateOrderList(select);
+    }
+
     /** True if the expression has a ROW type */
     private boolean isRow(SqlValidatorScope scope, SqlNode expression) {
         return this.deriveType(scope, expression).isStruct();
