@@ -27,6 +27,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPNoopOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateLinearPostprocessRetainKeysOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPNegateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPPartitionedRollingAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPPositiveOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPPrimitiveAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPRankOperator;
@@ -561,6 +562,17 @@ public class KeyAnalysis extends CircuitVisitor {
     @Override
     public void postorder(DBSPAggregateOperatorBase node) {
         this.aggregate(node);
+    }
+
+    /** One row for each value of the order column in a partition.  The index is the partition,
+     * and the first value column is the order column. */
+    @Override
+    public void postorder(DBSPPartitionedRollingAggregateOperator node) {
+        if (!(node.outputPort().getShape() instanceof IndexedShape shape))
+            return;
+        List<Column> partitionAndOrder = new ArrayList<>(shape.indexColumns());
+        partitionAndOrder.add(Column.value(0));
+        this.set(node, Keys.of(ColumnEquivalence.NONE.keyOf(partitionAndOrder)));
     }
 
     @Override

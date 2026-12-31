@@ -143,6 +143,13 @@ public class KeyAnalysisTests extends SqlIoTest {
         this.assertKeys("CREATE VIEW v AS SELECT DISTINCT b, c FROM m;", "[[0, 1]]");
     }
 
+    /** A window aggregate has one row for each order value, not one for each partition */
+    @Test
+    public void windowAggregate() {
+        this.assertNoKeys("CREATE VIEW v AS SELECT a, SUM(c) OVER (PARTITION BY a ORDER BY b) AS s FROM t;");
+        this.assertKeys("CREATE VIEW v AS SELECT *, SUM(c) OVER (PARTITION BY a ORDER BY b) AS s FROM t;", "[[0, 1]]");
+    }
+
     /** A column selected twice holds the same data in both places, so the key a distinct adds
      * names that data once instead of listing both columns. */
     @Test
