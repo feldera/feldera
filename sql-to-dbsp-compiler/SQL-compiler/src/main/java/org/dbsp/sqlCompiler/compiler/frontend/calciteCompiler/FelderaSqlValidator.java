@@ -254,6 +254,14 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
             throw new UnsupportedException("Window function " + Utilities.singleQuote(function.getName()) +
                     " does not support FILTER.\n" +
                     WINDOW_CLAUSES_DOCUMENTATION.citation(), this.getPositionRange(call));
+        // Calcite replaces the FILTER with a CASE that gives NULL for the other rows
+        // TODO: remove this check when https://issues.apache.org/jira/browse/CALCITE-8131 is fixed
+        if (!function.skipsNullInputs() && over.operand(0).getKind() == SqlKind.FILTER)
+            throw new UnimplementedException("Window function " + Utilities.singleQuote(function.getName()) +
+                    " does not support FILTER.", 8546,
+                    "If the values are never NULL, you can use " + function.getName() +
+                            "(CASE WHEN condition THEN value END) IGNORE NULLS.",
+                    CalciteObject.create(this.sourcePositionRemap.apply(call.getParserPosition())));
     }
 
     /** Throw if 'call' applies SIMILAR TO, MODE(DISTINCT), WITHIN DISTINCT, or a window function

@@ -1038,6 +1038,30 @@ public class WindowTests extends ScottBaseTests {
                     "Not supported: Window function '" + function + "' does not support FILTER.");
     }
 
+    /** A window ARRAY_AGG with FILTER is rejected; the error suggests an equivalent program */
+    @Test
+    public void issue8546() {
+        for (String window : List.of("()", "(ORDER BY x)", "w"))
+            this.statementsFailingInCompilation(
+                    "CREATE TABLE t (x INT); CREATE VIEW v AS SELECT ARRAY_AGG(x) FILTER (WHERE x > 3) OVER " +
+                            window + " FROM t WINDOW w AS (PARTITION BY x);", """
+                    Window function 'ARRAY_AGG' does not support FILTER.
+                    This is tracked by issue https://github.com/feldera/feldera/issues/8546
+                    If the values are never NULL, you can use ARRAY_AGG(CASE WHEN condition THEN value END) IGNORE NULLS.""");
+        // Validated on Postgres using ARRAY_AGG(x) FILTER (WHERE x > 3)
+        var ccs = this.getCCS("""
+                CREATE TABLE t (p INT, x INT NOT NULL);
+                CREATE VIEW v AS SELECT p, x,
+                  ARRAY_AGG(CASE WHEN x > 3 THEN x END) IGNORE NULLS OVER (PARTITION BY p) AS a FROM t;""");
+        ccs.step("INSERT INTO t VALUES (1, 1), (1, 5), (1, 7), (2, 4);", """
+                 p | x | a | weight
+                --------------------
+                 1 | 1 | { 5, 7 } | 1
+                 1 | 5 | { 5, 7 } | 1
+                 1 | 7 | { 5, 7 } | 1
+                 2 | 4 | { 4 } | 1""");
+    }
+
     /** A window that refers to a named window keeps its frame, and the PARTITION BY of all windows it refers to */
     @Test
     public void issue8531() {
