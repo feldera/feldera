@@ -2839,18 +2839,8 @@ public class CalciteToDBSPCompiler extends RelVisitor
             }
 
             // If we ignore ORDER BY this is the result.
-            boolean done = this.options.languageOptions.ignoreOrderBy;
-            // We can also ignore the order by for ancestor nodes that do not care about it.
-            // Perhaps the optimizer should have handled this case.
-            if (!this.ancestors.isEmpty()) {
-                RelNode last = Utilities.last(this.ancestors);
-                if (last instanceof LogicalAggregate ||
-                        last instanceof LogicalProject ||
-                        last instanceof LogicalJoin ||
-                        last instanceof LogicalAsofJoin) {
-                    done = true;
-                }
-            }
+            // Only the root of a view produces ordered rows: every other operator reads an unordered collection.
+            boolean done = this.options.languageOptions.ignoreOrderBy || !this.ancestors.isEmpty();
             if (sort.getCollation().getFieldCollations().isEmpty())
                 // We don't really need to sort; this is just a limit operator
                 done = true;

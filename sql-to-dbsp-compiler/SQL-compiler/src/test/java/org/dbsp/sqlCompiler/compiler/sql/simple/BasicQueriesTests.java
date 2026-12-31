@@ -60,6 +60,7 @@ import org.junit.Assume;
 import org.junit.Test;
 
 import java.math.BigDecimal;
+import java.util.Map;
 
 /**
  * Basic queries over a single table.
@@ -1146,5 +1147,44 @@ public class BasicQueriesTests extends BaseSQLTests {
         this.testQuery(query, new DBSPZSetExpression(
                 new DBSPArrayExpression(E1, E0)
         ));
+    }
+
+    @Test
+    public void innerOrderByLimit() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (id INT, x INT);
+                CREATE VIEW unionall AS (SELECT id, x FROM t ORDER BY x LIMIT 2) UNION ALL SELECT id, x FROM t;
+                CREATE VIEW exc AS SELECT id, x FROM t EXCEPT (SELECT id, x FROM t ORDER BY x LIMIT 2);
+                CREATE VIEW inter AS (SELECT id, x FROM t ORDER BY x LIMIT 2) INTERSECT SELECT id, x FROM t;
+                CREATE VIEW filtered AS SELECT * FROM (SELECT id, x FROM t ORDER BY x LIMIT 2) s WHERE id > 1;
+                CREATE VIEW win AS SELECT id, x, ROW_NUMBER() OVER (ORDER BY id) AS rn
+                    FROM (SELECT id, x FROM t ORDER BY x LIMIT 2) s;
+                CREATE VIEW skipped AS (SELECT id, x FROM t ORDER BY x LIMIT 1 OFFSET 1) UNION ALL SELECT 0, 0;""");
+        ccs.stepMultiView("INSERT INTO t VALUES (1, 30), (2, 20), (3, 10);", Map.of("unionall", """
+                 id | x | weight
+                -----------------
+                 1 | 30 | 1
+                 2 | 20 | 2
+                 3 | 10 | 2""", "exc", """
+                 id | x | weight
+                -----------------
+                 1 | 30 | 1""", "inter", """
+                 id | x | weight
+                -----------------
+                 2 | 20 | 1
+                 3 | 10 | 1""", "filtered", """
+                 id | x | weight
+                -----------------
+                 2 | 20 | 1
+                 3 | 10 | 1""", "win", """
+                 id | x | rn | weight
+                ----------------------
+                 2 | 20 | 1 | 1
+                 3 | 10 | 2 | 1""", "skipped", """
+                 id | x | weight
+                -----------------
+                 0 | 0 | 1
+                 2 | 20 | 1"""));
     }
 }
