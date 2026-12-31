@@ -1574,6 +1574,45 @@ public class Regression4Tests extends SqlIoTest {
                  0.6 | 0.25 | 1"""));
     }
 
+    /** The columns that UNNEST creates can be read without quotes */
+    @Test
+    public void issue8742() {
+        // Array validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE basket (id INT, fruits VARCHAR ARRAY, prices MAP<VARCHAR, INT>);
+                CREATE VIEW a AS SELECT id, fruit, ORDINALITY FROM basket, UNNEST(fruits) WITH ORDINALITY AS fruit;
+                CREATE VIEW j AS SELECT basket.id, u.ordinality FROM basket
+                    LEFT JOIN UNNEST(basket.fruits) WITH ORDINALITY AS u ON TRUE;
+                CREATE VIEW m AS SELECT id, u.key, value FROM basket, UNNEST(prices) AS u WHERE u.value > 1;
+                CREATE VIEW f AS SELECT "KEY", ordinality
+                    FROM UNNEST(ARRAY[CAST(ROW(5) AS ROW("KEY" INT))]) WITH ORDINALITY;
+                -- Without the column names there are two columns 'ordinality'
+                CREATE VIEW r AS SELECT u.*
+                    FROM UNNEST(ARRAY[CAST(ROW(5, 6) AS ROW(ordinality INT, z INT))]) WITH ORDINALITY AS u(a, b, c);
+                """).withStringTrim();
+        ccs.stepMultiView("""
+                INSERT INTO basket VALUES (1, ARRAY['fig', 'kiwi'], MAP['fig', 1, 'kiwi', 2]);
+                INSERT INTO basket VALUES (2, NULL, NULL);""", Map.of("a", """
+                 id | fruit | ordinality | weight
+                ----------------------------------
+                 1  | fig   | 1          | 1
+                 1  | kiwi  | 2          | 1""", "j", """
+                 id | ordinality | weight
+                --------------------------
+                 1  | 1          | 1
+                 1  | 2          | 1
+                 2  |            | 1""", "m", """
+                 id | key  | value | weight
+                ----------------------------
+                 1  | kiwi | 2     | 1""", "f", """
+                 KEY | ordinality | weight
+                ---------------------------
+                 5   | 1          | 1""", "r", """
+                 a | b | c | weight
+                --------------------
+                 5 | 6 | 1 | 1"""));
+    }
+
     /** The sum computed by a window AVG can be too large for the type of the result */
     @Test
     public void issue8632() {

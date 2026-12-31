@@ -33,9 +33,10 @@ row for each element in the `ARRAY`: `UNNEST(ARRAY) [WITH
 ORDINALITY]`.  If the input is an array with 5 elements, the output
 is a table with 5 rows, each row holding one element of the array.
 The additional keyword `WITH ORDINALITY` creates an output table
-with two columns, where the second column is the index of the element
-within the array, with numbering starting at 1.  If the array contains
-duplicated values, the resulting table will be a multiset.
+with two columns, where the second column, named `ordinality`, is the
+index of the element within the array, with numbering starting at 1.
+If the array contains duplicated values, the resulting table will be a
+multiset.
 
 The `UNNEST` operator can be used in self-joins as follows:
 
@@ -64,7 +65,7 @@ FROM data CROSS apply UNNEST(data.cities) AS city;
 consequence, the queries above drop the rows of `data` where `cities`
 is `NULL` or empty.  `LEFT JOIN UNNEST(...) ON TRUE` and `OUTER APPLY
 UNNEST(...)` keep such rows: each one produces a single row where all
-the columns produced by `UNNEST`, including the `ORDINALITY` column,
+the columns produced by `UNNEST`, including the `ordinality` column,
 are `NULL`:
 
 ```sql

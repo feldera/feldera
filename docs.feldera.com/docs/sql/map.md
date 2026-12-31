@@ -100,10 +100,11 @@ when `map[key]` returns `NULL` for one of these reasons.
 The `UNNEST` operator takes a `MAP` and returns a table with a row for
 each key-value pair in the `MAP`.  If the input is a
 map with 5 key-value pairs, the output is a table with 5 rows, each
-row holding one key-value pair of the map.
+row holding one key-value pair of the map.  The columns of the table
+are named `key` and `value`.
 
-When the `UNNEST` operator is used in self-joins as follows, an alias needs
-to be used to name the key and value fields (`zips(city, zip)` in the example):
+An alias can give other names to the two columns, such as `zips(city,
+zip)` in the following self-join:
 
 ```sql
 CREATE TABLE data(zipcodes MAP<VARCHAR, INT>, country VARCHAR);
