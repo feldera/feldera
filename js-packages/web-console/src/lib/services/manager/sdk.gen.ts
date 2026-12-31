@@ -1401,6 +1401,13 @@ export const getPipelineHeapProfile = <ThrowOnError extends boolean = true>(
  * `503 Service Unavailable` with the error code
  * `PipelineInteractionUnreachable`.  After this answer the outcome is
  * unknown: the pipeline can have applied part or all of the request.
+ *
+ * A request that fails with this `503`, a timeout, or a lost connection can
+ * have been applied.  To send such a request again safely, give each request an
+ * `Idempotency-Key` header.  The pipeline applies the data of a key at most
+ * once for each table and format, and answers a second request with the same
+ * key with the outcome of the first.  It applies all of the data of a request
+ * with a key, or none of it.
  */
 export const httpInput = <ThrowOnError extends boolean = true>(
   options: Options<HttpInputData, ThrowOnError>
