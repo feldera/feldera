@@ -8,6 +8,7 @@ import org.apache.calcite.sql.SqlDataTypeSpec;
 import org.apache.calcite.sql.SqlIdentifier;
 import org.apache.calcite.sql.SqlIntervalQualifier;
 import org.apache.calcite.sql.SqlJdbcFunctionCall;
+import org.apache.calcite.sql.SqlJoin;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlLiteral;
 import org.apache.calcite.sql.SqlNode;
@@ -125,6 +126,35 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
     public void validateDataType(SqlDataTypeSpec dataType) {
         Utf8Strings.checkType(dataType.getTypeNameSpec(), this.sourcePositionRemap);
         super.validateDataType(dataType);
+    }
+
+    /** True if 'name' is the common column of a RIGHT or FULL join in 'from' */
+    private boolean isOuterCommonColumn(SqlNode from, String name) {
+        if (!(from instanceof SqlJoin join))
+            return false;
+        List<String> names = this.usingNames(join);
+        if (names == null || this.getCatalogReader().nameMatcher().indexOf(names, name) < 0)
+            // Only one input has the column
+            return this.isOuterCommonColumn(join.getLeft(), name) || this.isOuterCommonColumn(join.getRight(), name);
+        return join.getJoinType().generatesNullsOnLeft() || this.isOuterCommonColumn(join.getLeft(), name);
+    }
+
+    /** Throw if a common column of 'join' is also the common column of a RIGHT or FULL join in its inputs.
+     * Calcite uses the column of the left table, which can be NULL when the common column is not. */
+    // TODO: remove this check when https://issues.apache.org/jira/browse/CALCITE-8132 is fixed
+    @Override
+    protected void validateJoin(SqlJoin join, SqlValidatorScope scope) {
+        super.validateJoin(join, scope);
+        List<String> names = this.usingNames(join);
+        if (names == null)
+            return;
+        for (String name : names)
+            if (this.isOuterCommonColumn(join.getLeft(), name) || this.isOuterCommonColumn(join.getRight(), name))
+                throw new UnimplementedException("Column " + Utilities.singleQuote(name) +
+                        " is the common column of a RIGHT or FULL join and of another join with USING or NATURAL.",
+                        8563, "You can write the RIGHT or FULL join as a subquery, for example " +
+                        "(SELECT * FROM a FULL JOIN b USING (" + name + ")) AS t.",
+                        CalciteObject.create(this.sourcePositionRemap.apply(join.getParserPosition())));
     }
 
     /** True if the expression has a ROW type */
