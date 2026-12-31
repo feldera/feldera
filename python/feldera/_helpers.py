@@ -182,7 +182,11 @@ def _json_value(value: Any, sql_type: Mapping[str, Any]) -> Any:
         # The server reads a DATE from a string
         return str(time.date()) if kind == "DATE" else time.value // 1_000_000
     if isinstance(value, (timedelta, np.timedelta64)):
-        return pd.Timedelta(value).value // 1_000_000
+        span = pd.Timedelta(value)
+        if kind == "TIME":
+            # The server reads a TIME from a string
+            return str(span).removeprefix("0 days ")
+        return span.value // 1_000_000
     if isinstance(value, np.generic):
         return _json_value(value.item(), sql_type)
     return str(value)
@@ -194,7 +198,8 @@ def _json_column(column: pd.Series, sql_type: Mapping[str, Any]) -> list:
     if isinstance(column.dtype, (np.dtype, pd.DatetimeTZDtype)):
         if column.dtype.kind in "iub":
             return column.tolist()
-        if column.dtype.kind in "mM" and sql_type.get("type") != "DATE":
+        is_text = sql_type.get("type") in ("DATE", "TIME")
+        if column.dtype.kind in "mM" and not is_text:
             millis = column.dt.as_unit("ms")
             return (
                 millis.astype("int64")

@@ -811,6 +811,7 @@ class TestPipeline(SharedTestPipeline):
             c_row ROW(x DOUBLE, y DECIMAL(10, 2)),
             c_date DATE,
             c_timestamp TIMESTAMP,
+            c_time TIME,
             c_uuid UUID,
             c_binary VARBINARY
         );
@@ -822,7 +823,7 @@ class TestPipeline(SharedTestPipeline):
             c_map['k'] AS c_map,
             t.c_row.x AS c_row_x,
             t.c_row.y AS c_row_y,
-            c_date, c_timestamp, c_uuid, c_binary
+            c_date, c_timestamp, c_time, c_uuid, c_binary
         FROM tbl_pandas_types AS t;
         """
         import uuid
@@ -845,6 +846,7 @@ class TestPipeline(SharedTestPipeline):
                 "c_row": [{"x": 1e-12, "y": noise}],
                 "c_date": time,
                 "c_timestamp": time,
+                "c_time": pd.to_timedelta(["10:20:30.5"]),
                 "c_uuid": [uuid.UUID(int=5)],
                 "c_binary": [b"\x01\xff"],
             }
@@ -867,6 +869,7 @@ class TestPipeline(SharedTestPipeline):
             "c_row_y": Decimal("0.8"),
             "c_date": pd.Timestamp("2024-01-02"),
             "c_timestamp": pd.Timestamp("2024-01-02 03:04:05"),
+            "c_time": pd.Timedelta("10:20:30.5"),
             "c_uuid": uuid.UUID(int=5),
             "c_binary": [1, 255],
             "insert_delete": 1,

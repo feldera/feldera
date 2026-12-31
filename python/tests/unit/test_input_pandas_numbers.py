@@ -1,7 +1,7 @@
 import json
 import unittest
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -123,6 +123,25 @@ class TestInputPandasNumbers(unittest.TestCase):
         for values in (dates, pd.Series(times, dtype=object)):
             assert self.rows(values, {"type": "DATE"}) == ["2024-01-02", None]
         assert self.rows([dates], array({"type": "DATE"})) == [["2024-01-02", None]]
+
+    def test_time(self):
+        """The server reads a TIME from a string."""
+        spans = [timedelta(hours=1, minutes=2, seconds=3, microseconds=4), None]
+        expected = ["01:02:03.000004", None]
+        # `dataframe_from_response` returns timedelta64[ns] columns
+        for column in (
+            pd.Series(spans, dtype="timedelta64[ns]"),
+            pd.Series(spans, dtype=object),
+            [time(1, 2, 3, 4), None],
+        ):
+            assert self.rows(column, {"type": "TIME"}) == expected
+        assert self.rows([spans], array({"type": "TIME"})) == [expected]
+        nanoseconds = pd.to_timedelta([0, 1], unit="ns")
+        received = self.rows(nanoseconds, {"type": "TIME"})
+        assert received == ["00:00:00", "00:00:00.000000001"]
+        # The server rejects a TIME that is not between 0 and 24 hours
+        [received] = self.rows([timedelta(hours=25)], {"type": "TIME"})
+        assert received == "1 days 01:00:00"
 
     def test_uuid_and_binary(self):
         text = "00000000-0000-0000-0000-000000000005"
