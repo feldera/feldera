@@ -43,6 +43,8 @@ import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeLongInterval;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTimestamp;
 import org.junit.Test;
 
+import java.util.Map;
+
 public class TimeTests extends SqlIoTest {
     public DBSPCompiler compileQuery(String query) {
         DBSPCompiler compiler = this.testCompiler();
@@ -226,6 +228,51 @@ public class TimeTests extends SqlIoTest {
                         DBSPTimestampLiteral.fromMicroseconds(10100000L),
                         DBSPTimestampLiteral.fromMicroseconds(3600100000L),
                         DBSPTimestampLiteral.fromMicroseconds(600100000L));
+    }
+
+    /** TIMESTAMPADD of a fraction of a second to a DATE is a TIMESTAMP */
+    @Test
+    public void issue8696() {
+        // Validated on MySQL
+        var ccs = this.getCCS("""
+                CREATE TABLE T (d DATE, n INT, t TIME);
+                CREATE VIEW c AS SELECT TIMESTAMPADD(MILLISECOND, n, d) AS ms,
+                       TIMESTAMPADD(MICROSECOND, n, d) AS us,
+                       TIMESTAMPADD(MICROSECOND, -1, d) AS neg FROM T;
+                CREATE VIEW l AS SELECT TIMESTAMPADD(MILLISECOND, 1500, DATE '2024-02-29') AS ms,
+                       TIMESTAMPADD(MICROSECOND, 1500, DATE '2024-02-29') AS us,
+                       TIMESTAMPADD(MICROSECOND, -1, DATE '2024-02-29') AS neg;
+                -- Types that do not change
+                CREATE VIEW o AS SELECT TIMESTAMPADD(DAY, 1, d) AS d,
+                       TIMESTAMPADD(MILLISECOND, n, t) AS t FROM T;""");
+        ccs.stepMultiView("INSERT INTO T VALUES ('2024-02-29', 1500, '10:00:00'), (NULL, 1, NULL);", Map.of("c", """
+                 ms | us | neg | weight
+                ------------------------
+                 2024-02-29 00:00:01.5 | 2024-02-29 00:00:00.0015 | 2024-02-28 23:59:59.999999 | 1
+                 | | | 1""", "l", """
+                 ms | us | neg | weight
+                ------------------------
+                 2024-02-29 00:00:01.5 | 2024-02-29 00:00:00.0015 | 2024-02-28 23:59:59.999999 | 1""", "o", """
+                 d | t | weight
+                ----------------
+                 2024-03-01 | 10:00:01.5 | 1
+                 | | 1"""));
+    }
+
+    /** {fn TIMESTAMPADD(...)} is the same function as TIMESTAMPADD(...) */
+    @Test
+    public void jdbcTimestampAdd() {
+        // Validated on Postgres, using DATE + INTERVAL
+        var ccs = this.getCCS("""
+                CREATE TABLE T (d DATE, n INT);
+                CREATE VIEW v AS SELECT {fn TIMESTAMPADD(DAY, n, d)} AS d,
+                       {fn TIMESTAMPADD(HOUR, n, d)} AS h,
+                       {fn TIMESTAMPADD(MILLISECOND, n, {fn TIMESTAMPADD(DAY, 1, d)})} AS ms FROM T;""");
+        ccs.step("INSERT INTO T VALUES ('2024-02-28', 1), (NULL, 1);", """
+                 d | h | ms | weight
+                ---------------------
+                 2024-02-29 | 2024-02-28 01:00:00 | 2024-02-29 00:00:00.001 | 1
+                 | | | 1""");
     }
 
     @Test
