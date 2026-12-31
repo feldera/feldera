@@ -1552,4 +1552,31 @@ public class Regression4Tests extends SqlIoTest {
                  100 | 101 | 99.25 | 0.0000004 | 2e38 | 1
                  102 | 101 | 99.25 | 0.0000004 | 2e38 | 1""");
     }
+
+    /** A subquery and the query around it read the same table: each reads its own columns */
+    @Test
+    public void correlatedExistsOverOuterTable() {
+        // Validated on DuckDB
+        this.getCCS("""
+                CREATE TABLE member (id INT, name VARCHAR, points INT);
+                CREATE TABLE guest (id INT, points INT, room INT);
+                CREATE LOCAL VIEW joined AS SELECT member.name, g.room
+                FROM member JOIN (SELECT id, points, room FROM guest
+                                  WHERE EXISTS (SELECT 1 FROM member WHERE member.points > guest.points)) AS g
+                ON g.id = member.id;
+                CREATE LOCAL VIEW invited AS SELECT name FROM member
+                WHERE id IN (SELECT id FROM guest
+                             WHERE EXISTS (SELECT 1 FROM member WHERE member.points > guest.points));
+                CREATE VIEW v AS SELECT name, room FROM joined UNION ALL SELECT name, NULL FROM invited;""")
+                .withStringTrim()
+                .step("""
+                        INSERT INTO member VALUES (1, 'Ann', 9), (2, 'Bo', 1), (3, 'Cy', 2);
+                        INSERT INTO guest VALUES (1, 3, 100), (2, 1, 200), (3, 9, 300);""", """
+                         name | room | weight
+                        ----------------------
+                         Ann  | 100  | 1
+                         Bo   | 200  | 1
+                         Ann  |NULL  | 1
+                         Bo   |NULL  | 1""");
+    }
 }
