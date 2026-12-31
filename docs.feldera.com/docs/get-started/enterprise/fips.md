@@ -91,14 +91,14 @@ key exchange and the ChaCha20-Poly1305 cipher, which are not FIPS approved, so r
 
 ```json
 "security.protocol": "SSL",
-"ssl.curves.list": "SecP384r1MLKEM1024:X25519MLKEM768:SecP256r1MLKEM768:P-384:P-256",
+"ssl.curves.list": "SecP384r1MLKEM1024:X25519MLKEM768:SecP256r1MLKEM768:P-384",
 "ssl.cipher.suites": "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384"
 ```
 
 `ssl.curves.list` lists the key exchange groups from strongest to weakest, so each
 connection uses the strongest group that the broker supports. The first three add the
 post-quantum ML-KEM to a classical key exchange; a broker without ML-KEM support falls back
-to P-384 or P-256. The cipher suites use AES-256, as the
+to P-384. The cipher suites use AES-256, as the
 [CNSA 2.0 TLS profile](https://datatracker.ietf.org/doc/draft-becker-cnsa2-tls-profile/)
 does.
 

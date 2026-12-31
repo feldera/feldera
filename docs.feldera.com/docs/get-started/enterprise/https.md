@@ -98,7 +98,7 @@ the self-signed root.
      duration: 87600h # 10 years
      privateKey:
        algorithm: ECDSA
-       size: 256
+       size: 384
        encoding: PKCS8
      issuerRef:
        name: feldera-selfsigned
@@ -125,7 +125,7 @@ the self-signed root.
      duration: 43800h # 5 years
      privateKey:
        algorithm: ECDSA
-       size: 256
+       size: 384
        encoding: PKCS8
      issuerRef:
        name: feldera-root-ca
@@ -161,7 +161,7 @@ the self-signed root.
      renewBefore: 720h # 30 days
      privateKey:
        algorithm: ECDSA
-       size: 256
+       size: 384
        encoding: PKCS8
        rotationPolicy: Always
      issuerRef:
@@ -181,7 +181,7 @@ the self-signed root.
      duration: 43800h # 5 years
      privateKey:
        algorithm: ECDSA
-       size: 256
+       size: 384
        encoding: PKCS8
      issuerRef:
        name: feldera-root-ca
