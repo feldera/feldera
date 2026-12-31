@@ -995,6 +995,41 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
         }
     }
 
+    /// Starts a transaction now, instead of when the queue flushes an entry
+    /// that starts one ([`InputQueueEntry::with_start_transaction`]), and
+    /// reports whether the pipeline accepted it
+    /// ([`InputConsumer::try_start_transaction`]).
+    ///
+    /// The transaction stays open until the queue flushes an entry that
+    /// commits it ([`InputQueueEntry::with_commit_transaction`]).  Until
+    /// then, an entry that starts a transaction does nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `label` - An optional label for the transaction, for debugging.
+    /// * `on_all_hosts` - True if the transaction must contain the input of
+    ///   every host of a distributed connector.
+    ///
+    /// # Returns
+    ///
+    /// An error, with nothing done, if the connector has a transaction in
+    /// progress already or if the pipeline refuses the request.
+    pub fn try_start_transaction(&self, label: Option<&str>, on_all_hosts: bool) -> AnyResult<()> {
+        if self
+            .transaction_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            anyhow::bail!("the connector has not committed the transaction that it started");
+        }
+        if let Err(error) = self.consumer.try_start_transaction(label, on_all_hosts) {
+            self.transaction_in_progress.store(false, Ordering::Release);
+            return Err(error);
+        }
+        self.set_pending_boundary(PendingBoundary::Open);
+        Ok(())
+    }
+
     /// Continues, after a restart, the transaction that the connector had started and not
     /// committed, if the pipeline resumed it ([`InputConsumer::resume_transaction`]). Call it
     /// while the controller opens the connector at a position inside such a transaction,
@@ -1236,7 +1271,66 @@ pub trait InputReader: Send + Sync {
     /// A reader that synchronizes its input starts with
     /// [InputFloor::NotReady].  The default implementation does nothing.
     fn set_input_floor(&self, _floor: InputFloor) {}
+
+    /// Executes a connector-specific command, which the client sends to the
+    /// connector's `/command` endpoint.
+    ///
+    /// The call itself must not block: a command that takes time does its work
+    /// in the future that it returns.  The future must complete even if the
+    /// reader closes first.
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - The command, a JSON value whose structure the connector
+    ///   defines.
+    ///
+    /// # Returns
+    ///
+    /// A future that yields the connector's answer to the command, or the
+    /// reason why the connector did not execute it.  The default
+    /// implementation, for a connector without commands, refuses every
+    /// command.
+    fn command(
+        &self,
+        _command: JsonValue,
+    ) -> futures::future::BoxFuture<'static, Result<JsonValue, InputCommandError>> {
+        Box::pin(std::future::ready(Err(InputCommandError::Invalid(
+            "this connector does not support custom commands".to_string(),
+        ))))
+    }
 }
+
+/// The reason why an input connector did not execute a command (see
+/// [InputReader::command]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputCommandError {
+    /// The command is not valid: the connector does not support it, or it
+    /// cannot accept the command's arguments.  The same command fails again.
+    Invalid(String),
+
+    /// The command is valid, but the connector or the pipeline is in a state
+    /// in which the connector cannot execute it.  The client can send the
+    /// command again after the state changes.
+    Conflict(String),
+
+    /// The connector could not finish the command now, for a reason that can
+    /// go away without the client: for example, a service that the connector
+    /// depends on failed, or the pipeline did not act in time.  The message
+    /// says whether the command took effect.
+    Unavailable(String),
+}
+
+impl Display for InputCommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(error) | Self::Conflict(error) | Self::Unavailable(error) => {
+                f.write_str(error)
+            }
+        }
+    }
+}
+
+impl std::error::Error for InputCommandError {}
 
 /// Position in an input stream, including the timestamp when the data was ingested
 /// from the transport endpoint and transport-specific metadata such as delta table
@@ -1364,6 +1458,42 @@ pub trait InputConsumer: Send + Sync + DynClone {
         self.start_transaction(label);
     }
 
+    /// Like [`start_transaction`](Self::start_transaction), for a connector
+    /// that starts a transaction when the client tells it to, outside of a
+    /// `Queue` command, and that must know whether the pipeline accepted the
+    /// request ([`InputQueue::try_start_transaction`]).
+    ///
+    /// The pipeline accepts the request only if the connector can have a new
+    /// part in a transaction now.  It refuses the request while it commits a
+    /// transaction, and while a transaction that the connector started
+    /// before, and has committed its part of, is still open: the connector
+    /// cannot join one transaction twice.
+    ///
+    /// In a multihost pipeline, an accepted request only reaches the
+    /// coordinator, which opens the transaction later:
+    /// [`joined_transaction`](Self::joined_transaction) reports when the
+    /// connector is in it.
+    ///
+    /// # Arguments
+    ///
+    /// * `label` - An optional label for the transaction, for debugging.
+    /// * `on_all_hosts` - True if the transaction must contain the input of
+    ///   every host of a distributed connector, as with
+    ///   [`start_transaction_on_all_hosts`](Self::start_transaction_on_all_hosts).
+    ///
+    /// # Returns
+    ///
+    /// An error, with nothing done, if the pipeline refuses the request.  The
+    /// default implementation starts the transaction and never fails.
+    fn try_start_transaction(&self, label: Option<&str>, on_all_hosts: bool) -> AnyResult<()> {
+        if on_all_hosts {
+            self.start_transaction_on_all_hosts(label);
+        } else {
+            self.start_transaction(label);
+        }
+        Ok(())
+    }
+
     /// The connector asks to continue, after a restart, a transaction that it had started
     /// and not committed: the controller opened the connector at a position inside it.
     ///
@@ -1448,6 +1578,21 @@ pub trait InputConsumer: Send + Sync + DynClone {
     /// The default implementation returns the same as `open_transaction`.
     fn joined_transaction(&self) -> Option<Option<TransactionId>> {
         self.open_transaction()
+    }
+
+    /// Returns true if the user paused the connector, with the `paused`
+    /// setting of the connector or through the API.
+    ///
+    /// A connector does not need this to stop reading: the controller sends
+    /// [`InputReaderCommand::Pause`] for that.  The controller also sends
+    /// that command for a short time for reasons of its own, for example
+    /// when the connector's queue is full, or when the coordinator of a
+    /// multihost pipeline starts a transaction or makes a checkpoint.  This
+    /// method tells a connector that the pause lasts until the user ends it.
+    ///
+    /// The default implementation returns false.
+    fn paused_by_user(&self) -> bool {
+        false
     }
 
     /// Register connector-specific metrics for Prometheus export.
@@ -2442,6 +2587,10 @@ mod transaction_boundary_tests {
 
         /// True if the pipeline resumed a transaction that the connector had started.
         resumed: bool,
+
+        /// True if the pipeline refuses a transaction that the connector
+        /// starts with [InputConsumer::try_start_transaction].
+        refuses_start: bool,
     }
 
     /// A consumer that, like a host of a multihost pipeline, only records the
@@ -2492,6 +2641,21 @@ mod transaction_boundary_tests {
         fn start_transaction_on_all_hosts(&self, label: Option<&str>) {
             self.0.lock().unwrap().on_all_hosts += 1;
             self.start_transaction(label);
+        }
+        fn try_start_transaction(
+            &self,
+            label: Option<&str>,
+            on_all_hosts: bool,
+        ) -> anyhow::Result<()> {
+            if self.0.lock().unwrap().refuses_start {
+                anyhow::bail!("the pipeline refuses the transaction");
+            }
+            if on_all_hosts {
+                self.start_transaction_on_all_hosts(label);
+            } else {
+                self.start_transaction(label);
+            }
+            Ok(())
         }
         fn resume_transaction(&self, label: Option<&str>) -> bool {
             let resumed = self.0.lock().unwrap().resumed;
@@ -2692,6 +2856,91 @@ mod transaction_boundary_tests {
             assert_eq!(pipeline.starts(), 1, "{flush:?}");
             assert_eq!(pipeline.commits(), 1, "{flush:?}");
             assert_eq!(pipeline.take_flushed(), [(1, true)], "{flush:?}");
+        }
+    }
+
+    /// A connector that starts its transaction outside of a flush is its
+    /// initiator at once: a second start and a start entry do nothing, and a
+    /// later commit entry commits the transaction.
+    #[test]
+    fn a_transaction_started_at_once_commits_with_a_later_entry() {
+        for flush in FLUSHES {
+            let pipeline = Pipeline::default();
+            pipeline.0.lock().unwrap().immediate = true;
+            let queue = InputQueue::new(Box::new(pipeline.clone()));
+            queue.try_start_transaction(Some("window"), false).unwrap();
+            assert_eq!(pipeline.starts(), 1, "{flush:?}");
+            assert!(
+                queue.try_start_transaction(Some("window"), false).is_err(),
+                "{flush:?}"
+            );
+            queue.push_entry(
+                records(&pipeline, &[1]).with_start_transaction(Some(Some("window".into()))),
+                Vec::new(),
+            );
+            queue.push_entry(marker().with_commit_transaction(true), Vec::new());
+
+            flush.flush(&queue);
+            assert_eq!(pipeline.starts(), 1, "{flush:?}");
+            assert_eq!(pipeline.commits(), 1, "{flush:?}");
+            assert_eq!(pipeline.take_flushed(), [(1, true)], "{flush:?}");
+
+            // The connector can start the next transaction.
+            queue.try_start_transaction(Some("next"), false).unwrap();
+            assert_eq!(pipeline.starts(), 2, "{flush:?}");
+        }
+    }
+
+    /// A transaction that the pipeline refuses leaves the connector without
+    /// one: its next start entry starts a transaction as usual.
+    #[test]
+    fn a_refused_transaction_changes_nothing() {
+        for flush in FLUSHES {
+            let pipeline = Pipeline::default();
+            pipeline.0.lock().unwrap().immediate = true;
+            pipeline.0.lock().unwrap().refuses_start = true;
+            let queue = InputQueue::new(Box::new(pipeline.clone()));
+            let error = queue
+                .try_start_transaction(Some("window"), false)
+                .unwrap_err();
+            assert!(error.to_string().contains("refuses"), "{flush:?}: {error}");
+            assert_eq!(pipeline.starts(), 0, "{flush:?}");
+
+            queue.push_entry(records(&pipeline, &[1]), Vec::new());
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [(1, false)], "{flush:?}");
+
+            queue.push_entry(
+                records(&pipeline, &[2]).with_start_transaction(Some(Some("window".into()))),
+                Vec::new(),
+            );
+            queue.push_entry(marker().with_commit_transaction(true), Vec::new());
+            flush.flush(&queue);
+            assert_eq!(pipeline.starts(), 1, "{flush:?}");
+            assert_eq!(pipeline.commits(), 1, "{flush:?}");
+            assert_eq!(pipeline.take_flushed(), [(2, true)], "{flush:?}");
+        }
+    }
+
+    /// Records after a transaction that the connector started at once wait
+    /// until the pipeline has opened the transaction, and the request can
+    /// name every host.
+    #[test]
+    fn records_wait_for_a_transaction_started_at_once() {
+        for flush in FLUSHES {
+            let pipeline = Pipeline::default();
+            let queue = InputQueue::new(Box::new(pipeline.clone()));
+            queue.try_start_transaction(Some("window"), true).unwrap();
+            assert_eq!(pipeline.0.lock().unwrap().on_all_hosts, 1, "{flush:?}");
+            queue.push_entry(records(&pipeline, &[1, 2]), Vec::new());
+
+            // The pipeline has not opened the transaction yet.
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [], "{flush:?}");
+
+            pipeline.set_open(Some(1));
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [(1, true), (2, true)], "{flush:?}");
         }
     }
 

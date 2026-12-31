@@ -2110,6 +2110,44 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             idempotent=True,
         )
 
+    def input_connector_command(
+        self,
+        pipeline_name: str,
+        table_name: str,
+        connector_name: str,
+        command: Mapping[str, Any],
+        idempotent: bool = False,
+    ) -> Any:
+        """
+        Send a command to the specified input connector and return its result.
+
+        A command is a JSON document that the connector interprets. The
+        documentation of each connector lists the commands that it supports.
+        For example, a Delta Lake input connector with ``transaction_mode:
+        manual`` reads the table up to version 7 in one transaction after
+        ``{"set_target_version": 7}``.
+
+        :param pipeline_name: The name of the pipeline.
+        :param table_name: The name of the table associated with this connector.
+        :param connector_name: The name of the connector.
+        :param command: The command.
+        :param idempotent: True if the command is safe to repeat. The client
+            then sends the command again after a failure that leaves its
+            outcome unknown, such as a dropped connection or a 503 response.
+            Otherwise the client raises the error of such a failure.
+        :return: The result of the command, as the connector defines it.
+
+        :raises FelderaAPIError: If the connector cannot be found, if the
+            pipeline is not running, or if the connector does not support the
+            command or cannot execute it in its current state.
+        """
+
+        return self.http.post(
+            path=f"/pipelines/{quote(pipeline_name, safe='')}/tables/{quote(table_name, safe='')}/connectors/{quote(connector_name, safe='')}/command",
+            body=command,
+            idempotent=idempotent,
+        )
+
     def pause_connector(self, pipeline_name, table_name, connector_name):
         """
         Pause the specified input connector.

@@ -364,6 +364,162 @@ class Pipeline:
 
         self.client.start_input_connector(self.name, table_name, connector_name)
 
+    def input_connector_command(
+        self,
+        table_name: str,
+        connector_name: str,
+        command: Mapping[str, Any],
+        idempotent: bool = False,
+    ) -> Any:
+        """
+        Send a command to the specified input connector and return its result.
+
+        A command is a JSON document that the connector interprets. The
+        documentation of each connector lists the commands that it supports.
+        For example, a Delta Lake input connector with ``transaction_mode:
+        manual`` reads the table up to version 7 in one transaction after
+        ``{"set_target_version": 7}``; :meth:`set_delta_target_version` sends
+        that command.
+
+        :param table_name: The name of the table that the connector is attached to.
+        :param connector_name: The name of the connector.
+        :param command: The command.
+        :param idempotent: True if the command is safe to repeat. The client
+            then sends the command again after a failure that leaves its
+            outcome unknown, such as a dropped connection or a 503 response.
+            Otherwise the client raises the error of such a failure.
+        :return: The result of the command, as the connector defines it.
+
+        :raises FelderaAPIError: If the connector is not found, if the
+            pipeline is not running, or if the connector does not support the
+            command or cannot execute it in its current state.
+        """
+
+        return self.client.input_connector_command(
+            self.name, table_name, connector_name, command, idempotent=idempotent
+        )
+
+    def set_delta_target_version(
+        self, table_name: str, connector_name: str, target_version: int
+    ) -> bool:
+        """
+        Set the table version that a Delta Lake input connector ingests up to.
+
+        The connector must have ``transaction_mode`` set to ``manual``. It
+        ingests its table up to and including ``target_version`` in one
+        transaction: the transaction that :meth:`start_transaction` started,
+        if one is open, or else a transaction of its own.
+
+        The function returns when the connector is in that transaction. It
+        does not wait until the connector has ingested the table. To ingest
+        several tables in one transaction and wait for it to commit, use
+        :meth:`advance_delta_tables`.
+
+        The function is safe to repeat with the same target version, and the
+        client repeats the command after a failure that leaves its outcome
+        unknown. After such a repeat, the function can return False for a
+        target version that the first attempt set, if the connector has
+        ingested the table up to it meanwhile.
+
+        :param table_name: The name of the table that the connector is attached to.
+        :param connector_name: The name of the connector.
+        :param target_version: The table version to ingest up to.
+        :return: True if the connector is in a transaction in which it ingests
+            the table up to ``target_version``. False if the connector was at
+            that version already, so that it ingests nothing.
+
+        :raises FelderaAPIError: If the connector refuses the target version.
+            The status code is 400 if the table has no such version or the
+            version is lower than the one that the connector has ingested,
+            and 409 if the connector is paused or the transaction that holds
+            its previous target version has not committed.
+        """
+
+        result = self.input_connector_command(
+            table_name,
+            connector_name,
+            {"set_target_version": target_version},
+            idempotent=True,
+        )
+        return result["status"] == "accepted"
+
+    def advance_delta_tables(
+        self,
+        target_versions: Mapping[tuple[str, str], int],
+        timeout_s: Optional[float] = None,
+    ):
+        """
+        Ingest several Delta tables up to the given versions in one transaction.
+
+        The function starts a transaction, sets the target version of each
+        connector with :meth:`set_delta_target_version`, commits the
+        transaction, and returns when it has committed. The views of the
+        pipeline thus change from the old versions of all the tables to the
+        new versions in one step.
+
+        Each connector must have ``transaction_mode`` set to ``manual``. A
+        connector that is at its target version already ingests nothing, so
+        the function is safe to repeat with the same target versions.
+
+        A transaction cannot be rolled back. If a connector refuses its
+        target version, the function sets no other target version, commits
+        the transaction with the target versions that the connectors before
+        it accepted, and raises the error of the refusal.
+
+        In a multihost pipeline, a distributed connector can refuse its first
+        target version on one host after another host has accepted it. The
+        transaction then cannot commit until the command reaches every host,
+        so pass ``timeout_s`` to limit the wait, and send the command again
+        with :meth:`set_delta_target_version`.
+
+        :param target_versions: The table version to ingest up to for each
+            connector, as ``{(table_name, connector_name): target_version}``.
+        :param timeout_s: Maximum time (in seconds) to wait for the
+            transaction to commit. If None, the function waits indefinitely.
+
+        :raises FelderaAPIError: If the pipeline cannot start the transaction,
+            for example because the API has a transaction open, or if a
+            connector refuses its target version.
+        :raises TimeoutError: If the transaction does not commit within
+            ``timeout_s``.
+        :raises RuntimeError: If a connector stopped with a fatal error. The
+            transaction has then committed, and a part of the changes of that
+            table can be missing from it.
+        """
+
+        if not target_versions:
+            return
+
+        transaction = self.start_transaction_response()
+        try:
+            for (table_name, connector_name), target_version in target_versions.items():
+                self.set_delta_target_version(
+                    table_name, connector_name, target_version
+                )
+        finally:
+            # A transaction cannot be rolled back, and an open transaction
+            # holds back the outputs of the pipeline, so commit it also after
+            # an error.
+            self.commit_transaction(
+                transaction["transaction_id"],
+                timeout_s=timeout_s,
+                incarnation_uuid=transaction["incarnation_uuid"],
+            )
+
+        stopped = []
+        for table_name, connector_name in target_versions:
+            fatal_error = self.input_connector_stats(
+                table_name, connector_name
+            ).fatal_error
+            if fatal_error is not None:
+                stopped.append(f"{table_name}.{connector_name}: {fatal_error}")
+        if stopped:
+            raise RuntimeError(
+                "the transaction committed, but these connectors stopped with a "
+                "fatal error, so a part of their input can be missing: "
+                + "; ".join(stopped)
+            )
+
     def pause_connector(self, table_name: str, connector_name: str):
         """
         Pause the specified input connector.

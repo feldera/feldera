@@ -46,3 +46,18 @@ def test_connector_path_encodes_names(
     assert path == (
         f"/pipelines/p/{relation_kind}/{ENCODED_RELATION}/connectors/c1/{action}"
     )
+
+
+@pytest.mark.parametrize("idempotent", [False, True])
+def test_input_connector_command(client: FelderaClient, idempotent):
+    """A command goes to the `command` path of the connector with its body.
+    The client repeats it after an unknown outcome only if the caller says
+    that the command is safe to repeat."""
+    command = {"set_target_version": 7}
+    client.input_connector_command("p", RELATION, "c1", command, idempotent=idempotent)
+
+    client.http.post.assert_called_once_with(
+        path=f"/pipelines/p/tables/{ENCODED_RELATION}/connectors/c1/command",
+        body=command,
+        idempotent=idempotent,
+    )
