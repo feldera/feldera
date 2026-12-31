@@ -58,6 +58,7 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPFlatmap;
 import org.dbsp.sqlCompiler.ir.expression.DBSPIfExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPLetExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPOpcode;
+import org.dbsp.sqlCompiler.ir.expression.DBSPUnsignedUnwrapExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPUnwrapCustomOrdExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPUnwrapExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPHandleErrorExpression;
@@ -885,6 +886,12 @@ public class Lineage extends CircuitVisitor {
             } else {
                 this.setUnknown(field);
             }
+        }
+
+        /** Converts the order column of a window; different values stay different */
+        @Override
+        public void postorder(DBSPUnsignedUnwrapExpression expression) {
+            this.set(expression, this.get(expression.source));
         }
 
         @Override

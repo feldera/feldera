@@ -22,6 +22,34 @@ import java.util.List;
 import java.util.Map;
 
 public class OuterJoinTests extends SqlIoTest {
+    /** A window aggregate with ORDER BY has many rows for each partition */
+    @Test
+    public void issue8732() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE rental (id INT NOT NULL PRIMARY KEY, city VARCHAR, fee INT);
+                CREATE TABLE station (id INT, city VARCHAR);
+                CREATE TABLE bike (station INT, model VARCHAR);
+                CREATE LOCAL VIEW totals AS
+                SELECT city, id, SUM(fee) OVER (PARTITION BY city ORDER BY id) AS total FROM rental;
+                CREATE VIEW chain AS SELECT r.city, r.id, r.total, bike.model FROM totals AS r
+                LEFT JOIN station ON station.city = r.city
+                LEFT JOIN bike ON bike.station = station.id;
+                CREATE VIEW useless AS SELECT station.id FROM station LEFT JOIN totals ON totals.city = station.city;""")
+                .withStringTrim();
+        ccs.stepMultiView("""
+                INSERT INTO rental VALUES (1, 'Oslo', 5), (2, 'Oslo', 7);
+                INSERT INTO station VALUES (10, 'Oslo');
+                INSERT INTO bike VALUES (10, 'cargo');""", Map.of("chain", """
+                 city | id | total | model | weight
+                ------------------------------------
+                 Oslo | 1  | 5     | cargo | 1
+                 Oslo | 2  | 12    | cargo | 1""", "useless", """
+                 id | weight
+                -------------
+                 10 | 2"""));
+    }
+
     @Override
     public CompilerOptions testOptions() {
         CompilerOptions result = super.testOptions();
