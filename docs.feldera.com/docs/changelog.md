@@ -81,6 +81,14 @@ Source edition can be found on github.
   not a valid timestamp, such as `'2025-02-30 10:00:00'`, is a runtime error,
   like the same `CAST` of a column.  The result was another timestamp.
 
+- Behavior change (SQL): `POWER(1, NaN)` is `1`.  It was `NaN`.
+
+- Behavior change (SQL): `VAR_POP`, `VAR_SAMP`, `STDDEV_POP`, `STDDEV_SAMP`,
+  `COVAR_POP`, `COVAR_SAMP`, `REGR_SXX`, and `REGR_SYY` over floating point
+  values are `NaN` when one of the values is an infinity or `NaN`.  They could
+  be `0` or an infinity.  `VAR_SAMP`, `STDDEV_SAMP`, and `COVAR_SAMP` of one
+  row are still `NULL`.
+
 - Behavior change (SQL): `ARG_MIN` and `ARG_MAX` return `NULL` when all the
   compared values are `NULL`.  They returned the value of one of the rows.
 
