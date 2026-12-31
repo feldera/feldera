@@ -655,11 +655,15 @@ public class SqlToRelCompiler implements IWritesLogs {
     /** Invoked when front-end compilation is finished, to do additional validation */
     public void endCompilation(IErrorReporter reporter) {
         for (var declared: this.declaredViews.keySet()) {
-            if (this.usedViewDeclarations.contains(declared) || this.definedViews.contains(declared))
+            if (this.definedViews.contains(declared))
                 continue;
             DeclareViewStatement dv = this.declaredViews.get(declared);
-            reporter.reportWarning(dv.getPosition(), "Unused view declaration",
-                    "Declared recursive view " + Utilities.singleQuote(declared.toString()) + " not used");
+            if (this.usedViewDeclarations.contains(declared))
+                reporter.reportError(dv.getPosition(), "View not defined",
+                        "Recursive view " + declared.singleQuote() + " is declared but not defined");
+            else
+                reporter.reportWarning(dv.getPosition(), "Unused view declaration",
+                        "Declared recursive view " + declared.singleQuote() + " not used");
         }
         this.usedDeclarations.report(reporter);
     }
@@ -2217,8 +2221,8 @@ public class SqlToRelCompiler implements IWritesLogs {
             return query;
         ReplaceRecursiveViews rr = new ReplaceRecursiveViews(
                 toReplace, DeclareViewStatement::inputViewName);
-        this.usedViewDeclarations.addAll(rr.usedViews);
         query = rr.visitNode(query);
+        this.usedViewDeclarations.addAll(rr.usedViews);
         return Objects.requireNonNull(query);
     }
 
