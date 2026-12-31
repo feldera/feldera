@@ -2120,4 +2120,17 @@ public class Regression2Tests extends SqlIoTest {
                 ----------------
                  paid | 3"""));
     }
+
+    @Test
+    public void issue8723() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE cafe (name VARCHAR);
+                CREATE VIEW v AS SELECT INITCAP(name) AS of_column, INITCAP('crème élan') AS of_constant,
+                    INITCAP('ÉCOLE 1ère') AS lower FROM cafe;""").withStringTrim();
+        ccs.step("INSERT INTO cafe VALUES ('crème élan');", """
+                 of_column | of_constant | lower | weight
+                ------------------------------------------
+                 Crème Élan | Crème Élan | École 1ère | 1""");
+    }
 }
