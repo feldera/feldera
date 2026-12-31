@@ -19,6 +19,7 @@ import org.apache.calcite.rel.core.Uncollect;
 import org.apache.calcite.rel.core.Values;
 import org.apache.calcite.rel.hint.Hintable;
 import org.apache.calcite.rel.hint.RelHint;
+import org.apache.calcite.rel.logical.LogicalTableScan;
 import org.apache.calcite.rel.rules.CoreRules;
 import org.apache.calcite.rel.rules.PruneEmptyRules;
 import org.apache.calcite.rel.rules.SingleValuesOptimizationRules;
@@ -31,6 +32,7 @@ import org.dbsp.sqlCompiler.compiler.CompilerOptions;
 import org.dbsp.sqlCompiler.compiler.IErrorReporter;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.SqlToRelCompiler;
 import org.dbsp.util.IWritesLogs;
+import org.dbsp.util.Linq;
 import org.dbsp.util.Logger;
 
 import java.util.ArrayList;
@@ -61,6 +63,23 @@ public class CalciteOptimizer implements IWritesLogs {
                 return true;
         }
         return false;
+    }
+
+    /** Copy a plan, such that no node is used twice */
+    static RelNode copyAsTree(RelNode node) {
+        if (node instanceof LogicalTableScan scan)
+            // The 'copy' method of a scan returns the same node
+            return LogicalTableScan.create(scan.getCluster(), scan.getTable(), scan.getHints());
+        return node.copy(node.getTraitSet(), Linq.map(node.getInputs(), CalciteOptimizer::copyAsTree));
+    }
+
+    /** Remove the Correlate nodes of a plan.
+     * RelDecorrelator keeps the new columns of each node in a map, so its result is wrong for a node that is
+     * used twice.  HepPlanner uses equal nodes only once; Calcite turns this off before it decorrelates. */
+    static RelNode decorrelate(RelNode node, RelBuilder builder) {
+        if (!containsCorrelate(node))
+            return node;
+        return RelDecorrelator.decorrelateQuery(copyAsTree(node), builder);
     }
 
     public static boolean containsUncollect(RelNode node) {
@@ -568,7 +587,7 @@ public class CalciteOptimizer implements IWritesLogs {
 
             @Override
             public RelNode optimize(RelNode rel, int level) {
-                return RelDecorrelator.decorrelateQuery(rel, CalciteOptimizer.this.builder);
+                return decorrelate(rel, CalciteOptimizer.this.builder);
             }
 
             @Override

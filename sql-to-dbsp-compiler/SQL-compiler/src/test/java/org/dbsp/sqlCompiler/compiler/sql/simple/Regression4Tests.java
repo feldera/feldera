@@ -509,6 +509,42 @@ public class Regression4Tests extends SqlIoTest {
                  Rome | false | 1"""));
     }
 
+    /** The EXISTS and the outer query read the same table */
+    @Test
+    public void issue8738() {
+        // Validated on Postgres
+        String known = "(SELECT * FROM guest WHERE EXISTS (SELECT 1 FROM member WHERE member.points > guest.points))";
+        var ccs = this.getCCS("""
+                CREATE TABLE member (id INT, name VARCHAR, points INT);
+                CREATE TABLE guest (id INT, points INT, room INT);
+                CREATE VIEW joined AS SELECT member.name, g.room FROM member JOIN $known AS g ON g.id = member.id;
+                CREATE VIEW leftjoined AS SELECT member.name, g.room FROM member LEFT JOIN $known AS g ON g.id = member.id;
+                CREATE VIEW isin AS SELECT name FROM member WHERE id IN (SELECT id FROM $known AS g);
+                CREATE VIEW cte AS WITH known AS $known SELECT member.name, k.room, l.points FROM member
+                    JOIN known k ON k.id = member.id JOIN known l ON l.id = k.id;
+                """.replace("$known", known)).withStringTrim();
+        ccs.stepMultiView("""
+                INSERT INTO member VALUES (1, 'Ann', 9), (2, 'Bo', 1), (3, 'Cy', 2);
+                INSERT INTO guest VALUES (1, 3, 100), (2, 1, 200), (3, 9, 300);""", Map.of("joined", """
+                 name | room | weight
+                ----------------------
+                 Ann  | 100  | 1
+                 Bo   | 200  | 1""", "leftjoined", """
+                 name | room | weight
+                ----------------------
+                 Ann  | 100  | 1
+                 Bo   | 200  | 1
+                 Cy   |      | 1""", "isin", """
+                 name | weight
+                ---------------
+                 Ann  | 1
+                 Bo   | 1""", "cte", """
+                 name | room | points | weight
+                -------------------------------
+                 Ann  | 100  | 3      | 1
+                 Bo   | 200  | 1      | 1"""));
+    }
+
     /** The pattern '_' matches a line feed in a constant string */
     @Test
     public void issue8698() {
