@@ -5990,12 +5990,12 @@ enum PullStart {
 impl PullState {
     /// Starts a pull for `request`, unless a pull is in progress.
     ///
-    /// A different request conflicts with the pull in progress only if one of
-    /// the two names a checkpoint.  Otherwise, the host would report the
+    /// A different request conflicts with the pull in progress if one of the
+    /// two names a checkpoint, because the host would otherwise report the
     /// result of one checkpoint for a request of another.  Two requests that
-    /// name no checkpoint come from a coordinator that does not know of
-    /// [PullStart::Conflict], which got 200 OK for every request while a pull
-    /// was in progress.
+    /// name no checkpoint never conflict: a coordinator that does not know of
+    /// [PullStart::Conflict] sends such requests, and it expects 200 OK for
+    /// every request while a pull is in progress.
     fn start(&mut self, request: CoordinationPullBody) -> PullStart {
         if matches!(self.status, CheckpointPullStatus::InProgress)
             && let Some(in_progress) = self.request
@@ -6016,10 +6016,12 @@ impl PullState {
 /// Pulls the latest checkpoint from object storage into local storage.
 ///
 /// Returns 202 Accepted and starts a background pull.  If the same pull is
-/// already in progress, returns 200 OK without starting a new one.  If a pull
-/// of a different checkpoint is in progress, returns 409 Conflict with error
-/// code `CheckpointPullConflict`, so that the coordinator can wait for it to
-/// finish and then ask again.  Poll
+/// already in progress, returns 200 OK without starting a new one.  If a
+/// different pull is in progress, and one of the two requests names a
+/// checkpoint, returns 409 Conflict with error code `CheckpointPullConflict`,
+/// so that the coordinator can wait for the pull in progress to finish and then
+/// ask again.  Requests for the same checkpoint also differ if their `standby`
+/// values differ.  Poll
 /// `GET /coordination/checkpoint/pull_status` for the result.  Fails
 /// synchronously only if the pipeline is already running or storage/sync config
 /// is absent.
@@ -6076,7 +6078,7 @@ async fn coordination_checkpoint_pull(
         PullStart::Conflict { in_progress } => {
             return Ok(HttpResponse::Conflict().json(ErrorResponse {
                 message: format!(
-                    "a checkpoint pull for {in_progress:?} is in progress, so this host cannot start a pull for {request:?}"
+                    "a checkpoint pull for {in_progress:?} is in progress, so this host cannot start a pull for {request:?}; send the request again after the pull in progress finishes"
                 ),
                 error_code: "CheckpointPullConflict".into(),
                 details: json!({ "in_progress": in_progress }),
@@ -6115,7 +6117,9 @@ async fn coordination_checkpoint_pull(
     Ok(HttpResponse::Accepted().finish())
 }
 
-/// Returns the status of the most recent `POST /coordination/checkpoint/pull`.
+/// Returns the status of the most recent pull that
+/// `POST /coordination/checkpoint/pull` started.  A request that the host
+/// refused with 409 Conflict does not change the status.
 ///
 /// Returns one of:
 /// - `{"status": "not_requested"}` — no pull has been requested yet.
