@@ -1508,6 +1508,11 @@ public class InsertLimiters extends CircuitCloneVisitor {
         Projection joinProjection = new Projection(this.compiler(), true, false);
         joinProjection.apply(join.getFunction());
         Utilities.enforce((joinProjection.isProjection));
+        if (!joinProjection.hasIoMap()) {
+            // Some output column does not come from an input, e.g., it is a constant
+            this.map(join, result, true);
+            return;
+        }
         Projection.IOMap iomap = joinProjection.getIoMap();
         // This will look something like.  Ordered by output field number.
         // [parameter#, field#]
