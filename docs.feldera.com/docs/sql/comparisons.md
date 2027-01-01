@@ -129,6 +129,7 @@ to a common type:
 | Types of the operands | Common type |
 |-----------------------|-------------|
 | two signed integer types | the wider type |
+| a signed and an unsigned integer type | the smallest signed type that holds all the values of both types; `DECIMAL(20, 0)` for `BIGINT UNSIGNED` |
 | `DECIMAL(p1, s1)` and `DECIMAL(p2, s2)` | `DECIMAL(p, s)`, where `s` is the larger of `s1` and `s2`, and `p` leaves enough digits before the decimal point for both types |
 | `DECIMAL` and a signed integer type | the same rule; the integer type counts as a `DECIMAL` with scale 0 |
 | `REAL` or `DOUBLE`, and a signed integer type or `DECIMAL` | the floating point type |
