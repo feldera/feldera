@@ -355,6 +355,7 @@ fn unix_epoch() -> Timestamp {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{
         Checkpoint, CheckpointInputEndpointMetrics, CheckpointOutputEndpointMetrics,
@@ -606,6 +607,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod summary_test {
     use super::Checkpoint;
 

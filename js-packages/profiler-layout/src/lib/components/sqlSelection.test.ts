@@ -6,7 +6,7 @@
 import { FELDERA_SQL_LANGUAGE_ID, registerFelderaMonaco, setSelections } from 'common-ui'
 import * as monaco from 'monaco-editor'
 import { SourcePositionRange } from 'profiler-lib'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { render } from 'vitest-browser-svelte'
 
 import SourceCodeView from './SourceCodeView.svelte'
@@ -120,25 +120,17 @@ describe("SourceCodeView over a node's source ranges", () => {
       end_column: endColumn
     })
 
-  /** The text of every selection the mounted editor holds, once it has one. */
-  const selectedTexts = () =>
-    vi.waitFor(() => {
-      const editorRef = monaco.editor.getEditors().at(-1)
-      const model = editorRef?.getModel()
-      const selections = editorRef?.getSelections() ?? []
-      // A fresh editor starts with an empty selection at 1:1, which is not an answer; `waitFor`
-      // retries on a throw, so keep asking until the effect has applied the ranges.
-      if (!model || !selections.some((s) => !s.isEmpty())) {
-        throw new Error('the editor has not applied a selection yet')
-      }
-      return selections.map((s) => model.getValueInRange(s))
-    })
+  /** The text of every selection that the mounted editor holds. */
+  const selectedTexts = () => {
+    const editorRef = monaco.editor.getEditors().at(-1)
+    return editorRef?.getSelections()?.map((s) => editorRef.getModel()?.getValueInRange(s))
+  }
 
   it('selects the whole range the compiler pointed at, last character included', async () => {
     // `fact_1` spans columns 14 to 19 of line 1, 19 being the `1`. One character short selects
     // `fact_`; one character long swallows the space after it.
     const view = render(SourceCodeView, { file, highlightRanges: [range(1, 14, 1, 19)] })
-    expect(await selectedTexts()).toEqual(['fact_1'])
+    await expect.poll(selectedTexts).toEqual(['fact_1'])
     view.unmount()
   })
 
@@ -149,7 +141,7 @@ describe("SourceCodeView over a node's source ranges", () => {
       // selections that overlap, so a range nested inside another would not come back as its own.
       highlightRanges: [range(2, 1, 3, 8), range(3, 18, 3, 23)]
     })
-    expect(await selectedTexts()).toEqual(['CREATE VIEW v AS\n  SELECT', 'fact_1'])
+    await expect.poll(selectedTexts).toEqual(['CREATE VIEW v AS\n  SELECT', 'fact_1'])
     view.unmount()
   })
 })

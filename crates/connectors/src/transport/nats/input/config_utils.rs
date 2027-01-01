@@ -192,6 +192,7 @@ fn translate_deliver_policy(p: &cfg::DeliverPolicy) -> nats::DeliverPolicy {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::decode_seed;
 

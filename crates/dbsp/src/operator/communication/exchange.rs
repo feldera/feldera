@@ -241,18 +241,54 @@ pub struct ExchangeTls {
     pub server: Arc<ServerConfig>,
 }
 
-/// Runs `handshake`, failing if it takes longer than [handshake_timeout].
+/// How long the two ends of a connection between hosts wait.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExchangeTimes {
+    /// How long each step of starting a connection may take: the TLS
+    /// handshake, if any, and the exchange of [EXCHANGE_MAGIC].
+    pub(crate) handshake_timeout: Duration,
+
+    /// How long an [ExchangeClient] waits before it tries to connect again.
+    pub(crate) reconnect_delay: Duration,
+
+    /// How long a connection tx task waits, after it has nothing new to send
+    /// and the receiver has not acknowledged everything already sent, before
+    /// probing with a ping.
+    ///
+    /// A receiver acknowledges a message only after its workers have consumed
+    /// it, which can legitimately take a while under load, so this should not
+    /// be so short that ordinary scheduling delays trigger probes constantly.
+    /// But because a ping costs only a few bytes, this can be much shorter
+    /// than it would need to be if it triggered a retransmission instead.
+    pub(crate) ping_interval: Duration,
+
+    /// How long an [ExchangeClient] keeps sending after its runtime is gone
+    /// (see [ExchangeClient::run]).
+    pub(crate) stopped_client_time_limit: Duration,
+}
+
+impl Default for ExchangeTimes {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: Duration::from_secs(10),
+            reconnect_delay: Duration::from_secs(1),
+            ping_interval: Duration::from_secs(1),
+            stopped_client_time_limit: Duration::from_secs(60),
+        }
+    }
+}
+
+/// Runs `handshake`, failing if it takes longer than `limit`.
 async fn with_handshake_timeout<T>(
+    limit: Duration,
     handshake: impl Future<Output = std::io::Result<T>>,
 ) -> std::io::Result<T> {
-    timeout(handshake_timeout(), handshake)
-        .await
-        .unwrap_or_else(|_| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "connection handshake timed out",
-            ))
-        })
+    timeout(limit, handshake).await.unwrap_or_else(|_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "connection handshake timed out",
+        ))
+    })
 }
 
 /// Sends [EXCHANGE_MAGIC] and `exchange_uuid` on `stream` and waits for the
@@ -580,6 +616,36 @@ impl ExchangeChannel {
     }
 }
 
+/// What an [ExchangeClient] sends, where to, and how.
+struct ExchangeClientConfig {
+    message_type: MessageType,
+
+    remote_address: SocketAddr,
+
+    /// The workers of the remote host.
+    remote_workers: Range<usize>,
+
+    /// Identifies the client to the server (see
+    /// [CircuitConfig::exchange_uuid]).
+    ///
+    /// [CircuitConfig::exchange_uuid]: crate::circuit::CircuitConfig::exchange_uuid
+    exchange_uuid: Uuid,
+
+    tls: Option<TlsConnector>,
+
+    times: ExchangeTimes,
+}
+
+impl ExchangeClientConfig {
+    /// Describes the receiver, for log messages.
+    fn receiver(&self) -> String {
+        format!(
+            "{} for exchange with workers {:?}",
+            self.remote_address, self.remote_workers
+        )
+    }
+}
+
 pub struct ExchangeClient {
     channel: ExchangeChannel,
 
@@ -593,38 +659,19 @@ impl ExchangeClient {
     /// messages before a sender has to wait.  A single message larger than
     /// `capacity` still goes out on its own; the sender just waits for the
     /// receiver to acknowledge it before queuing another one.
-    ///
-    /// The client identifies itself to the server with `exchange_uuid` (see
-    /// [CircuitConfig::exchange_uuid]).
-    ///
-    /// [CircuitConfig::exchange_uuid]: crate::circuit::CircuitConfig::exchange_uuid
-    async fn new(
-        message_type: MessageType,
-        remote_address: SocketAddr,
-        remote_workers: &Range<usize>,
-        capacity: usize,
-        exchange_uuid: Uuid,
-        tls: Option<TlsConnector>,
-    ) -> Self {
+    async fn new(config: ExchangeClientConfig, capacity: usize) -> Self {
         let channel = ExchangeChannel::new(capacity);
         let stop = CancellationToken::new();
-        let run = Self::run(
-            message_type,
-            remote_address,
-            remote_workers.clone(),
-            channel.clone(),
-            exchange_uuid,
-            tls,
-            stop.clone(),
-        );
         let time_limit = {
             let stop = stop.clone();
+            let time_limit = config.times.stopped_client_time_limit;
             async move {
                 stop.cancelled().await;
-                sleep(stopped_client_time_limit()).await;
+                sleep(time_limit).await;
             }
         };
-        let description = format!("{remote_address} for exchange with workers {remote_workers:?}");
+        let description = config.receiver();
+        let run = Self::run(config, channel.clone(), stop.clone());
         let unacknowledged = channel.clone();
         TOKIO.spawn(async move {
             tokio::select! {
@@ -655,12 +702,12 @@ impl ExchangeClient {
 
     async fn run_connection_tx(
         mut tx: impl AsyncWrite + Unpin,
-        message_type: MessageType,
-        remote_workers: Range<usize>,
+        config: &ExchangeClientConfig,
         channel: ExchangeChannel,
     ) -> std::io::Result<()> {
         let mut min_sequence = 0;
-        let count = remote_workers.len();
+        let message_type = config.message_type;
+        let count = config.remote_workers.len();
         loop {
             // Get the next message to send.
             let (message, sequence) = loop {
@@ -682,8 +729,8 @@ impl ExchangeClient {
                     // wire).  We will only find that out if we send more data.
                     // Let's make sure that we always send more data by sending
                     // a "ping" no-op message if the data we send is not
-                    // acknowledged within `ping_interval()`.
-                    if timeout(ping_interval(), txq_grew).await.is_err()
+                    // acknowledged within `ping_interval`.
+                    if timeout(config.times.ping_interval, txq_grew).await.is_err()
                         && let Ok((message, _sequence)) = channel.get(0)
                     {
                         tx.write_all(
@@ -757,29 +804,25 @@ impl ExchangeClient {
         }
     }
 
-    /// Connects to `remote_address`, with a TLS handshake if `tls` is set, and
-    /// waits until the server accepts the connection, which it does only if
-    /// `exchange_uuid` is its own.
-    async fn connect(
-        remote_address: SocketAddr,
-        exchange_uuid: Uuid,
-        tls: Option<&TlsConnector>,
-    ) -> std::io::Result<ClientStream> {
-        let mut stream = TcpStream::connect(remote_address).await?;
+    /// Connects to the remote host, with a TLS handshake if `config` has TLS,
+    /// and waits until the server accepts the connection, which it does only if
+    /// the client's exchange UUID is its own.
+    async fn connect(config: &ExchangeClientConfig) -> std::io::Result<ClientStream> {
+        let mut stream = TcpStream::connect(config.remote_address).await?;
         stream.set_nodelay(true)?;
         stream.set_zero_linger()?;
-        with_handshake_timeout(async {
-            match tls {
+        with_handshake_timeout(config.times.handshake_timeout, async {
+            match &config.tls {
                 None => {
-                    exchange_magic_as_client(&mut stream, exchange_uuid).await?;
+                    exchange_magic_as_client(&mut stream, config.exchange_uuid).await?;
                     Ok(ClientStream::Tcp(stream))
                 }
                 Some(connector) => {
                     // The certificate verifier checks the server's identity in
                     // its certificate, not this name.
-                    let server_name = ServerName::IpAddress(remote_address.ip().into());
+                    let server_name = ServerName::IpAddress(config.remote_address.ip().into());
                     let mut stream = connector.connect(server_name, stream).await?;
-                    exchange_magic_as_client(&mut stream, exchange_uuid).await?;
+                    exchange_magic_as_client(&mut stream, config.exchange_uuid).await?;
                     Ok(ClientStream::Tls(Box::new(stream)))
                 }
             }
@@ -791,19 +834,18 @@ impl ExchangeClient {
     /// receiver acknowledges every message.
     async fn run_connection(
         stream: ClientStream,
-        message_type: MessageType,
-        remote_workers: &Range<usize>,
+        config: &ExchangeClientConfig,
         channel: &ExchangeChannel,
         stop: &CancellationToken,
     ) -> std::io::Result<()> {
         match stream {
             ClientStream::Tcp(stream) => {
                 let (rx, tx) = stream.into_split();
-                Self::run_halves(rx, tx, message_type, remote_workers, channel, stop).await
+                Self::run_halves(rx, tx, config, channel, stop).await
             }
             ClientStream::Tls(stream) => {
                 let (rx, tx) = tokio::io::split(stream);
-                Self::run_halves(rx, tx, message_type, remote_workers, channel, stop).await
+                Self::run_halves(rx, tx, config, channel, stop).await
             }
         }
     }
@@ -811,13 +853,12 @@ impl ExchangeClient {
     async fn run_halves(
         rx: impl AsyncRead + Unpin,
         tx: impl AsyncWrite + Unpin,
-        message_type: MessageType,
-        remote_workers: &Range<usize>,
+        config: &ExchangeClientConfig,
         channel: &ExchangeChannel,
         stop: &CancellationToken,
     ) -> std::io::Result<()> {
         let rx = Self::run_connection_rx(rx, channel.clone());
-        let tx = Self::run_connection_tx(tx, message_type, remote_workers.clone(), channel.clone());
+        let tx = Self::run_connection_tx(tx, config, channel.clone());
         let done = async {
             stop.cancelled().await;
             channel.wait_empty().await;
@@ -829,37 +870,30 @@ impl ExchangeClient {
         }
     }
 
-    /// Connects to `remote_address` and sends the messages in `channel`,
+    /// Connects to the remote host and sends the messages in `channel`,
     /// reconnecting if the connection fails.
     ///
     /// After `stop`, which happens when the runtime is gone, this sends only
     /// the messages that the peer has not acknowledged, because the peer can
     /// still wait for the last messages of this host.  It still connects again
     /// if a connection fails, and returns when the peer acknowledges all of
-    /// them.  The caller gives up after [stopped_client_time_limit].  Without
-    /// the stop, this task would connect forever.
+    /// them.  The caller gives up after
+    /// [ExchangeTimes::stopped_client_time_limit].  Without the stop, this task
+    /// would connect forever.
     ///
     /// The runtime can drop the client while a peer still runs:
     /// [RuntimeHandle::join] drops it when the workers of this host finish.
     ///
     /// [RuntimeHandle::join]: crate::circuit::RuntimeHandle::join
-    async fn run(
-        message_type: MessageType,
-        remote_address: SocketAddr,
-        remote_workers: Range<usize>,
-        channel: ExchangeChannel,
-        exchange_uuid: Uuid,
-        tls: Option<TlsConnector>,
-        stop: CancellationToken,
-    ) {
-        let description = format!("{remote_address} for exchange with workers {remote_workers:?}");
+    async fn run(config: ExchangeClientConfig, channel: ExchangeChannel, stop: CancellationToken) {
+        let description = config.receiver();
         loop {
             let mut n_failures = 0u64;
             let stream = loop {
                 if stop.is_cancelled() && !channel.has_unacknowledged() {
                     return;
                 }
-                let error = match Self::connect(remote_address, exchange_uuid, tls.as_ref()).await {
+                let error = match Self::connect(&config).await {
                     Ok(stream) => break stream,
                     Err(error) => error,
                 };
@@ -870,13 +904,12 @@ impl ExchangeClient {
                     info!("connection to {description} failed ({error}), waiting to retry");
                 }
                 n_failures += 1;
-                sleep(backoff_time()).await;
+                sleep(config.times.reconnect_delay).await;
             };
             if n_failures > 0 {
                 info!("connected to {description} after {n_failures} failures")
             }
-            match Self::run_connection(stream, message_type, &remote_workers, &channel, &stop).await
-            {
+            match Self::run_connection(stream, &config, &channel, &stop).await {
                 Ok(()) => return,
                 Err(error) => {
                     warn!("connection to {description} dropped ({error}), waiting to retry")
@@ -1072,6 +1105,16 @@ impl ExchangeDirectory {
             .clone()
     }
 
+    /// Returns the number of messages that arrived from other hosts.
+    #[cfg(test)]
+    pub(crate) fn n_received(&self) -> u64 {
+        self.next_sequence
+            .iter()
+            .flat_map(|host| host.values())
+            .map(|next_sequence| next_sequence.load(Ordering::Relaxed))
+            .sum()
+    }
+
     pub fn insert(&self, exchange_id: ExchangeId, delivery: Arc<dyn ExchangeDelivery>) {
         self.entries
             .write()
@@ -1213,6 +1256,9 @@ struct ExchangeServer {
     directory: WeakExchangeDirectory,
     stream: Box<dyn ExchangeStream>,
 
+    /// See [ExchangeTimes::handshake_timeout].
+    handshake_timeout: Duration,
+
     /// Cancelled by a subsequent connection that takes over this connection's
     /// (host, message type) slot in the [`ConnectionRegistry`].  Checked only
     /// while reading a message off the wire (see `read_message`), never once
@@ -1283,15 +1329,16 @@ impl ExchangeServer {
     }
 
     async fn serve(mut self) -> std::io::Result<()> {
+        let limit = self.handshake_timeout;
         let has_magic = tokio::select! {
-            result = with_handshake_timeout(read_exchange_magic(&mut self.stream)) => result?,
+            result = with_handshake_timeout(limit, read_exchange_magic(&mut self.stream)) => result?,
             () = self.cancel.cancelled() => return Ok(()),
         };
         if !has_magic {
             return Ok(());
         }
         let exchange_uuid = tokio::select! {
-            result = with_handshake_timeout(self.stream.read_u128_le()) => Uuid::from_u128(result?),
+            result = with_handshake_timeout(limit, self.stream.read_u128_le()) => Uuid::from_u128(result?),
             () = self.cancel.cancelled() => return Ok(()),
         };
         if exchange_uuid != self.exchange_uuid {
@@ -1448,6 +1495,9 @@ pub struct ExchangeClients {
 
     /// Cached `runtime.exchange_uuid()`.
     exchange_uuid: Uuid,
+
+    /// Cached `runtime.exchange_times()`.
+    times: ExchangeTimes,
 }
 
 impl ExchangeClients {
@@ -1475,6 +1525,7 @@ impl ExchangeClients {
             channel_capacity_bytes: runtime.dev_tweaks().exchange_channel_capacity_bytes(),
             tls: runtime.exchange_tls(),
             exchange_uuid: runtime.exchange_uuid(),
+            times: runtime.exchange_times(),
         }
     }
 
@@ -1496,6 +1547,7 @@ impl ExchangeClients {
                         self.tls
                             .as_ref()
                             .map(|tls| TlsAcceptor::from(tls.server.clone())),
+                        self.times.handshake_timeout,
                     ))
                 } else {
                     None
@@ -1511,14 +1563,18 @@ impl ExchangeClients {
         cell[message_type]
             .get_or_init(|| {
                 ExchangeClient::new(
-                    message_type,
-                    host.address,
-                    &host.workers,
+                    ExchangeClientConfig {
+                        message_type,
+                        remote_address: host.address,
+                        remote_workers: host.workers.clone(),
+                        exchange_uuid: self.exchange_uuid,
+                        tls: self
+                            .tls
+                            .as_ref()
+                            .map(|tls| TlsConnector::from(tls.client.clone())),
+                        times: self.times,
+                    },
                     self.channel_capacity_bytes,
-                    self.exchange_uuid,
-                    self.tls
-                        .as_ref()
-                        .map(|tls| TlsConnector::from(tls.client.clone())),
                 )
             })
             .await
@@ -1772,6 +1828,8 @@ impl ExchangeListener {
     /// * `layout` - the layout of the runtime's hosts.
     /// * `exchange_uuid` - the UUID that a client must send to connect.
     /// * `runtime` - the runtime, to report a panic in a task to.
+    /// * `tls` - TLS for the connections, if any.
+    /// * `handshake_timeout` - see [ExchangeTimes::handshake_timeout].
     fn new(
         listener: TcpListener,
         directory: WeakExchangeDirectory,
@@ -1779,6 +1837,7 @@ impl ExchangeListener {
         exchange_uuid: Uuid,
         runtime: WeakRuntime,
         tls: Option<TlsAcceptor>,
+        handshake_timeout: Duration,
     ) -> Self {
         let token = CancellationToken::new();
         let drop = token.clone().drop_guard();
@@ -1815,7 +1874,11 @@ impl ExchangeListener {
                                 let stream: Box<dyn ExchangeStream> = match tls {
                                     None => Box::new(stream),
                                     Some(acceptor) => Box::new(
-                                        with_handshake_timeout(acceptor.accept(stream)).await?,
+                                        with_handshake_timeout(
+                                            handshake_timeout,
+                                            acceptor.accept(stream),
+                                        )
+                                        .await?,
                                     ),
                                 };
                                 ExchangeServer {
@@ -1823,6 +1886,7 @@ impl ExchangeListener {
                                     exchange_uuid,
                                     directory,
                                     stream,
+                                    handshake_timeout,
                                     cancel,
                                     self_handle,
                                 }
@@ -2883,61 +2947,18 @@ fn inject_fault(_kind: impl Display) -> bool {
     false
 }
 
-/// How long each step of starting an exchange connection may take: the TLS
-/// handshake, if any, and the exchange of [EXCHANGE_MAGIC].
-/// How long an [ExchangeClient] keeps sending after its runtime is gone (see
-/// [ExchangeClient::run]).
-fn stopped_client_time_limit() -> Duration {
-    Duration::from_secs(if cfg!(test) { 10 } else { 60 })
-}
-
 #[cfg(test)]
-fn handshake_timeout() -> Duration {
-    Duration::from_secs(2)
-}
-
-#[cfg(not(test))]
-fn handshake_timeout() -> Duration {
-    Duration::from_secs(10)
-}
-
-#[cfg(test)]
-fn backoff_time() -> Duration {
-    use rand::Rng;
-    Duration::from_micros(rand::thread_rng().gen_range(0..1000))
-}
-
-#[cfg(not(test))]
-fn backoff_time() -> Duration {
-    Duration::from_millis(1000)
-}
-
-/// How long a connection tx task waits, after it has nothing new to send and
-/// the receiver has not acknowledged everything already sent, before probing
-/// with a ping.
-///
-/// A receiver acknowledges a message only after its workers have consumed it,
-/// which can legitimately take a while under load, so this should not be so
-/// short that ordinary scheduling delays trigger probes constantly. But
-/// because a ping costs only a few bytes, this can be much shorter than it
-/// would need to be if it triggered a retransmission instead.
-#[cfg(test)]
-fn ping_interval() -> Duration {
-    Duration::from_millis(20)
-}
-
-#[cfg(not(test))]
-fn ping_interval() -> Duration {
-    Duration::from_secs(1)
-}
-
-#[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
-    use feldera_storage::tokio::TOKIO;
+    use feldera_storage::{fbuf::FBuf, tokio::TOKIO};
+    use feldera_test::{async_wait, completes, default_timeout, paused_now, wait};
     use feldera_types::config::DevTweaks;
+    use futures::FutureExt as _;
     use itertools::Itertools;
 
-    use super::Exchange;
+    use super::{
+        Exchange, ExchangeClient, ExchangeClientConfig, ExchangeHeader, ExchangeTimes, MessageType,
+    };
     use crate::{
         Circuit, RootCircuit,
         circuit::{
@@ -2958,7 +2979,11 @@ mod tests {
             },
         },
     };
-    use std::sync::{Arc, atomic::Ordering};
+    use std::{
+        net::SocketAddr,
+        sync::{Arc, atomic::Ordering},
+        time::Duration,
+    };
     use uuid::Uuid;
 
     /// Number of rounds for exchange.
@@ -3200,7 +3225,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn tls_client_starts_with_handshake() {
-        use super::{ExchangeClient, MessageType, read_exchange_magic};
+        use super::read_exchange_magic;
         use tokio::net::TcpListener as AsyncTcpListener;
         use tokio_rustls::TlsConnector;
 
@@ -3208,27 +3233,62 @@ mod tests {
         let _guard = FaultInjectionDisabled::new();
         TOKIO.block_on(async {
             let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let _client = ExchangeClient::new(
-                MessageType::Streaming,
-                addr,
-                &(0..1),
-                DevTweaks::default().exchange_channel_capacity_bytes(),
-                Uuid::nil(),
-                Some(TlsConnector::from(test_exchange_tls().tls.client)),
-            )
-            .await;
+            let config = ExchangeClientConfig {
+                tls: Some(TlsConnector::from(test_exchange_tls().tls.client)),
+                ..client_config(listener.local_addr().unwrap())
+            };
+            let _client = ExchangeClient::new(config, 1).await;
             let (mut stream, _) = listener.accept().await.unwrap();
             let error = read_exchange_magic(&mut stream).await.unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         });
     }
 
+    /// Exchange times that do not pass during a test, for a connection whose
+    /// other end is the test itself.
+    const NEVER: ExchangeTimes = ExchangeTimes {
+        handshake_timeout: Duration::MAX,
+        reconnect_delay: Duration::ZERO,
+        ping_interval: Duration::MAX,
+        stopped_client_time_limit: Duration::MAX,
+    };
+
+    /// Returns the configuration of a client that sends streaming messages for
+    /// one worker to `remote_address`, with the nil exchange UUID.
+    fn client_config(remote_address: SocketAddr) -> ExchangeClientConfig {
+        ExchangeClientConfig {
+            message_type: MessageType::Streaming,
+            remote_address,
+            remote_workers: 0..1,
+            exchange_uuid: Uuid::nil(),
+            tls: None,
+            times: NEVER,
+        }
+    }
+
+    /// Connects a client with `config`, without a limit on the handshake.
+    async fn connect(config: ExchangeClientConfig) -> std::io::Result<super::ClientStream> {
+        completes(
+            "the end of the client's handshake",
+            ExchangeClient::connect(&config),
+        )
+        .await
+    }
+
+    /// Returns a client with [client_config] that connects to `listener`.
+    async fn test_client(listener: &tokio::net::TcpListener) -> ExchangeClient {
+        ExchangeClient::new(
+            client_config(listener.local_addr().unwrap()),
+            DevTweaks::default().exchange_channel_capacity_bytes(),
+        )
+        .await
+    }
+
     /// Runs `test` with the address of an exchange listener on a runtime with
     /// one worker.  The listener uses `tls`, if set.
     fn with_listener<F>(tls: Option<super::ExchangeTls>, test: F)
     where
-        F: FnOnce(std::net::SocketAddr) + Clone + Send + 'static,
+        F: FnOnce(SocketAddr) + Clone + Send + 'static,
     {
         use super::{ExchangeDirectory, ExchangeListener};
         use tokio_rustls::TlsAcceptor;
@@ -3246,6 +3306,7 @@ mod tests {
                 runtime.exchange_uuid(),
                 runtime.downgrade(),
                 tls.clone().map(|tls| TlsAcceptor::from(tls.server)),
+                NEVER.handshake_timeout,
             );
             test.clone()(addr);
         })
@@ -3260,11 +3321,9 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn tls_server_refuses_plaintext() {
         use super::EXCHANGE_MAGIC;
-        use std::time::Duration;
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
             net::TcpStream,
-            time::timeout,
         };
 
         init_test_logger();
@@ -3274,35 +3333,43 @@ mod tests {
                 let mut stream = TcpStream::connect(addr).await.unwrap();
                 stream.write_all(&EXCHANGE_MAGIC).await.unwrap();
                 let mut received = Vec::new();
-                let _ = timeout(Duration::from_secs(5), stream.read_to_end(&mut received))
-                    .await
-                    .expect("server should close the connection");
+                let _ = completes(
+                    "the server to close the connection",
+                    stream.read_to_end(&mut received),
+                )
+                .await;
             });
         });
     }
 
     // A server closes a connection that does not send the exchange magic in
     // time, instead of keeping its task forever.
-    #[test]
+    #[tokio::test(start_paused = true)]
     #[cfg_attr(miri, ignore)]
-    fn server_closes_connection_without_magic() {
-        use std::time::Duration;
-        use tokio::{io::AsyncReadExt, net::TcpStream, time::timeout};
+    async fn server_closes_connection_without_magic() {
+        use super::{ExchangeDirectory, ExchangeServer};
+        use crate::circuit::Layout;
+        use tokio::io::AsyncReadExt;
 
-        init_test_logger();
-        let _guard = FaultInjectionDisabled::new();
-        with_listener(None, |addr| {
-            TOKIO.block_on(async {
-                let mut stream = TcpStream::connect(addr).await.unwrap();
-                let mut received = Vec::new();
-                let _ = timeout(
-                    super::handshake_timeout() + Duration::from_secs(5),
-                    stream.read_to_end(&mut received),
-                )
-                .await
-                .expect("server should close the connection");
-            });
-        });
+        const LIMIT: Duration = Duration::from_secs(10);
+
+        let (mut client, stream) = tokio::io::duplex(64);
+        let server = ExchangeServer {
+            layout: Layout::new_solo(1),
+            exchange_uuid: Uuid::nil(),
+            directory: ExchangeDirectory::default().downgrade(),
+            stream: Box::new(stream),
+            handshake_timeout: LIMIT,
+            cancel: Default::default(),
+            self_handle: None,
+        };
+        let start = paused_now();
+        let error = completes("the server to give up", server.serve())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(paused_now() - start, LIMIT);
+        assert_eq!(client.read_to_end(&mut Vec::new()).await.unwrap(), 0);
     }
 
     // A client finds out while it connects that the server refused its
@@ -3311,7 +3378,6 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn client_connect_fails_when_server_refuses_certificate() {
-        use super::ExchangeClient;
         use tokio_rustls::TlsConnector;
 
         init_test_logger();
@@ -3323,15 +3389,13 @@ mod tests {
         } = test_exchange_tls();
         with_listener(Some(tls.clone()), move |addr| {
             TOKIO.block_on(async {
-                let client = TlsConnector::from(tls.client.clone());
-                assert!(
-                    ExchangeClient::connect(addr, Uuid::nil(), Some(&client))
-                        .await
-                        .is_ok()
-                );
+                let config = |client| ExchangeClientConfig {
+                    tls: Some(TlsConnector::from(client)),
+                    ..client_config(addr)
+                };
+                assert!(connect(config(tls.client)).await.is_ok());
 
-                let anonymous = TlsConnector::from(anonymous_client.clone());
-                let error = ExchangeClient::connect(addr, Uuid::nil(), Some(&anonymous))
+                let error = connect(config(anonymous_client))
                     .await
                     .err()
                     .expect("the server should refuse a client without a certificate");
@@ -3356,17 +3420,11 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn client_connect_waits_for_server_magic() {
-        use super::ExchangeClient;
-
         init_test_logger();
         let _guard = FaultInjectionDisabled::new();
         with_listener(None, |addr| {
             TOKIO.block_on(async {
-                assert!(
-                    ExchangeClient::connect(addr, Uuid::nil(), None)
-                        .await
-                        .is_ok()
-                );
+                assert!(connect(client_config(addr)).await.is_ok());
             });
         });
     }
@@ -3378,22 +3436,20 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn client_connect_fails_with_another_exchange_uuid() {
-        use super::ExchangeClient;
-
         init_test_logger();
         let _guard = FaultInjectionDisabled::new();
         with_listener(None, |addr| {
             TOKIO.block_on(async {
-                let error = ExchangeClient::connect(addr, Uuid::now_v7(), None)
+                let stranger = ExchangeClientConfig {
+                    exchange_uuid: Uuid::now_v7(),
+                    ..client_config(addr)
+                };
+                let error = connect(stranger)
                     .await
                     .err()
                     .expect("the server should refuse another exchange UUID");
                 assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{error}");
-                assert!(
-                    ExchangeClient::connect(addr, Uuid::nil(), None)
-                        .await
-                        .is_ok()
-                );
+                assert!(connect(client_config(addr)).await.is_ok());
             });
         });
     }
@@ -3405,54 +3461,30 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn dropped_client_reconnects_to_finish_sending() {
-        use super::{ExchangeClient, ExchangeHeader, MessageType};
-        use feldera_storage::fbuf::FBuf;
-        use std::time::Duration;
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::TcpListener as AsyncTcpListener,
-            time::timeout,
-        };
+        use tokio::{io::AsyncWriteExt, net::TcpListener as AsyncTcpListener};
 
         init_test_logger();
         let _guard = FaultInjectionDisabled::new();
         TOKIO.block_on(async {
             let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
-            let client = ExchangeClient::new(
-                MessageType::Streaming,
-                listener.local_addr().unwrap(),
-                &(0..1),
-                DevTweaks::default().exchange_channel_capacity_bytes(),
-                Uuid::nil(),
-                None,
-            )
-            .await;
+            let client = test_client(&listener).await;
             client.send(Arc::new("test".into()), 0, 0, 0, vec![FBuf::new()]);
             drop(client);
 
             // Read the message, then close the connection without an
             // acknowledgement.
-            let mut stream = timeout(Duration::from_secs(5), accept_client(&listener))
-                .await
-                .expect("the client should connect to send its message");
+            let mut stream = accept_client(&listener).await;
             let header = ExchangeHeader::read(1, &mut stream).await.unwrap().unwrap();
             assert_eq!(header.sequence, 0);
             drop(stream);
 
             // The client connects again and sends the message again.
-            let mut stream = timeout(Duration::from_secs(5), accept_client(&listener))
-                .await
-                .expect("the client should connect again to send its message");
+            let mut stream = accept_client(&listener).await;
             let header = ExchangeHeader::read(1, &mut stream).await.unwrap().unwrap();
             assert_eq!(header.sequence, 0);
             stream.write_u64_le(1).await.unwrap();
 
-            // After the acknowledgement, the client has nothing more to send,
-            // so it closes the connection.  Before that, it can send a ping.
-            timeout(Duration::from_secs(5), stream.read_to_end(&mut Vec::new()))
-                .await
-                .expect("the client should close the connection")
-                .unwrap();
+            assert_client_finishes(stream).await;
         });
     }
 
@@ -3464,11 +3496,28 @@ mod tests {
     async fn accept_client(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let (mut stream, _) = listener.accept().await.unwrap();
+        let (mut stream, _) = completes("the client to connect", listener.accept())
+            .await
+            .unwrap();
         assert!(super::read_exchange_magic(&mut stream).await.unwrap());
         assert_eq!(stream.read_u128_le().await.unwrap(), 0);
         stream.write_all(&super::EXCHANGE_MAGIC).await.unwrap();
         stream
+    }
+
+    /// Checks that a dropped client, whose messages are all acknowledged, sends
+    /// nothing more on `stream` and closes it.
+    async fn assert_client_finishes(mut stream: tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+
+        let mut rest = Vec::new();
+        completes(
+            "the client to close the connection",
+            stream.read_to_end(&mut rest),
+        )
+        .await
+        .unwrap();
+        assert!(rest.is_empty());
     }
 
     // `received` delivers each sender's rounds in order: a round that arrives
@@ -3515,9 +3564,10 @@ mod tests {
 
             // The task that delivered round 1 advances the next round to 2 just
             // after the delivery that `receive` saw, so wait for that.
-            while exchange.senders[0].receive_rounds.lock().unwrap().next != 2 {
-                std::thread::yield_now();
-            }
+            wait("the delivery of round 1", || {
+                exchange.senders[0].receive_rounds.lock().unwrap().next == 2
+            })
+            .unwrap();
 
             // Round 1 again: already delivered, so it is dropped.
             TOKIO.block_on(exchange.clone().received(0, 1, payload(99)));
@@ -3676,11 +3726,10 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn rejects_a_client_of_another_runtime() {
-        use super::{EXCHANGE_MAGIC, ExchangeHeader, MessageType};
+        use super::EXCHANGE_MAGIC;
         use std::{
             io::{ErrorKind, Read, Write},
             net::TcpStream,
-            time::Duration,
         };
 
         init_test_logger();
@@ -3705,12 +3754,13 @@ mod tests {
         stream.write_all(&bytes).unwrap();
 
         // Wait until host 0 closes the connection.
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
+        stream.set_read_timeout(Some(default_timeout())).unwrap();
         match stream.read_to_end(&mut Vec::new()) {
             Ok(_) => (),
             Err(error) if error.kind() == ErrorKind::ConnectionReset => (),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                panic!("timed out waiting for host 0 to close the connection")
+            }
             Err(error) => panic!("host 0 should close the connection: {error}"),
         }
 
@@ -3725,32 +3775,26 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn dropped_client_does_not_reconnect() {
-        use super::{ExchangeClient, MessageType};
-        use std::time::Duration;
-        use tokio::{net::TcpListener as AsyncTcpListener, time::timeout};
+        use tokio::net::TcpListener as AsyncTcpListener;
 
         init_test_logger();
         let _guard = FaultInjectionDisabled::new();
         TOKIO.block_on(async {
             let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
-            let client = ExchangeClient::new(
-                MessageType::Streaming,
-                listener.local_addr().unwrap(),
-                &(0..1),
-                DevTweaks::default().exchange_channel_capacity_bytes(),
-                Uuid::nil(),
-                None,
-            )
-            .await;
+            let client = test_client(&listener).await;
             let stream = accept_client(&listener).await;
 
             // Drop the client, then close the connection, as a peer that
-            // stops does.  A client that retries connects in less than a
-            // millisecond.
+            // stops does.  The task that connects holds the channel until it
+            // ends.
+            let channel = Arc::downgrade(&client.channel.0);
             drop(client);
             drop(stream);
-            if let Ok(result) = timeout(Duration::from_millis(500), listener.accept()).await {
-                panic!("the client connected again after it dropped: {result:?}");
+            tokio::select! {
+                ended = async_wait("the task of the dropped client to end", || async { channel.strong_count() == 0 }) => ended.unwrap(),
+                result = listener.accept() => {
+                    panic!("the client connected again after it dropped: {result:?}")
+                }
             }
         });
     }
@@ -3760,44 +3804,22 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn dropped_client_finishes_sending() {
-        use super::{ExchangeClient, ExchangeHeader, MessageType};
-        use feldera_storage::fbuf::FBuf;
-        use std::time::Duration;
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::TcpListener as AsyncTcpListener,
-            time::timeout,
-        };
+        use tokio::{io::AsyncWriteExt, net::TcpListener as AsyncTcpListener};
 
         init_test_logger();
         let _guard = FaultInjectionDisabled::new();
         TOKIO.block_on(async {
             let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
-            let client = ExchangeClient::new(
-                MessageType::Streaming,
-                listener.local_addr().unwrap(),
-                &(0..1),
-                DevTweaks::default().exchange_channel_capacity_bytes(),
-                Uuid::nil(),
-                None,
-            )
-            .await;
+            let client = test_client(&listener).await;
             client.send(Arc::new("test".into()), 0, 0, 0, vec![FBuf::new()]);
             drop(client);
 
-            let mut stream = timeout(Duration::from_secs(5), accept_client(&listener))
-                .await
-                .expect("the client should connect to send its message");
+            let mut stream = accept_client(&listener).await;
             let header = ExchangeHeader::read(1, &mut stream).await.unwrap().unwrap();
             assert_eq!(header.sequence, 0);
             stream.write_u64_le(1).await.unwrap();
 
-            // After the acknowledgement, the client has nothing more to send,
-            // so it closes the connection.  Before that, it can send a ping.
-            timeout(Duration::from_secs(5), stream.read_to_end(&mut Vec::new()))
-                .await
-                .expect("the client should close the connection")
-                .unwrap();
+            assert_client_finishes(stream).await;
         });
     }
 
@@ -3808,17 +3830,10 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     #[should_panic(expected = "injected delivery panic")]
     fn delivery_panic_fails_the_receiving_host() {
-        use super::{
-            ExchangeClients, ExchangeDelivery, ExchangeDirectory, ExchangeId, MessageType,
-        };
+        use super::{ExchangeClients, ExchangeDelivery, ExchangeDirectory, ExchangeId};
         use crate::circuit::operator_traits::{Operator, SourceOperator};
-        use feldera_storage::fbuf::FBuf;
         use rkyv::AlignedVec;
-        use std::{
-            borrow::Cow,
-            pin::Pin,
-            time::{Duration, Instant},
-        };
+        use std::{borrow::Cow, pin::Pin};
 
         /// An exchange that panics on every message it receives.
         struct PanickingDelivery;
@@ -3884,10 +3899,11 @@ mod tests {
 
         // A transaction of the second host fails once the first message
         // reaches it.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while Instant::now() < deadline {
+        wait("the delivery to panic", || {
             hosts.transaction();
-        }
+            false
+        })
+        .unwrap();
     }
 
     /// Disables the random `inject_fault` failures used by the round-based
@@ -3916,110 +3932,91 @@ mod tests {
         }
     }
 
-    // Exercises the liveness ping mechanism directly: a fake receiver
-    // acknowledges nothing, so the sender has no way to tell a slow receiver
-    // from a half-open connection except by asking.
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    fn pings_repeatedly_without_retransmitting() {
-        use super::{ExchangeClient, ExchangeHeader, MessageType, PING_SEQUENCE};
-        use feldera_storage::fbuf::FBuf;
-        use std::time::Duration;
-        use tokio::{io::AsyncWriteExt, net::TcpListener as AsyncTcpListener, time::timeout};
+    /// The receiver of a client that sends pings, for tests in paused time.
+    struct PingedReceiver {
+        /// The channel from which the client sends.
+        channel: super::ExchangeChannel,
 
-        init_test_logger();
-        let _guard = FaultInjectionDisabled::new();
-        TOKIO.block_on(async {
-            let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let remote_workers = 0..1;
-            let client = ExchangeClient::new(
-                MessageType::Streaming,
-                addr,
-                &remote_workers,
-                DevTweaks::default().exchange_channel_capacity_bytes(),
-                Uuid::nil(),
-                None,
-            )
-            .await;
-            let mut stream = accept_client(&listener).await;
+        /// What the client sends arrives here.
+        stream: tokio::io::DuplexStream,
 
-            client.send(Arc::new("test".into()), 0, 0, 0, vec![FBuf::new()]);
-
-            // Read the message but never acknowledge it.
-            let header = ExchangeHeader::read(1, &mut stream).await.unwrap().unwrap();
-            assert_eq!(header.sequence, 0);
-
-            // With nothing new to send and no acknowledgement, the sender
-            // should keep probing rather than hang -- and answering the
-            // probe should not turn the next one into a retransmit.
-            for _ in 0..3 {
-                let ping = timeout(Duration::from_secs(5), ExchangeHeader::read(1, &mut stream))
-                    .await
-                    .expect("sender should keep pinging instead of hanging")
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(
-                    ping.sequence, PING_SEQUENCE,
-                    "expected a ping, not a retransmit"
-                );
-                stream.write_u64_le(0).await.unwrap();
-            }
-        });
+        _no_faults: FaultInjectionDisabled,
     }
 
-    // Checks that a message queued right after the sender has sent a ping goes
-    // out immediately.
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    fn new_message_sent_without_waiting_after_a_ping() {
-        use super::{ExchangeClient, ExchangeHeader, MessageType, PING_SEQUENCE};
-        use feldera_storage::fbuf::FBuf;
-        use std::time::{Duration, Instant};
-        use tokio::net::TcpListener as AsyncTcpListener;
+    impl PingedReceiver {
+        const PING_INTERVAL: Duration = Duration::from_secs(1);
 
-        init_test_logger();
-        let _guard = FaultInjectionDisabled::new();
-        TOKIO.block_on(async {
-            let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let remote_workers = 0..1;
-            let client = ExchangeClient::new(
-                MessageType::Streaming,
-                addr,
-                &remote_workers,
-                DevTweaks::default().exchange_channel_capacity_bytes(),
-                Uuid::nil(),
-                None,
-            )
-            .await;
-            let mut stream = accept_client(&listener).await;
+        fn new() -> Self {
+            let (stream, client_stream) = tokio::io::duplex(1024);
+            let channel = super::ExchangeChannel::new(1024);
+            tokio::spawn({
+                let channel = channel.clone();
+                async move {
+                    let mut config = client_config(([127, 0, 0, 1], 0).into());
+                    config.times.ping_interval = Self::PING_INTERVAL;
+                    let (rx, tx) = tokio::io::split(client_stream);
+                    ExchangeClient::run_halves(rx, tx, &config, &channel, &Default::default()).await
+                }
+            });
+            Self {
+                channel,
+                stream,
+                _no_faults: FaultInjectionDisabled::new(),
+            }
+        }
 
-            // Send and never acknowledge the first message, leaving the sender
-            // idle with an unacknowledged backlog, then wait for it to actually
-            // ping rather than guessing how long that takes.
-            client.send(Arc::new("test".into()), 0, 0, 0, vec![FBuf::new()]);
-            let header = ExchangeHeader::read(1, &mut stream).await.unwrap().unwrap();
-            assert_eq!(header.sequence, 0);
-            let ping = ExchangeHeader::read(1, &mut stream).await.unwrap().unwrap();
-            assert_eq!(ping.sequence, PING_SEQUENCE);
+        fn send(&self) {
+            let message =
+                super::ExchangeMessage::new(Arc::new("test".into()), 0, 0, 0, vec![FBuf::new()]);
+            let _ = self.channel.push(message);
+        }
 
-            // Queue a second message right after the ping and check it
-            // arrives promptly, not held up by anything.
-            client.send(Arc::new("test".into()), 0, 0, 0, vec![FBuf::new()]);
-            let start = Instant::now();
-            let header =
-                tokio::time::timeout(Duration::from_secs(5), ExchangeHeader::read(1, &mut stream))
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .unwrap();
-            assert_eq!(header.sequence, 1);
-            assert!(
-                start.elapsed() < Duration::from_millis(15),
-                "new data should be sent immediately after a ping, not held up behind it"
+        /// Returns the sequence number of the next message from the client, and
+        /// how long it took to arrive.
+        async fn next_sequence(&mut self) -> (u64, Duration) {
+            let start = paused_now();
+            let header = completes(
+                "a message from the client",
+                ExchangeHeader::read(1, &mut self.stream),
             );
-        });
+            let sequence = header.await.unwrap().unwrap().sequence;
+            (sequence, paused_now() - start)
+        }
+    }
+
+    // A sender whose receiver acknowledges nothing cannot tell a slow receiver
+    // from a half-open connection, so it keeps sending pings.  An answer to a
+    // ping does not make it send the message again.
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore)]
+    async fn pings_repeatedly_without_retransmitting() {
+        use super::PING_SEQUENCE;
+        use tokio::io::AsyncWriteExt;
+
+        let mut receiver = PingedReceiver::new();
+        receiver.send();
+        assert_eq!(receiver.next_sequence().await, (0, Duration::ZERO));
+        for _ in 0..3 {
+            assert_eq!(
+                receiver.next_sequence().await,
+                (PING_SEQUENCE, PingedReceiver::PING_INTERVAL)
+            );
+            receiver.stream.write_u64_le(0).await.unwrap();
+        }
+    }
+
+    // A message queued right after a ping goes out at once.
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore)]
+    async fn new_message_sent_without_waiting_after_a_ping() {
+        use super::PING_SEQUENCE;
+
+        let mut receiver = PingedReceiver::new();
+        receiver.send();
+        assert_eq!(receiver.next_sequence().await.0, 0);
+        assert_eq!(receiver.next_sequence().await.0, PING_SEQUENCE);
+        receiver.send();
+        assert_eq!(receiver.next_sequence().await, (1, Duration::ZERO));
     }
 
     /// Number of payloads per message in the channel tests below, that is, the
@@ -4035,8 +4032,6 @@ mod tests {
     /// Returns a message with `CHANNEL_TEST_WORKERS` payloads of `payload_len`
     /// bytes each.
     fn test_message(payload_len: usize) -> super::ExchangeMessage {
-        use feldera_storage::fbuf::FBuf;
-
         let data = (0..CHANNEL_TEST_WORKERS)
             .map(|_| {
                 let mut payload = FBuf::new();
@@ -4131,9 +4126,6 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn channel_waiter_wakes_after_an_earlier_drain() {
-        use std::time::Duration;
-        use tokio::time::timeout;
-
         let channel = super::ExchangeChannel::new(10);
         let waiter = channel
             .push(test_message(1000))
@@ -4142,11 +4134,10 @@ mod tests {
         // Drain before the waiter is ever polled.
         channel.drain(1);
 
-        TOKIO.block_on(async {
-            timeout(Duration::from_secs(5), waiter)
-                .await
-                .expect("a waiter handed out before the drain should still wake");
-        });
+        assert!(
+            waiter.now_or_never().is_some(),
+            "a waiter handed out before the drain should still wake"
+        );
     }
 
     // A connection that closes in the middle of a payload is an error, not a
@@ -4154,9 +4145,8 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn read_message_fails_on_eof_in_payload() {
-        use super::{ExchangeHeader, ExchangeServer, MessageType};
-        use std::time::Duration;
-        use tokio::{io::AsyncWriteExt, time::timeout};
+        use super::ExchangeServer;
+        use tokio::io::AsyncWriteExt;
 
         let _guard = FaultInjectionDisabled::new();
         let header = ExchangeHeader {
@@ -4172,16 +4162,15 @@ mod tests {
 
         TOKIO.block_on(async {
             // Unlike a byte slice, a pipe yields to the runtime at EOF, the
-            // way a socket does, so `timeout` can catch a spin.
+            // way a socket does, so `completes` can catch a spin.
             let (mut writer, mut stream) = tokio::io::duplex(bytes.len());
             writer.write_all(&bytes).await.unwrap();
             drop(writer);
-            let result = timeout(
-                Duration::from_secs(5),
+            let result = completes(
+                "the message to fail",
                 ExchangeServer::read_message(&mut stream, 1),
             )
-            .await
-            .expect("EOF in a payload should not hang");
+            .await;
             assert_eq!(
                 result.err().map(|error| error.kind()),
                 Some(std::io::ErrorKind::UnexpectedEof)
@@ -4194,7 +4183,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn read_message_rejects_invalid_header() {
-        use super::{ExchangeHeader, ExchangeServer};
+        use super::ExchangeServer;
         use tokio::io::AsyncWriteExt;
 
         let _guard = FaultInjectionDisabled::new();
@@ -4219,8 +4208,8 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn read_exchange_magic_checks_the_magic() {
         use super::{EXCHANGE_MAGIC, read_exchange_magic};
-        use std::{io::ErrorKind, time::Duration};
-        use tokio::{io::AsyncWriteExt, time::timeout};
+        use std::io::ErrorKind;
+        use tokio::io::AsyncWriteExt;
 
         async fn check(bytes: &[u8], close: bool) -> std::io::Result<bool> {
             let (mut writer, mut stream) = tokio::io::duplex(64);
@@ -4228,9 +4217,9 @@ mod tests {
             if close {
                 drop(writer);
             }
-            timeout(Duration::from_secs(5), read_exchange_magic(&mut stream))
-                .await
-                .expect("reading the magic should not hang")
+            read_exchange_magic(&mut stream)
+                .now_or_never()
+                .expect("the bytes should be enough to decide")
         }
 
         TOKIO.block_on(async {
@@ -4264,13 +4253,9 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn client_applies_backpressure_past_capacity() {
-        use super::{ExchangeClient, ExchangeHeader, MessageType};
-        use feldera_storage::fbuf::FBuf;
-        use std::time::Duration;
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
             net::TcpListener as AsyncTcpListener,
-            time::timeout,
         };
 
         init_test_logger();
@@ -4283,17 +4268,7 @@ mod tests {
 
         TOKIO.block_on(async {
             let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let remote_workers = 0..1;
-            let client = ExchangeClient::new(
-                MessageType::Streaming,
-                addr,
-                &remote_workers,
-                capacity,
-                Uuid::nil(),
-                None,
-            )
-            .await;
+            let client = test_client(&listener).await;
             let mut stream = accept_client(&listener).await;
 
             let message = || {
@@ -4318,9 +4293,7 @@ mod tests {
             }
             stream.write_u64_le(3).await.unwrap();
 
-            timeout(Duration::from_secs(5), waiter)
-                .await
-                .expect("acknowledgement should release the sender");
+            completes("the acknowledgement to release the sender", waiter).await;
             assert!(send(&client).is_none(), "the budget should be free again");
         });
     }

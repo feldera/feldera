@@ -521,6 +521,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use crate::{
         Circuit, RootCircuit, operator::Generator, typed_batch::OrdZSet,

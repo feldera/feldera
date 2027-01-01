@@ -154,15 +154,19 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 
 /// How long the `/v0/cluster_healthz` probe may take before the cluster
 /// counts as unhealthy.
-const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Probe `/v0/cluster_healthz` to tell a spurious 502 (retry immediately)
 /// from an unhealthy cluster, e.g. one whose upgrade is in progress (flat
 /// long wait). The endpoint answers 200 only when every service is healthy;
 /// any other status or a probe failure counts as unhealthy.
-async fn cluster_is_healthy(client: &reqwest::Client, baseurl: &str) -> bool {
+async fn cluster_is_healthy(
+    client: &reqwest::Client,
+    baseurl: &str,
+    probe_timeout: Duration,
+) -> bool {
     let url = format!("{}/v0/cluster_healthz", baseurl.trim_end_matches('/'));
-    match client.get(url).timeout(HEALTH_PROBE_TIMEOUT).send().await {
+    match client.get(url).timeout(probe_timeout).send().await {
         Ok(response) => response.status().is_success(),
         Err(_) => false,
     }
@@ -229,12 +233,14 @@ async fn judge_response(response: Response, idempotent: bool) -> reqwest::Result
     }
 }
 
-/// Execute `request`, retrying transient failures per `policy`.
+/// Execute `request`, retrying transient failures per `policy`. A health
+/// probe takes at most `probe_timeout`.
 ///
 /// Requests with streaming bodies cannot be cloned and get a single attempt.
 pub(crate) async fn execute_with_retry(
     client: &reqwest::Client,
     policy: &RetryPolicy,
+    probe_timeout: Duration,
     baseurl: &str,
     mut request: Request,
     operation_id: &str,
@@ -295,7 +301,7 @@ pub(crate) async fn execute_with_retry(
         // already prescribed a wait via `Retry-After`.
         let cluster_healthy_after_502 =
             if server_wait.is_none() && retried_status == Some(StatusCode::BAD_GATEWAY) {
-                Some(cluster_is_healthy(client, baseurl).await)
+                Some(cluster_is_healthy(client, baseurl, probe_timeout).await)
             } else {
                 None
             };
@@ -312,8 +318,16 @@ pub(crate) async fn execute_with_retry(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
+mod mock_server;
+
+#[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
+    use super::mock_server::{http_response, mock_server};
     use super::*;
+    use feldera_test::{completes, default_timeout};
+    use std::sync::atomic::Ordering;
 
     /// Backoff doubles per retry and is capped at `max_backoff`.
     #[test]
@@ -398,5 +412,63 @@ mod tests {
         assert!(!is_never_dispatched_503(timeout));
         assert!(!is_never_dispatched_503(other_code));
         assert!(!is_never_dispatched_503(b"not json"));
+    }
+
+    fn client() -> reqwest::Client {
+        // reqwest is built without a rustls provider, so the process default
+        // decides which one it uses.
+        let _ = rustls::crypto::CryptoProvider::install_default(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        );
+        reqwest::Client::new()
+    }
+
+    /// A 502 makes the client probe `/v0/cluster_healthz` before it retries,
+    /// whatever the probe answers. The probe shows up as the middle request.
+    #[tokio::test]
+    async fn a_502_probes_cluster_health_then_retries() {
+        let policy = RetryPolicy {
+            max_retries: 3,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            unhealthy_backoff: Duration::ZERO,
+        };
+        // No retry of the operation itself would survive a 400.
+        for probe_status in ["200 OK", "400 Bad Request"] {
+            let (baseurl, requests) = mock_server(vec![
+                http_response("502 Bad Gateway", "{}"),
+                http_response(probe_status, "{}"),
+                http_response("200 OK", "[]"),
+            ])
+            .await;
+            let client = client();
+            let request = client
+                .get(format!("{baseurl}/v0/api_keys"))
+                .build()
+                .unwrap();
+            let response = execute_with_retry(
+                &client,
+                &policy,
+                default_timeout(),
+                &baseurl,
+                request,
+                "list_api_keys",
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{probe_status}");
+            assert_eq!(requests.load(Ordering::SeqCst), 3, "{probe_status}");
+        }
+    }
+
+    /// A probe that gets no answer ends at its limit, and the cluster counts
+    /// as unhealthy.
+    #[tokio::test]
+    async fn a_silent_probe_ends_at_its_limit() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let baseurl = format!("http://{}", listener.local_addr().unwrap());
+        let client = client();
+        let probe = cluster_is_healthy(&client, &baseurl, Duration::from_millis(1));
+        assert!(!completes("the end of the probe", probe).await);
     }
 }

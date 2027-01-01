@@ -18,7 +18,6 @@ pipeline's configuration and access to the object store:
 from __future__ import annotations
 
 import sys
-import time
 from collections import namedtuple
 from uuid import uuid4
 
@@ -26,6 +25,7 @@ import pytest
 
 from feldera.testutils import enterprise_only, single_host_only
 from tests.utils import ObjectStore
+from tests.wait import wait_for_wall_clock
 
 from .checkpoint_sync_harness import (
     DEPENDENCIES_DIR,
@@ -1126,9 +1126,7 @@ def test_retention_by_age(scenario):
     p.stop()
     p.start(retention_min_count=1, min_retention=f"{min_retention_s}s")
     p.restored(young[-1])
-    time.sleep(
-        max(0.0, surely_older_at(young[-1].created, min_retention_s) - time.time())
-    )
+    wait_for_wall_clock(surely_older_at(young[-1].created, min_retention_s))
     p.checkpoint()
     newest = p.push()
     assert p.bucket.audit().uuids() == {newest.uuid}

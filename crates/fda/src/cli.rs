@@ -1425,6 +1425,7 @@ pub enum ConnectorAction {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use crate::cli::{Cli, Commands, PipelineAction, ProgramAction};
     use clap::Parser;

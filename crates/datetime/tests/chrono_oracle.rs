@@ -3,6 +3,7 @@
 //!
 //! Each run draws new cases. For a long run, set their number per test:
 //! `PROPTEST_CASES=1000000 cargo test --release -p feldera-datetime --test chrono_oracle`
+#![deny(clippy::disallowed_methods)]
 
 use std::fmt::Write;
 

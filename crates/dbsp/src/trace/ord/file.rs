@@ -123,6 +123,7 @@ by storage exhaustion or failure, please report the issue to the Feldera team.
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{ReaderError, storage_failed_message};
     use feldera_storage::error::StorageError;

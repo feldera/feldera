@@ -325,12 +325,15 @@ fn first_stale_remove(table: &DeltaTable, actions: &[Action]) -> AnyResult<Optio
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod model;
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test;
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod retry_test {
     use super::*;
     use std::cell::Cell;

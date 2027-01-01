@@ -97,6 +97,7 @@ pub fn mentions(raw_content: Option<SqlString>) -> Result<Option<Arc<Vec<Option<
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     fn init_tracing() {

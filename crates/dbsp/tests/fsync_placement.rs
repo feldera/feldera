@@ -8,6 +8,7 @@
 //! This test reads `FILES_SYNCED`, a process-wide counter, so it must be the
 //! only test in this file: a second test would run concurrently and count into
 //! the same total.
+#![deny(clippy::disallowed_methods)]
 
 use dbsp::circuit::metrics::FILES_SYNCED;
 use dbsp::storage::backend::posixio_impl::PosixBackend;

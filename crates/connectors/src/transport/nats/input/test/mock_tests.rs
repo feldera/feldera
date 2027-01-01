@@ -1,32 +1,33 @@
 use crate::{
-    test::{engine_test, init_test_logger, input_pipeline, published_schema},
+    test::{engine_test, init_test_logger, parser, published_schema},
     transport::{
-        InputReader,
-        nats::input::test::{
-            jetstream_proxy::{JetStreamProxy, ProxyFaults},
-            util::{self as util, STREAM_NAME, SUBJECT_NAME},
+        InputReader, TransportInputEndpoint,
+        nats::{
+            NatsInputEndpoint,
+            input::test::{
+                jetstream_proxy::ProxyFaults,
+                util::{
+                    NatsFixture, STREAM_NAME, SUBJECT_NAME, abandoned_consumers, patient_timeout,
+                },
+            },
         },
     },
 };
-use anyhow::{Error as AnyError, Result as AnyResult};
+use anyhow::{Context as _, Result as AnyResult, anyhow, ensure};
 use feldera_adapterlib::test::{
-    ConnectorTestEngine, InputOptions, MockInputConsumer, TestCollection, Updates,
-    default_timeout_ms, wait,
+    ConnectorTestEngine, InputOptions, MockInputConsumer, TestCollection, Updates, completes, wait,
 };
+use feldera_storage::tokio::TOKIO;
 use feldera_types::{
-    adapter_stats::{ConnectorHealth, ConnectorHealthStatus},
+    adapter_stats::ConnectorHealthStatus,
     program_schema::{ColumnType, Field, Relation},
 };
+use futures::future::BoxFuture;
 use serde_json::{Value as JsonValue, json};
 use std::{
     collections::BTreeMap,
     ops::Range,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    thread::sleep,
-    time::{Duration, Instant},
+    sync::{Arc, Mutex},
 };
 
 /// The table that each case reads the stream into.
@@ -46,18 +47,28 @@ pub fn relation() -> Relation {
 /// Atomic actions for the declarative cases of these tests.
 ///
 /// Each test is expressed as a sequence of actions executed by
-/// [`run_nats_mock_test`]. The runner maintains internal state (NATS process
-/// guard, endpoint, mock input consumer, published records, etc.) and executes actions
-/// in order.
+/// [`run_nats_mock_test`]. An action that waits names the event that it waits
+/// for, never a duration. It fails at once if the connector reports an error
+/// that the test does not expect.
 #[derive(Clone, Debug)]
 pub(crate) enum NatsMockAction {
-    /// Start a NATS server process. Stores guard + URL in runner state.
+    /// Start a NATS server with a proxy in front of it. Connectors connect to
+    /// the proxy; the runner's own requests go to the server.
     StartNats,
+    /// Kill the server. The proxy then closes each connection.
+    KillServer,
+    /// Replace the server with a new one, whose stream holds `n` records from
+    /// its start. Connectors reach the new server once the records are there.
+    ReplaceServer(usize),
+    /// Replace the faults that the proxy injects.
+    SetFaults(ProxyFaults),
+
     /// Create the JetStream stream (hardcoded stream="str", subject="sub").
     CreateStream,
-    /// Call [`input_pipeline`], wire up the `on_error` callback.
-    CreatePipeline,
-
+    /// Delete the stream via the JetStream API.
+    DeleteStream,
+    /// Purge all messages from the JetStream stream.
+    PurgeStream,
     /// Publish `n` deterministic records using the runner's auto-increment counter.
     /// Record `i` is `{"s": "msg{i}", "b": i % 2 == 0, "i": i}`.
     ///
@@ -65,79 +76,78 @@ pub(crate) enum NatsMockAction {
     /// `published[seq]` is the record with JetStream sequence number `seq`.
     Publish(usize),
 
+    /// Open a connector with the configuration of the test.
+    CreatePipeline,
+    /// Assert that the connector rejects the configuration of the test with an
+    /// error that includes the text.
+    CreatePipelineFails(&'static str),
     /// Call `endpoint.extend()` to start reading.
     Extend,
     /// Call `endpoint.pause()` to stop ingest/retry loop.
     Pause,
-    /// Queue repeatedly until `n` total records have been flushed to the collection.
-    /// Aborts early with an error if a fatal endpoint error is detected.
-    WaitForRecords(usize),
-    /// Like `WaitForRecords`, but tolerates non-fatal endpoint errors as long
-    /// as a fatal error never occurs.
-    WaitForRecordsNoFatal(usize),
     /// Issue a replay for the half-open JetStream sequence range `[start, end)`.
     ///
     /// JetStream sequences are 1-based (first message = sequence 1), and
     /// the runner's `published` vec uses the same numbering, so sequence `s`
     /// is simply `published[s]`.
-    Replay {
-        start: u64,
-        end: u64,
-    },
-    /// Call `endpoint.disconnect()`.
+    Replay { start: u64, end: u64 },
+    /// Call `endpoint.queue()` once, without waiting for the step.
+    Queue,
+    /// Call `endpoint.queue()` and wait until the connector has completed that
+    /// step. The connector handles commands in order, so it has then completed
+    /// everything the test asked for before, and has flushed what it received.
+    CompleteStep,
+    /// Disconnect the endpoint, wait until its worker has exited, and assert
+    /// that it reported no error since the last expected one.
     Disconnect,
-    /// Disconnect without asserting absence of non-fatal endpoint errors.
-    DisconnectAllowNonFatal,
+    /// Like `Disconnect`, but drops the endpoint instead of disconnecting it,
+    /// which the worker reports as a fatal error.
+    DropEndpoint,
 
-    /// Sleep for the given duration.
-    Sleep(Duration),
-
-    /// Drop the NATS process guard (kills the server).
-    KillServer,
-    /// Restart NATS on the same TCP port used previously.
-    RestartNatsSamePort,
-    /// Delete the stream via the JetStream API.
-    DeleteStream,
-
+    /// Queue repeatedly until `n` total records have been flushed to the collection.
+    WaitForRecords(usize),
     /// Wait until `n` records have been flushed to the collection by replay.
     /// Unlike `WaitForRecords`, this does not call `endpoint.queue()`:
     /// replay flushes records directly via `buffer.flush()`.
     WaitForReplayedRecords(usize),
-    /// Like `WaitForReplayedRecords`, but tolerates non-fatal endpoint errors
-    /// while still asserting that no fatal error occurred.
-    WaitForReplayedRecordsNoFatal(usize),
-    /// Purge all messages from the JetStream stream.
-    PurgeStream,
+    /// Wait for the next unhealthy report, which the connector makes each time
+    /// that it is about to retry, and assert that it includes the text.
+    WaitForUnhealthy(&'static str),
+    /// Wait for the next unhealthy report, and assert that it announces a retry
+    /// after this number of seconds, plus up to a quarter of jitter.
+    WaitForRetryDelay(u32),
+    /// Wait until the connector is healthy again after a retry.
+    WaitForHealthy,
+    /// Wait for a fatal error, and assert that it includes the text.
+    WaitForFatalError(&'static str),
+    /// Assert that the connector made exactly these unhealthy reports, by a text that each
+    /// includes, since the last one that the test accounted for.
+    ///
+    /// For the reports before a fatal error: `WaitForUnhealthy` fails if that error comes first.
+    AssertUnhealthyReports(&'static [&'static str]),
+    /// Wait until the connector has passed `n` more health checks, which it
+    /// makes whenever no message arrives within the inactivity timeout.
+    WaitForHealthChecks(usize),
+    /// Wait until the connector has connected to the proxy.
+    WaitForConnection,
+    /// Wait until the proxy holds a request, as its faults say.
+    WaitForHeldRequest,
+    /// Wait until the server has exactly `n` consumers on the stream, and the
+    /// connector's counters of created and deleted consumers agree.
+    WaitForConsumers(usize),
 
-    /// Assert that a fatal error appears within [min, max] time window.
-    ExpectFatalErrorWithin {
-        min: Duration,
-        max: Duration,
-    },
-    /// Assert that a fatal error appears within `timeout` and includes `needle`.
-    ExpectFatalErrorContains {
-        timeout: Duration,
-        needle: &'static str,
-    },
-    /// Wait until the connector has reported unhealthy at least `count` times,
-    /// which it does each time it retries.
-    WaitForUnhealthyAtLeast {
-        count: usize,
-        timeout: Duration,
-    },
-    /// Assert that the connector does not report unhealthy again for
-    /// `duration`, that is, that it does not retry.
-    AssertNoUnhealthyIncrease {
-        duration: Duration,
-    },
+    /// Run a second connector with the same configuration, but with a retry
+    /// interval of a second, until it has retried twice. If the connector under
+    /// test were still retrying, it would have done so by then.
+    LetAnotherConnectorRetry,
+    /// Assert that the connector has not reported unhealthy since the last
+    /// `CompleteStep` or awaited unhealthy report.
+    AssertNoUnhealthyReport,
 
     /// Verify that `count` output records starting at `output_index` match
     /// the corresponding published records. The NATS sequence is derived
     /// automatically (`output_index + 1`), since `published` is 1-based.
-    VerifyRecords {
-        output_index: usize,
-        count: usize,
-    },
+    VerifyRecords { output_index: usize, count: usize },
     /// Verify that the output records starting at `output_index` match
     /// the published records starting at JetStream sequence `nats_seq`.
     ///
@@ -151,207 +161,253 @@ pub(crate) enum NatsMockAction {
     },
     /// Assert that the collection holds exactly `n` flushed records (no waiting).
     AssertRecordCount(usize),
-
-    /// Wait until the server reports exactly `count` consumers on the stream.
-    ///
-    /// Verifies that the connector deletes the consumers it abandons instead
-    /// of leaving them for the server's `inactive_threshold` to reap.
-    WaitForConsumerCount {
-        count: usize,
-        timeout: Duration,
-    },
-    /// Poll the server until it reports exactly `count` consumers on the
-    /// stream.
-    ///
-    /// Use this instead of `WaitForConsumerCount` after `DeleteConsumers`.
-    /// The connector does not count deletes it did not make, or consumers
-    /// that the client library recreates, so its own count cannot follow
-    /// those changes.
-    WaitForServerConsumerCount {
-        count: usize,
-        timeout: Duration,
-    },
     /// Assert that every consumer on the stream is named `<prefix>_<suffix>`.
     AssertConsumerNamesStartWith(&'static str),
-
-    /// Put a fault-injecting proxy in front of the server. Pipelines created
-    /// afterwards connect through it; the runner's own requests do not.
-    StartProxy(ProxyFaults),
-    /// Gate replay's stream validation while direct-server publication runs.
-    HoldStreamInfo,
-    ReleaseStreamInfo,
-    /// Observe replay retries without sending Queue (which interrupts replay).
-    WaitForReplayUnhealthyAtLeast {
-        count: usize,
-        timeout: Duration,
-    },
-    /// Suspend the server (SIGSTOP), so requests time out.
-    FreezeServer,
-    /// Resume a frozen server (SIGCONT).
-    ThawServer,
-    /// Delete every consumer on the stream through the JetStream API.
+    /// Delete every consumer on the stream through the JetStream API, once each
+    /// has a pull request waiting: the server reports the deletion only to
+    /// those.
     DeleteConsumers,
-    /// Call `endpoint.queue()` repeatedly for the given duration.
-    QueueFor(Duration),
-    /// Call `endpoint.queue()` once and assert that the endpoint reports the
-    /// step (`extended`) within the given duration.
-    QueueCompletesWithin(Duration),
-    /// Call `endpoint.disconnect()` and assert that the worker exits within
-    /// the given duration.
-    DisconnectWithin(Duration),
-    /// Wait until a delete reaches the proxy's gate.
-    WaitForDeleteRequests {
-        count: usize,
-        timeout: Duration,
-    },
-    /// Disconnect with cleanup held at the proxy. The worker must stay alive
-    /// until the test releases the delete, then exit with no consumer left.
-    DisconnectWaitsForHeldDelete,
-    /// Dropping the command sender must still join earlier cleanup.
-    DropWaitsForHeldDelete,
-    /// Assert that the consumer counters agree with the server: the
-    /// connector cannot have deleted more consumers than it created, and
-    /// `created - deleted` equals the consumers left on the stream.
-    AssertConsumerCountersMatchServer,
-    /// Assert that the server has exactly `n` consumers on the stream now,
-    /// without waiting.
-    AssertServerConsumerCount(usize),
-    /// Make the proxy drop the replies to the next `n` stream info
-    /// requests, so they time out.
-    DropStreamInfoReplies(usize),
-    /// Assert that the endpoint has not reported a fatal error.
-    AssertNoFatalError,
-    /// Assert that the connector reported no error, fatal or not, and that it
-    /// is healthy now: a retry loses no data, so it is not an error.
-    AssertRecoveredWithoutErrors,
+    /// Assert that the worker had deleted, or given up to delete, each consumer
+    /// that it created by the time it exited.
+    AssertNoConsumerAbandonedAtExit,
 }
 
-/// Internal state held by the test runner.
-fn is_unhealthy(health: &ConnectorHealth) -> bool {
-    matches!(health.status, ConnectorHealthStatus::Unhealthy)
+/// An error that a connector reported.
+#[derive(Clone, Debug)]
+struct ReportedError {
+    is_fatal: bool,
+    text: String,
 }
 
+/// A connector under test, with the mock consumer and the collection it feeds.
+struct MockPipeline {
+    /// `None` once the test has dropped the endpoint.
+    reader: Option<Box<dyn InputReader>>,
+    /// Completes when the worker has exited. `None` once the test has awaited it.
+    completion: Option<BoxFuture<'static, ()>>,
+    consumer: MockInputConsumer,
+    collection: Box<dyn TestCollection>,
+    errors: Arc<Mutex<Vec<ReportedError>>>,
+    /// Number of `queue()` calls. The connector answers each one.
+    queued_steps: usize,
+    /// Number of unhealthy reports that the test has accounted for.
+    seen_unhealthy_reports: usize,
+    /// See [`abandoned_consumers`]. Set when the worker has exited.
+    abandoned_at_exit: Option<f64>,
+}
+
+impl MockPipeline {
+    /// Opens a connector with the NATS configuration `config`.
+    fn open(engine: &dyn ConnectorTestEngine, config: JsonValue) -> AnyResult<Self> {
+        println!("Config:\n{config:#}");
+        let endpoint = NatsInputEndpoint::new(serde_json::from_value(config)?, Arc::default())?
+            .with_cleanup_timeout(patient_timeout());
+
+        let collection = engine.input_collection(&relation(), &InputOptions::default())?;
+        let format = json!({"name": "json", "config": {"update_format": "raw"}});
+        let parser = parser(collection.as_ref(), &serde_json::from_value(format)?);
+        let consumer = MockInputConsumer::new();
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        consumer.on_error(Some(Box::new({
+            let errors = errors.clone();
+            move |is_fatal, error| {
+                errors.lock().unwrap().push(ReportedError {
+                    is_fatal,
+                    text: format!("{error:#}"),
+                })
+            }
+        })));
+        let reader = endpoint.open(
+            Box::new(consumer.clone()),
+            Box::new(parser),
+            relation(),
+            None,
+        )?;
+        Ok(Self {
+            completion: reader.take_completion(),
+            reader: Some(reader),
+            consumer,
+            collection,
+            errors,
+            queued_steps: 0,
+            seen_unhealthy_reports: 0,
+            abandoned_at_exit: None,
+        })
+    }
+
+    fn reader(&self) -> &dyn InputReader {
+        self.reader.as_deref().expect("the endpoint was dropped")
+    }
+
+    fn queue(&mut self) {
+        self.reader().queue(false);
+        self.queued_steps += 1;
+    }
+
+    fn errors(&self) -> Vec<ReportedError> {
+        self.errors.lock().unwrap().clone()
+    }
+
+    fn ensure_no_errors(&self, when: &str) -> AnyResult<()> {
+        let errors = self.errors();
+        ensure!(errors.is_empty(), "unexpected errors {when}: {errors:?}");
+        Ok(())
+    }
+
+    /// Waits until `condition` holds. Fails as soon as the connector reports an
+    /// error.
+    fn wait(&mut self, what: &str, mut condition: impl FnMut(&mut Self) -> bool) -> AnyResult<()> {
+        let result = wait(what, || condition(self) || !self.errors().is_empty());
+        self.ensure_no_errors(&format!("while waiting for {what}"))?;
+        result.map_err(|timeout| {
+            anyhow!(
+                "{timeout}; {} records arrived; health reports: {:?}",
+                self.collection.len(),
+                self.consumer.state().health
+            )
+        })
+    }
+
+    /// The descriptions of the unhealthy reports so far.
+    fn unhealthy_reports(&self) -> Vec<String> {
+        self.consumer
+            .state()
+            .health
+            .iter()
+            .filter(|health| matches!(health.status, ConnectorHealthStatus::Unhealthy))
+            .map(|health| health.description.clone().unwrap_or_default())
+            .collect()
+    }
+
+    fn next_unhealthy_report(&mut self) -> AnyResult<String> {
+        let index = self.seen_unhealthy_reports;
+        self.wait("an unhealthy report", |pipeline| {
+            pipeline.unhealthy_reports().len() > index
+        })?;
+        self.seen_unhealthy_reports += 1;
+        Ok(self.unhealthy_reports().swap_remove(index))
+    }
+
+    fn is_healthy_again(&self) -> bool {
+        let state = self.consumer.state();
+        let last = state.health.last();
+        last.is_some_and(|health| matches!(health.status, ConnectorHealthStatus::Healthy))
+    }
+
+    fn complete_step(&mut self) -> AnyResult<()> {
+        self.queue();
+        self.wait("the end of the step", |pipeline| {
+            pipeline.consumer.state().n_extended == pipeline.queued_steps
+        })?;
+        self.seen_unhealthy_reports = self.unhealthy_reports().len();
+        Ok(())
+    }
+
+    /// Waits for a fatal error, and forgets it, so that a later one is
+    /// unexpected.
+    fn take_fatal_error(&mut self) -> AnyResult<String> {
+        let is_failed = |errors: Vec<ReportedError>| errors.iter().any(|error| error.is_fatal);
+        wait("a fatal error", || is_failed(self.errors()))?;
+        let errors = std::mem::take(&mut *self.errors.lock().unwrap());
+        ensure!(errors.len() == 1, "more than the fatal error: {errors:?}");
+        Ok(errors[0].text.clone())
+    }
+
+    /// The value of the connector's own metric `name`. The connector updates
+    /// its counts of creates and deletes when the server answers the request.
+    fn metric(consumer: &MockInputConsumer, name: &str) -> f64 {
+        consumer
+            .custom_metric(name)
+            .unwrap_or_else(|| panic!("the connector has no metric '{name}'"))
+    }
+
+    fn disconnect(&mut self) -> AnyResult<()> {
+        self.reader().disconnect();
+        self.await_exit()?;
+        self.ensure_no_errors("before the exit")
+    }
+
+    /// Waits until the worker has exited, so that nothing reads the stream any
+    /// more.
+    fn await_exit(&mut self) -> AnyResult<()> {
+        let completion = self
+            .completion
+            .take()
+            .context("the connector has already ended")?;
+        let consumer = self.consumer.clone();
+        let abandoned = completes("the exit of the worker", async move {
+            completion.await;
+            abandoned_consumers(|name| Self::metric(&consumer, name))
+        });
+        self.abandoned_at_exit = Some(TOKIO.block_on(abandoned));
+        ensure!(
+            !self.consumer.state().eoi,
+            "a NATS connector must never signal the end of the input"
+        );
+        Ok(())
+    }
+}
+
+/// Runs the actions of one test.
 struct NatsMockRunner<'a> {
     engine: &'a dyn ConnectorTestEngine,
-    nats_guard: Option<util::ProcessKillGuard>,
-    nats_url: Option<String>,
+    /// See [`nats_config`].
+    overrides: JsonValue,
+    nats: Option<NatsFixture>,
     /// Published records, 1-indexed to match JetStream sequence numbers.
     /// `published[seq]` is the record with JetStream sequence number `seq`.
     /// Index 0 is a dummy sentinel and must never be accessed.
     published: Vec<JsonValue>,
-    endpoint: Option<Box<dyn InputReader>>,
-    mock_input_consumer: Option<MockInputConsumer>,
-    collection: Option<Box<dyn TestCollection>>,
-    pipeline_create_error: Option<AnyError>,
-    got_fatal: Arc<AtomicBool>,
-    error_count: Arc<AtomicUsize>,
-    proxy: Option<JetStreamProxy>,
-    rt: tokio::runtime::Runtime,
+    pipeline: Option<MockPipeline>,
 }
 
 impl<'a> NatsMockRunner<'a> {
-    fn new(engine: &'a dyn ConnectorTestEngine) -> AnyResult<Self> {
-        Ok(Self {
+    fn new(engine: &'a dyn ConnectorTestEngine, overrides: JsonValue) -> Self {
+        Self {
             engine,
-            nats_guard: None,
-            nats_url: None,
-            // Sentinel at index 0 so that `published[seq]` works directly
-            // with 1-based JetStream sequence numbers.
-            published: vec![json!({"s": "", "b": false, "i": -1})],
-            endpoint: None,
-            mock_input_consumer: None,
-            collection: None,
-            pipeline_create_error: None,
-            got_fatal: Arc::new(AtomicBool::new(false)),
-            error_count: Arc::new(AtomicUsize::new(0)),
-            proxy: None,
-            rt: tokio::runtime::Runtime::new()?,
-        })
+            overrides,
+            nats: None,
+            published: vec![JsonValue::Null],
+            pipeline: None,
+        }
     }
 
-    fn nats_url(&self) -> &str {
-        self.nats_url
-            .as_deref()
-            .expect("StartNats must be called before this action")
-    }
-
-    /// The URL pipelines connect to: the proxy when one is running.
-    fn pipeline_url(&self) -> &str {
-        self.proxy
-            .as_ref()
-            .map(|proxy| proxy.url())
-            .unwrap_or_else(|| self.nats_url())
-    }
-
-    fn nats_guard(&self) -> &util::ProcessKillGuard {
-        self.nats_guard
+    fn nats(&self) -> &NatsFixture {
+        self.nats
             .as_ref()
             .expect("StartNats must be called before this action")
     }
 
-    fn endpoint(&self) -> &dyn InputReader {
-        if let Some(endpoint) = self.endpoint.as_deref() {
-            endpoint
-        } else if let Some(error) = self.pipeline_create_error.as_ref() {
-            panic!("CreatePipeline failed: {error:#}");
-        } else {
-            panic!("CreatePipeline must be called before this action");
-        }
+    fn pipeline(&mut self) -> &mut MockPipeline {
+        self.pipeline
+            .as_mut()
+            .expect("CreatePipeline must be called before this action")
     }
 
-    /// How many times the connector has reported unhealthy.
-    fn unhealthy_count(&self) -> usize {
-        self.mock_input_consumer.as_ref().map_or(0, |consumer| {
-            consumer
-                .state()
-                .health
-                .iter()
-                .filter(|h| is_unhealthy(h))
-                .count()
-        })
+    /// Opens a connector to the proxy, or to an address that refuses
+    /// connections if the test runs no server.
+    fn open_pipeline(&self, overrides: &JsonValue) -> AnyResult<MockPipeline> {
+        let url = self
+            .nats
+            .as_ref()
+            .map_or("nats://127.0.0.1:1", |nats| nats.proxy.url());
+        MockPipeline::open(self.engine, nats_config(url, overrides))
     }
 
-    fn mock_input_consumer(&self) -> &MockInputConsumer {
-        if let Some(consumer) = self.mock_input_consumer.as_ref() {
-            consumer
-        } else if let Some(error) = self.pipeline_create_error.as_ref() {
-            panic!("CreatePipeline failed: {error:#}");
-        } else {
-            panic!("CreatePipeline must be called before this action");
-        }
-    }
-
-    /// Waits for the worker task to fully exit after `disconnect()`.
-    ///
-    /// `disconnect()` only enqueues a command; the background reader task
-    /// keeps pulling and queuing messages until the worker task processes it
-    /// and cancels the reader. Without waiting here, a caller that publishes
-    /// more records right after `disconnect()` races the background reader,
-    /// which can still pick them up and have a stale, already-queued `Queue`
-    /// command flush them. `is_closed()` only goes true once the worker task
-    /// has returned and dropped the command channel, so waiting for it here
-    /// proves the reader is gone before the caller does anything else.
-    fn wait_for_disconnect(&self) -> AnyResult<()> {
-        let endpoint = self.endpoint();
-        wait(|| endpoint.is_closed(), default_timeout_ms())
-            .map_err(|()| anyhow::anyhow!("Timed out waiting for endpoint to disconnect"))?;
-        Ok(())
-    }
-
-    fn collection(&self) -> &dyn TestCollection {
-        if let Some(collection) = self.collection.as_deref() {
-            collection
-        } else if let Some(error) = self.pipeline_create_error.as_ref() {
-            panic!("CreatePipeline failed: {error:#}");
-        } else {
-            panic!("CreatePipeline must be called before this action");
-        }
+    /// Adds the next `count` records to `published`, and returns them.
+    fn next_records(&mut self, count: usize) -> Vec<JsonValue> {
+        let start = self.published.len();
+        self.published.extend(
+            (start..start + count)
+                .map(|i| json!({"s": format!("msg{i}"), "b": i % 2 == 0, "i": i as i64})),
+        );
+        self.published[start..].to_vec()
     }
 
     /// Returns the rows that the collection received at the positions in `range`, with their
     /// weights.
-    fn received(&self, range: Range<usize>) -> Updates {
-        let updates = self.collection().updates().unwrap();
+    fn received(&mut self, range: Range<usize>) -> Updates {
+        let updates = self.pipeline().collection.updates().unwrap();
         let indices: Vec<u32> = range.clone().map(|index| index as u32).collect();
         updates
             .take(&indices, updates.weights()[range].to_vec())
@@ -369,743 +425,196 @@ impl<'a> NatsMockRunner<'a> {
         Updates::from_json(published_schema(&relation()), &rows).unwrap()
     }
 
-    fn exec(
-        &mut self,
-        action: &NatsMockAction,
-        pipeline_config: &dyn Fn(&str) -> serde_json::Value,
-    ) -> AnyResult<()> {
+    fn verify_output(&mut self, output_index: usize, nats_seq: usize, count: usize) {
+        let flushed = self.pipeline().collection.len();
+        assert!(
+            flushed >= output_index + count,
+            "expected at least {} flushed records, got {flushed}",
+            output_index + count,
+        );
+        assert_eq!(
+            self.received(output_index..output_index + count),
+            self.published(nats_seq..nats_seq + count),
+            "Record mismatch: output[{output_index}..] vs published[{nats_seq}..]",
+        );
+    }
+
+    fn wait_for_consumers(&self, count: usize) -> AnyResult<()> {
+        let consumer = &self
+            .pipeline
+            .as_ref()
+            .expect("CreatePipeline first")
+            .consumer;
+        let metric = |name| MockPipeline::metric(consumer, name);
+        let mut last_seen = Ok((Vec::new(), 0.0));
+        wait(&format!("{count} consumers"), || {
+            last_seen = self.nats().consumers().map(|consumers| {
+                let names: Vec<String> = consumers.into_iter().map(|info| info.name).collect();
+                let connector_count = metric("input_connector_nats_consumers_created_total")
+                    - metric("input_connector_nats_consumers_deleted_total");
+                (names, connector_count)
+            });
+            match &last_seen {
+                Ok((names, connector_count)) => {
+                    names.len() == count && *connector_count == count as f64
+                }
+                Err(_) => true,
+            }
+        })
+        .map_err(|timeout| {
+            anyhow!(
+                "{timeout}; the server's consumers and the connector's own count: {last_seen:?}"
+            )
+        })?;
+        last_seen.map(|_| ())
+    }
+
+    fn assert_consumer_names_start_with(&self, prefix: &str) -> AnyResult<()> {
+        let consumers = self.nats().consumers()?;
+        assert!(!consumers.is_empty(), "no consumers on the stream");
+        let expected = format!("{prefix}_");
+        for info in &consumers {
+            assert!(
+                info.name.starts_with(&expected),
+                "Consumer '{}' is not named '{expected}<suffix>'",
+                info.name
+            );
+        }
+        Ok(())
+    }
+
+    fn let_another_connector_retry(&self) -> AnyResult<()> {
+        let mut overrides = self.overrides.clone();
+        merge(
+            &mut overrides,
+            &json!({"retry_interval": "1s", "retry_max_interval": "1s"}),
+        );
+        let mut other = self.open_pipeline(&overrides)?;
+        other.reader().extend();
+        const FIRST_FAILURE_AND_RETRIES: usize = 3;
+        for _ in 0..FIRST_FAILURE_AND_RETRIES {
+            other.next_unhealthy_report()?;
+        }
+        other.disconnect()
+    }
+
+    fn exec(&mut self, action: &NatsMockAction) -> AnyResult<()> {
+        use NatsMockAction::*;
         match action {
-            NatsMockAction::StartNats => {
-                let (guard, url) = util::start_nats_and_get_address()?;
-                self.nats_guard = Some(guard);
-                self.nats_url = Some(url);
+            StartNats => self.nats = Some(NatsFixture::start()?),
+            KillServer => self.nats.as_mut().context("StartNats first")?.kill_server(),
+            ReplaceServer(count) => {
+                self.published.truncate(1);
+                let records = self.next_records(*count);
+                let nats = self.nats.as_mut().context("StartNats first")?;
+                nats.replace_server(&records)?;
             }
-
-            NatsMockAction::CreateStream => {
-                let nats_url = self.nats_url().to_string();
-                self.rt
-                    .block_on(util::create_stream(&nats_url, STREAM_NAME, SUBJECT_NAME))?;
+            SetFaults(faults) => self.nats().proxy.set_faults(faults.clone()),
+            CreateStream => self.nats().create_stream()?,
+            DeleteStream => self.nats().delete_stream()?,
+            PurgeStream => self.nats().purge_stream()?,
+            Publish(count) => {
+                let records = self.next_records(*count);
+                self.nats().publish(&records)?;
             }
-
-            NatsMockAction::CreatePipeline => {
-                let config = pipeline_config(self.pipeline_url());
-                println!("Config:\n{config:#}");
-
-                match input_pipeline(
-                    self.engine,
-                    &relation(),
-                    &InputOptions::default(),
-                    serde_json::from_value(config).unwrap(),
-                ) {
-                    Ok(pipeline) => {
-                        // Reset error state so a fresh pipeline starts clean.
-                        self.got_fatal.store(false, Ordering::Release);
-                        self.error_count.store(0, Ordering::Release);
-                        self.pipeline_create_error = None;
-
-                        let got_fatal_clone = self.got_fatal.clone();
-                        let error_count_clone = self.error_count.clone();
-                        pipeline
-                            .consumer
-                            .on_error(Some(Box::new(move |fatal, _err| {
-                                error_count_clone.fetch_add(1, Ordering::AcqRel);
-                                if fatal {
-                                    got_fatal_clone.store(true, Ordering::Release);
-                                }
-                            })));
-
-                        self.endpoint = Some(pipeline.reader);
-                        self.mock_input_consumer = Some(pipeline.consumer);
-                        self.collection = Some(pipeline.collection);
-                    }
-                    Err(error) => {
-                        self.endpoint = None;
-                        self.mock_input_consumer = None;
-                        self.collection = None;
-                        self.pipeline_create_error = Some(error);
-                    }
+            CreatePipeline => self.pipeline = Some(self.open_pipeline(&self.overrides)?),
+            CreatePipelineFails(needle) => {
+                let error = self
+                    .open_pipeline(&self.overrides)
+                    .err()
+                    .context("the connector accepted an invalid configuration")?;
+                assert_contains(&format!("{error:#}"), needle);
+            }
+            Extend => self.pipeline().reader().extend(),
+            Pause => self.pipeline().reader().pause(),
+            Replay { start, end } => {
+                let metadata = json!({"sequence_numbers": {"start": start, "end": end}});
+                let reader = self.pipeline().reader();
+                reader.replay(metadata, rmpv::Value::Nil);
+            }
+            Queue => self.pipeline().queue(),
+            CompleteStep => self.pipeline().complete_step()?,
+            Disconnect => self.pipeline().disconnect()?,
+            DropEndpoint => {
+                self.pipeline().reader = None;
+                self.pipeline().await_exit()?;
+                assert_contains(&self.pipeline().take_fatal_error()?, "sender disconnected");
+            }
+            WaitForRecords(count) => self.pipeline().wait("the records", |pipeline| {
+                pipeline.queue();
+                pipeline.collection.len() >= *count
+            })?,
+            WaitForReplayedRecords(count) => {
+                self.pipeline().wait("the replayed records", |pipeline| {
+                    pipeline.collection.len() >= *count
+                })?
+            }
+            WaitForUnhealthy(needle) => {
+                assert_contains(&self.pipeline().next_unhealthy_report()?, needle);
+            }
+            WaitForRetryDelay(nominal_secs) => {
+                let report = self.pipeline().next_unhealthy_report()?;
+                let nominal_secs = f64::from(*nominal_secs);
+                let delay_secs = announced_retry_delay_secs(&report);
+                assert!(
+                    (nominal_secs..=nominal_secs * 1.25).contains(&delay_secs),
+                    "the retry delay is not {nominal_secs}s: {report}"
+                );
+            }
+            WaitForHealthy => self
+                .pipeline()
+                .wait("a healthy report", |pipeline| pipeline.is_healthy_again())?,
+            WaitForFatalError(needle) => {
+                assert_contains(&self.pipeline().take_fatal_error()?, needle);
+            }
+            // The connector sends the request of the next check once it has
+            // passed these.
+            WaitForHealthChecks(count) => self.nats().proxy.wait_for_stream_infos(count + 1)?,
+            WaitForConnection => self.nats().proxy.wait_for_connection()?,
+            WaitForHeldRequest => self.nats().proxy.wait_for_held_request()?,
+            WaitForConsumers(count) => self.wait_for_consumers(*count)?,
+            LetAnotherConnectorRetry => self.let_another_connector_retry()?,
+            AssertUnhealthyReports(needles) => {
+                let pipeline = self.pipeline();
+                let reports = pipeline.unhealthy_reports();
+                let new_reports = &reports[pipeline.seen_unhealthy_reports..];
+                assert_eq!(new_reports.len(), needles.len(), "{new_reports:?}");
+                for (report, needle) in new_reports.iter().zip(*needles) {
+                    assert_contains(report, needle);
                 }
+                pipeline.seen_unhealthy_reports = reports.len();
             }
-
-            NatsMockAction::Publish(n) => {
-                let start = self.published.len();
-                let records: Vec<JsonValue> = (start..start + n)
-                    .map(|i| json!({"s": format!("msg{i}"), "b": i % 2 == 0, "i": i as i64}))
-                    .collect();
-                let nats_url = self.nats_url().to_string();
-                self.rt
-                    .block_on(util::publish_json(&nats_url, SUBJECT_NAME, &records))?;
-                self.published.extend(records);
-            }
-
-            NatsMockAction::Extend => {
-                self.endpoint().extend();
-            }
-
-            NatsMockAction::Pause => {
-                self.endpoint().pause();
-            }
-
-            NatsMockAction::WaitForRecords(n) => {
-                let n = *n;
-                let endpoint = self.endpoint();
-                let collection = self.collection();
-                let mock_input_consumer = self.mock_input_consumer();
-                wait(
-                    || {
-                        endpoint.queue(false);
-                        if mock_input_consumer.state().endpoint_error.is_some() {
-                            return true;
-                        }
-                        collection.len() >= n
-                    },
-                    default_timeout_ms(),
-                )
-                .map_err(|()| {
-                    anyhow::anyhow!(
-                        "Timed out waiting for {n} records (got {})",
-                        collection.len()
-                    )
-                })?;
-                assert!(
-                    mock_input_consumer.state().endpoint_error.is_none(),
-                    "Unexpected endpoint error while waiting for records: {:?}",
-                    mock_input_consumer.state().endpoint_error
-                );
-                assert!(
-                    collection.len() >= n,
-                    "Expected at least {n} records, got {}",
-                    collection.len()
-                );
-            }
-
-            NatsMockAction::WaitForRecordsNoFatal(n) => {
-                let n = *n;
-                let endpoint = self.endpoint();
-                let collection = self.collection();
-                wait(
-                    || {
-                        endpoint.queue(false);
-                        if self.got_fatal.load(Ordering::Acquire) {
-                            return true;
-                        }
-                        collection.len() >= n
-                    },
-                    default_timeout_ms(),
-                )
-                .map_err(|()| {
-                    anyhow::anyhow!(
-                        "Timed out waiting for {n} records without fatal error (got {})",
-                        collection.len()
-                    )
-                })?;
-                assert!(
-                    !self.got_fatal.load(Ordering::Acquire),
-                    "Unexpected fatal endpoint error while waiting for records: {:?}",
-                    self.mock_input_consumer().state().endpoint_error
-                );
-                assert!(
-                    collection.len() >= n,
-                    "Expected at least {n} records, got {}",
-                    collection.len()
-                );
-            }
-
-            NatsMockAction::Replay { start, end } => {
-                let metadata = json!({
-                    "sequence_numbers": {
-                        "start": *start,
-                        "end": *end
-                    }
-                });
-                self.endpoint().replay(metadata, rmpv::Value::Nil);
-            }
-
-            NatsMockAction::Disconnect => {
-                assert!(
-                    !self.mock_input_consumer().state().eoi,
-                    "Streaming NATS connector should never signal end-of-input"
-                );
-                // Unless a fatal error was already expected, assert that no
-                // errors have occurred before disconnecting.
-                if !self.got_fatal.load(Ordering::Acquire) {
-                    assert!(
-                        self.mock_input_consumer().state().endpoint_error.is_none(),
-                        "No endpoint error should have occurred"
-                    );
-                }
-                self.endpoint().disconnect();
-                self.wait_for_disconnect()?;
-            }
-
-            NatsMockAction::DisconnectAllowNonFatal => {
-                assert!(
-                    !self.mock_input_consumer().state().eoi,
-                    "Streaming NATS connector should never signal end-of-input"
-                );
-                self.endpoint().disconnect();
-                self.wait_for_disconnect()?;
-            }
-
-            NatsMockAction::Sleep(dur) => {
-                sleep(*dur);
-            }
-
-            NatsMockAction::KillServer => {
-                self.nats_guard
-                    .take()
-                    .expect("KillServer: no NATS server to kill");
-            }
-
-            NatsMockAction::RestartNatsSamePort => {
-                let current_url = self.nats_url().to_string();
-                let port = current_url
-                    .rsplit_once(':')
-                    .ok_or_else(|| anyhow::anyhow!("Invalid NATS URL: {current_url}"))?
-                    .1
-                    .parse::<u16>()
-                    .map_err(|e| anyhow::anyhow!("Invalid NATS URL port in {current_url}: {e}"))?;
-                let (guard, url) = util::start_nats_on_port(port)?;
-                self.nats_guard = Some(guard);
-                self.nats_url = Some(url);
-            }
-
-            NatsMockAction::DeleteStream => {
-                let nats_url = self.nats_url().to_string();
-                self.rt
-                    .block_on(util::delete_stream(&nats_url, STREAM_NAME))?;
-            }
-
-            NatsMockAction::WaitForReplayedRecords(n) => {
-                let n = *n;
-                let collection = self.collection();
-                let mock_input_consumer = self.mock_input_consumer();
-                wait(
-                    || {
-                        if mock_input_consumer.state().endpoint_error.is_some() {
-                            return true;
-                        }
-                        collection.len() >= n
-                    },
-                    default_timeout_ms(),
-                )
-                .map_err(|()| {
-                    anyhow::anyhow!(
-                        "Timed out waiting for {n} replayed records (got {})",
-                        collection.len()
-                    )
-                })?;
-                assert!(
-                    mock_input_consumer.state().endpoint_error.is_none(),
-                    "Unexpected endpoint error while waiting for replayed records: {:?}",
-                    mock_input_consumer.state().endpoint_error
-                );
-            }
-
-            NatsMockAction::WaitForReplayedRecordsNoFatal(n) => {
-                let n = *n;
-                let collection = self.collection();
-                wait(
-                    || {
-                        if self.got_fatal.load(Ordering::Acquire) {
-                            return true;
-                        }
-                        collection.len() >= n
-                    },
-                    default_timeout_ms(),
-                )
-                .map_err(|()| {
-                    anyhow::anyhow!(
-                        "Timed out waiting for {n} replayed records without fatal error (got {})",
-                        collection.len()
-                    )
-                })?;
-                assert!(
-                    !self.got_fatal.load(Ordering::Acquire),
-                    "Unexpected fatal endpoint error while waiting for replayed records: {:?}",
-                    self.mock_input_consumer().state().endpoint_error
-                );
-            }
-
-            NatsMockAction::PurgeStream => {
-                let nats_url = self.nats_url().to_string();
-                self.rt
-                    .block_on(util::purge_stream(&nats_url, STREAM_NAME))?;
-            }
-
-            NatsMockAction::ExpectFatalErrorWithin { min, max } => {
-                let min_ms = min.as_millis();
-                let max_ms = max.as_millis();
-                let endpoint = self.endpoint();
-                let mock_input_consumer = self.mock_input_consumer();
-                let start = Instant::now();
-                wait(
-                    || {
-                        endpoint.queue(false);
-                        mock_input_consumer.state().endpoint_error.is_some()
-                    },
-                    max_ms as u64,
-                )
-                .map_err(|()| {
-                    anyhow::anyhow!("Timed out after {max_ms}ms waiting for fatal error")
-                })?;
-                let elapsed_ms = start.elapsed().as_millis();
-                assert!(
-                    elapsed_ms >= min_ms,
-                    "Fatal error arrived too early: {elapsed_ms}ms < {min_ms}ms"
-                );
-                assert!(
-                    elapsed_ms <= max_ms,
-                    "Fatal error arrived too late: {elapsed_ms}ms > {max_ms}ms"
-                );
-                assert!(
-                    self.got_fatal.load(Ordering::Acquire),
-                    "Error should be fatal"
-                );
-            }
-
-            NatsMockAction::ExpectFatalErrorContains { timeout, needle } => {
-                if let Some(error) = self.pipeline_create_error.as_ref() {
-                    let error_text = format!("{error:#}");
-                    assert!(
-                        error_text.contains(needle),
-                        "Expected fatal error to contain '{needle}', got: {error_text}"
-                    );
-                    return Ok(());
-                }
-
-                let timeout_ms = timeout.as_millis();
-                let endpoint = self.endpoint();
-                let mock_input_consumer = self.mock_input_consumer();
-                let got_fatal = self.got_fatal.clone();
-                // Wait for the fatal error specifically: retry-mode tests
-                // report retryable errors before the fatal one.
-                wait(
-                    || {
-                        endpoint.queue(false);
-                        got_fatal.load(Ordering::Acquire)
-                    },
-                    timeout_ms as u64,
-                )
-                .map_err(|()| {
-                    anyhow::anyhow!("Timed out after {timeout_ms}ms waiting for fatal error")
-                })?;
-
-                let error_text = format!(
-                    "{:#}",
-                    mock_input_consumer
-                        .state()
-                        .endpoint_error
-                        .as_ref()
-                        .expect("fatal error should be present")
-                );
-
-                assert!(
-                    self.got_fatal.load(Ordering::Acquire),
-                    "Error should be fatal"
-                );
-                assert!(
-                    error_text.contains(needle),
-                    "Expected fatal error to contain '{needle}', got: {error_text}"
-                );
-            }
-
-            NatsMockAction::WaitForUnhealthyAtLeast { count, timeout } => {
-                let timeout_ms = timeout.as_millis();
-                let endpoint = self.endpoint();
-                let count = *count;
-                wait(
-                    || {
-                        endpoint.queue(false);
-                        self.unhealthy_count() >= count
-                    },
-                    timeout_ms as u64,
-                )
-                .map_err(|()| {
-                    anyhow::anyhow!(
-                        "Timed out after {timeout_ms}ms waiting for >= {count} unhealthy reports; got {}",
-                        self.unhealthy_count()
-                    )
-                })?;
-            }
-
-            NatsMockAction::AssertNoUnhealthyIncrease { duration } => {
-                let start = self.unhealthy_count();
-                sleep(*duration);
-                let end = self.unhealthy_count();
-                assert_eq!(
-                    start, end,
-                    "Expected no more unhealthy reports during {:?}, but the count increased from {start} to {end}",
-                    duration
-                );
-            }
-
-            NatsMockAction::VerifyRecords {
+            AssertNoUnhealthyReport => self.exec(&AssertUnhealthyReports(&[]))?,
+            VerifyRecords {
                 output_index,
                 count,
-            } => {
-                let flushed = self.collection().len();
-                assert!(
-                    flushed >= output_index + count,
-                    "VerifyRecords: expected at least {} flushed records, got {flushed}",
-                    output_index + count,
-                );
-                // The output is 0-based, published is 1-based (index = sequence number).
-                let seq = output_index + 1;
-                assert_eq!(
-                    self.received(*output_index..output_index + count),
-                    self.published(seq..seq + count),
-                    "Record mismatch: output[{output_index}..] vs published[{seq}..] (seq {seq})",
-                );
-            }
-
-            NatsMockAction::VerifyOutputSlice {
+            } => self.verify_output(*output_index, output_index + 1, *count),
+            VerifyOutputSlice {
                 output_index,
                 nats_seq,
                 count,
-            } => {
-                let flushed = self.collection().len();
+            } => self.verify_output(*output_index, *nats_seq, *count),
+            AssertRecordCount(count) => {
+                let received = self.pipeline().collection.len();
+                assert_eq!(received, *count, "wrong number of records");
+            }
+            AssertConsumerNamesStartWith(prefix) => {
+                self.assert_consumer_names_start_with(prefix)?
+            }
+            DeleteConsumers => {
+                let nats = self.nats();
+                wait("a pull request of each consumer", || {
+                    let consumers = nats.consumers().unwrap();
+                    !consumers.is_empty() && consumers.iter().all(|info| info.num_waiting > 0)
+                })?;
+                nats.delete_consumers()?;
+            }
+            AssertNoConsumerAbandonedAtExit => {
+                let abandoned = self.pipeline().abandoned_at_exit;
+                let abandoned = abandoned.context("the connector has not ended")?;
                 assert!(
-                    flushed >= output_index + count,
-                    "VerifyOutputSlice: expected at least {} flushed records, got {flushed}",
-                    output_index + count,
-                );
-                assert_eq!(
-                    self.received(*output_index..output_index + count),
-                    self.published(*nats_seq..nats_seq + count),
-                    "Record mismatch: output[{output_index}..] vs published[{nats_seq}..] (seq {nats_seq})",
-                );
-            }
-
-            NatsMockAction::AssertRecordCount(n) => {
-                let actual = self.collection().len();
-                assert_eq!(
-                    actual, *n,
-                    "AssertRecordCount: expected exactly {n} records, got {actual}"
-                );
-            }
-
-            NatsMockAction::WaitForConsumerCount { count, timeout } => {
-                // The connector's own `created - deleted` counter is updated
-                // the instant its create/delete call returns, in process,
-                // with no network round trip. NATS acks a create or delete
-                // only after applying it server-side (confirmed with
-                // Synadia), so this counter is never ahead of the server's
-                // real state, as long as the connector made every create
-                // and delete (see `WaitForServerConsumerCount`). Polling it
-                // instead of the server itself turns a test that raced a
-                // live network round trip under whatever load the CI host
-                // was under into one bounded only by how long our own code
-                // takes, which is normally microseconds. `timeout` is a
-                // backstop against a genuinely stuck connector, not a
-                // budget this loop is expected to spend.
-                //
-                // A fully event-driven wait (e.g. a `Notify` the connector
-                // signals on every create/delete) would remove the poll
-                // loop entirely; tracked as a possible follow-up. The other
-                // alternative, `tokio::time::pause`, doesn't apply here:
-                // that would make our own `sleep`/`sleep_until` calls
-                // deterministic, but this wait is bounded by the
-                // connector's real work finishing, not by one of its
-                // timers.
-                let mock_input_consumer = self.mock_input_consumer().clone();
-                let net_consumers = |consumer: &MockInputConsumer| -> Option<i64> {
-                    let created =
-                        consumer.custom_metric("input_connector_nats_consumers_created_total")?;
-                    let deleted =
-                        consumer.custom_metric("input_connector_nats_consumers_deleted_total")?;
-                    Some((created - deleted).round() as i64)
-                };
-                let deadline = Instant::now() + *timeout;
-                loop {
-                    if net_consumers(&mock_input_consumer) == Some(*count as i64) {
-                        break;
-                    }
-                    if Instant::now() >= deadline {
-                        anyhow::bail!(
-                            "Timed out after {timeout:?} waiting for the connector's own count to \
-                             reach {count} consumers on stream '{STREAM_NAME}', last seen: {:?}",
-                            net_consumers(&mock_input_consumer)
-                        );
-                    }
-                    sleep(Duration::from_millis(1));
-                }
-
-                // One real check, not a retry loop: the in-process count
-                // above is already known to match the server (see above),
-                // so this exists only to catch a bug in that reasoning, not
-                // to wait out a race.
-                let nats_url = self.nats_url().to_string();
-                let consumers = self
-                    .rt
-                    .block_on(util::list_consumers(&nats_url, STREAM_NAME))?;
-                anyhow::ensure!(
-                    consumers.len() == *count,
-                    "Connector's own count reached {count}, but the server disagrees: found {} \
-                     consumers on stream '{STREAM_NAME}': {:?}",
-                    consumers.len(),
-                    consumers
-                        .iter()
-                        .map(|info| info.name.as_str())
-                        .collect::<Vec<_>>()
-                );
-            }
-
-            NatsMockAction::WaitForServerConsumerCount { count, timeout } => {
-                let nats_url = self.nats_url().to_string();
-                let deadline = Instant::now() + *timeout;
-                loop {
-                    let consumers = self
-                        .rt
-                        .block_on(util::list_consumers(&nats_url, STREAM_NAME))?;
-                    if consumers.len() == *count {
-                        break;
-                    }
-                    if Instant::now() >= deadline {
-                        anyhow::bail!(
-                            "Timed out after {timeout:?} waiting for the server to report \
-                             {count} consumers on stream '{STREAM_NAME}', last seen: {:?}",
-                            consumers
-                                .iter()
-                                .map(|info| info.name.as_str())
-                                .collect::<Vec<_>>()
-                        );
-                    }
-                    sleep(Duration::from_millis(50));
-                }
-            }
-
-            NatsMockAction::AssertConsumerNamesStartWith(prefix) => {
-                let nats_url = self.nats_url().to_string();
-                let consumers = self
-                    .rt
-                    .block_on(util::list_consumers(&nats_url, STREAM_NAME))?;
-                assert!(
-                    !consumers.is_empty(),
-                    "AssertConsumerNamesStartWith: no consumers on stream '{STREAM_NAME}'"
-                );
-                let expected = format!("{prefix}_");
-                for info in &consumers {
-                    assert!(
-                        info.name.starts_with(&expected),
-                        "Consumer '{}' is not named '{expected}<suffix>'",
-                        info.name
-                    );
-                }
-            }
-
-            NatsMockAction::StartProxy(faults) => {
-                let proxy = JetStreamProxy::start(&self.rt, self.nats_url(), faults.clone())?;
-                self.proxy = Some(proxy);
-            }
-
-            NatsMockAction::HoldStreamInfo => {
-                self.proxy
-                    .as_ref()
-                    .expect("StartProxy must be called first")
-                    .hold_stream_info();
-            }
-            NatsMockAction::ReleaseStreamInfo => {
-                self.proxy
-                    .as_ref()
-                    .expect("StartProxy must be called first")
-                    .release_stream_info();
-            }
-            NatsMockAction::WaitForReplayUnhealthyAtLeast { count, timeout } => {
-                wait(
-                    || self.unhealthy_count() >= *count,
-                    timeout.as_millis() as u64,
-                )
-                .map_err(|()| anyhow::anyhow!("no replay retry within {timeout:?}"))?;
-            }
-
-            NatsMockAction::FreezeServer => self.nats_guard().freeze()?,
-
-            NatsMockAction::ThawServer => self.nats_guard().thaw()?,
-
-            NatsMockAction::DeleteConsumers => {
-                let nats_url = self.nats_url().to_string();
-                let deleted = self
-                    .rt
-                    .block_on(util::delete_consumers(&nats_url, STREAM_NAME))?;
-                println!("Deleted {deleted} consumers");
-            }
-
-            NatsMockAction::QueueFor(duration) => {
-                let deadline = Instant::now() + *duration;
-                while Instant::now() < deadline {
-                    self.endpoint().queue(false);
-                    sleep(Duration::from_millis(50));
-                }
-            }
-
-            NatsMockAction::QueueCompletesWithin(duration) => {
-                let before = self.mock_input_consumer().state().n_extended;
-                let start = Instant::now();
-                self.endpoint().queue(false);
-                let completed = wait(
-                    || self.mock_input_consumer().state().n_extended > before,
-                    default_timeout_ms(),
-                );
-                let elapsed = start.elapsed();
-                assert!(completed.is_ok(), "queue() never completed");
-                assert!(
-                    elapsed <= *duration,
-                    "queue() took {elapsed:?}, more than {duration:?}"
-                );
-            }
-
-            NatsMockAction::DisconnectWithin(duration) => {
-                let endpoint = self.endpoint();
-                endpoint.disconnect();
-                assert!(
-                    wait(|| endpoint.is_closed(), duration.as_millis() as u64).is_ok(),
-                    "disconnect took more than {duration:?}"
-                );
-            }
-
-            NatsMockAction::DropWaitsForHeldDelete => {
-                let endpoint = self
-                    .endpoint
-                    .take()
-                    .expect("CreatePipeline must be called first");
-                let completion = endpoint
-                    .take_completion()
-                    .expect("reader has no completion future");
-                let proxy = self
-                    .proxy
-                    .as_ref()
-                    .expect("StartProxy must be called first");
-                let task = self.rt.spawn(completion);
-                drop(endpoint);
-                let exited_while_held = wait(|| task.is_finished(), 200).is_ok();
-                proxy.release_deletes();
-                let joined = self
-                    .rt
-                    .block_on(async { tokio::time::timeout(Duration::from_secs(10), task).await });
-                joined
-                    .expect("worker did not exit after releasing delete")
-                    .unwrap();
-                assert!(
-                    !exited_while_held,
-                    "dropping the reader skipped pending cleanup"
-                );
-                assert!(
-                    self.rt
-                        .block_on(util::list_consumers(self.nats_url(), STREAM_NAME))?
-                        .is_empty()
-                );
-            }
-
-            NatsMockAction::WaitForDeleteRequests { count, timeout } => {
-                self.proxy
-                    .as_ref()
-                    .expect("StartProxy must be called before this action")
-                    .wait_for_delete_requests(*count, *timeout)?;
-            }
-
-            NatsMockAction::DisconnectWaitsForHeldDelete => {
-                let proxy = self
-                    .proxy
-                    .as_ref()
-                    .expect("StartProxy must be called first");
-                self.endpoint().disconnect();
-                let exited_while_held = wait(|| self.endpoint().is_closed(), 200).is_ok();
-                // Release before any assertion, even on the buggy connector,
-                // so failure does not leave cleanup blocked in the proxy.
-                proxy.release_deletes();
-                assert!(
-                    wait(|| self.endpoint().is_closed(), 10_000).is_ok(),
-                    "worker did not exit after releasing the consumer delete"
-                );
-                assert!(
-                    !exited_while_held,
-                    "worker exited while the consumer delete from Pause was still held"
-                );
-                let consumers = self
-                    .rt
-                    .block_on(util::list_consumers(self.nats_url(), STREAM_NAME))?;
-                assert!(
-                    consumers.is_empty(),
-                    "consumer still exists after worker exit"
-                );
-            }
-
-            NatsMockAction::AssertServerConsumerCount(n) => {
-                let nats_url = self.nats_url().to_string();
-                let consumers = self
-                    .rt
-                    .block_on(util::list_consumers(&nats_url, STREAM_NAME))?;
-                assert_eq!(
-                    consumers.len(),
-                    *n,
-                    "expected {n} consumers on stream '{STREAM_NAME}', found {:?}",
-                    consumers
-                        .iter()
-                        .map(|info| info.name.as_str())
-                        .collect::<Vec<_>>()
-                );
-            }
-
-            NatsMockAction::DropStreamInfoReplies(n) => {
-                self.proxy
-                    .as_ref()
-                    .expect("StartProxy must be called before this action")
-                    .drop_stream_info_replies(*n);
-            }
-
-            NatsMockAction::AssertRecoveredWithoutErrors => {
-                assert_eq!(
-                    self.error_count.load(Ordering::Acquire),
-                    0,
-                    "a retry reported an error: {:?}",
-                    self.mock_input_consumer().state().endpoint_error
-                );
-                let consumer = self.mock_input_consumer();
-                let healthy_again = || {
-                    let health = &consumer.state().health;
-                    health.iter().any(is_unhealthy)
-                        && health.last().is_some_and(|last| !is_unhealthy(last))
-                };
-                // The connector reports healthy after the replay finishes,
-                // which can be a moment after its records arrive.
-                if wait(healthy_again, default_timeout_ms()).is_err() {
-                    panic!(
-                        "the connector is not healthy again after a retry: {:?}",
-                        consumer.state().health
-                    );
-                }
-            }
-
-            NatsMockAction::AssertNoFatalError => {
-                assert!(
-                    !self.got_fatal.load(Ordering::Acquire),
-                    "unexpected fatal endpoint error: {:?}",
-                    self.mock_input_consumer().state().endpoint_error
-                );
-            }
-
-            NatsMockAction::AssertConsumerCountersMatchServer => {
-                let consumer = self.mock_input_consumer();
-                let created = consumer
-                    .custom_metric("input_connector_nats_consumers_created_total")
-                    .expect("connector should register its metrics");
-                let deleted = consumer
-                    .custom_metric("input_connector_nats_consumers_deleted_total")
-                    .expect("connector should register its metrics");
-                let nats_url = self.nats_url().to_string();
-                let live = self
-                    .rt
-                    .block_on(util::list_consumers(&nats_url, STREAM_NAME))?
-                    .len() as f64;
-                assert!(
-                    deleted <= created,
-                    "consumers_deleted_total ({deleted}) exceeds consumers_created_total ({created})"
-                );
-                assert_eq!(
-                    created - deleted,
-                    live,
-                    "created ({created}) - deleted ({deleted}) should equal the {live} consumers on the server"
+                    abandoned <= 0.0,
+                    "the worker exited before the cleanup of {abandoned} consumers"
                 );
             }
         }
@@ -1113,88 +622,95 @@ impl<'a> NatsMockRunner<'a> {
     }
 }
 
+#[track_caller]
+fn assert_contains(text: &str, needle: &str) {
+    assert!(text.contains(needle), "expected '{needle}' in: {text}");
+}
+
+/// The delay in seconds before the next retry, from an unhealthy report such as
+/// `NATS input failed, will retry in 1.5s: ..`.
+fn announced_retry_delay_secs(report: &str) -> f64 {
+    let delay = ["will retry in ", "next attempt in ", "retrying in "]
+        .iter()
+        .find_map(|label| Some(report.split_once(label)?.1.split_once("s: ")?.0))
+        .unwrap_or_else(|| panic!("no retry delay in: {report}"));
+    delay
+        .parse()
+        .unwrap_or_else(|error| panic!("bad retry delay '{delay}' ({error}) in: {report}"))
+}
+
+/// Runs `actions` on a connector whose configuration is [`nats_config`] with
+/// `overrides`.
 pub(crate) fn run_nats_mock_test(
     engine: &dyn ConnectorTestEngine,
-    pipeline_config: impl Fn(&str) -> serde_json::Value,
+    overrides: JsonValue,
     actions: &[NatsMockAction],
-) -> AnyResult<()> {
+) {
     init_test_logger();
 
-    let mut runner = NatsMockRunner::new(engine)?;
+    let mut runner = NatsMockRunner::new(engine, overrides);
     for (i, action) in actions.iter().enumerate() {
         println!("--- action {i}: {action:?} ---");
-        runner.exec(action, &pipeline_config)?;
+        runner
+            .exec(action)
+            .unwrap_or_else(|error| panic!("action {i}, {action:?}, failed: {error:#}"));
     }
-    Ok(())
 }
 
-pub(crate) fn basic_nats_config(nats_url: &str) -> serde_json::Value {
+/// Adds the settings of `overrides` to those of `config`, and replaces the ones
+/// that both have.
+fn merge(config: &mut JsonValue, overrides: &JsonValue) {
+    match (config, overrides) {
+        (JsonValue::Object(config), JsonValue::Object(overrides)) => {
+            for (key, value) in overrides {
+                merge(config.entry(key.clone()).or_insert(JsonValue::Null), value);
+            }
+        }
+        (config, overrides) => *config = overrides.clone(),
+    }
+}
+
+/// The configuration of a connector that reads [`STREAM_NAME`] at `nats_url`,
+/// with `overrides` on top.
+///
+/// By default no timeout ends on a slow machine, so the connector fails only if
+/// the test makes it, and then retries every second.
+pub(crate) fn nats_config(nats_url: &str, overrides: &JsonValue) -> JsonValue {
+    let patient = format!("{}ms", patient_timeout().as_millis());
+    let mut config = json!({
+        "connection_config": {
+            "server_url": nats_url,
+            "connection_timeout": patient,
+            "request_timeout": patient,
+        },
+        "stream_name": STREAM_NAME,
+        "inactivity_timeout": patient,
+        "retry_interval": "1s",
+        "retry_max_interval": "1s",
+        "consumer_config": {
+            "deliver_policy": "All",
+            "filter_subjects": [SUBJECT_NAME],
+        },
+    });
+    merge(&mut config, overrides);
+    config
+}
+
+/// The settings of a connector that notices within seconds that its server was
+/// killed. The kill leaves the health check without an answer, so only the
+/// request timeout can end it. On a slow machine that timeout can also cause
+/// earlier unhealthy reports.
+fn notices_dead_server() -> JsonValue {
     json!({
-        "stream": "test_input",
-        "transport": {
-            "name": "nats_input",
-            "config": {
-                "connection_config": {
-                    "server_url": nats_url,
-                },
-                "stream_name": STREAM_NAME,
-                "consumer_config": {
-                    "deliver_policy": "All",
-                    "filter_subjects": [SUBJECT_NAME],
-                },
-            },
-        },
-        "format": {
-            "name": "json",
-            "config": {
-                "update_format": "raw",
-            },
-        },
+        "inactivity_timeout": "1s",
+        "connection_config": {"request_timeout": "2s"},
     })
 }
 
-/// Inactivity timeout used by [`nats_stall_config`] (seconds).
-const STALL_INACTIVITY_TIMEOUT_SECS: u64 = 2;
-
-/// Config helper: NATS config with inactivity timeout and request_timeout_secs=2.
-fn nats_stall_config(nats_url: &str) -> serde_json::Value {
-    nats_stall_config_with_timeout(nats_url, STALL_INACTIVITY_TIMEOUT_SECS, 2)
-}
-
-fn nats_stall_config_with_timeout(
-    nats_url: &str,
-    inactivity_timeout_secs: u64,
-    request_timeout_secs: u64,
-) -> serde_json::Value {
-    json!({
-        "stream": "test_input",
-        "transport": {
-            "name": "nats_input",
-            "config": {
-                "connection_config": {
-                    "server_url": nats_url,
-                    "request_timeout_secs": request_timeout_secs,
-                },
-                "stream_name": STREAM_NAME,
-                "inactivity_timeout_secs": inactivity_timeout_secs,
-                "consumer_config": {
-                    "deliver_policy": "All",
-                    "filter_subjects": [SUBJECT_NAME],
-                },
-            },
-        },
-        "format": {
-            "name": "json",
-            "config": {
-                "update_format": "raw",
-            },
-        },
-    })
-}
-
-/// Stall detection budget: inactivity_timeout + request_timeout(2) + slack(8).
-fn stall_timeout() -> Duration {
-    Duration::from_secs(STALL_INACTIVITY_TIMEOUT_SECS + 10)
+/// The settings of a connector whose every attempt fails, because the server
+/// has no such stream.
+fn missing_stream() -> JsonValue {
+    json!({"stream_name": "missing_stream"})
 }
 
 // ---------------------------------------------------------------------------
@@ -1207,7 +723,7 @@ pub fn basic_input_consumption(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        basic_nats_config,
+        json!({}),
         &[
             StartNats,
             CreateStream,
@@ -1222,8 +738,7 @@ pub fn basic_input_consumption(engine: &dyn ConnectorTestEngine) {
             AssertRecordCount(2),
             Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1237,7 +752,7 @@ pub fn resume_after_server_becomes_available(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        nats_stall_config,
+        notices_dead_server(),
         &[
             StartNats,
             CreateStream,
@@ -1245,24 +760,22 @@ pub fn resume_after_server_becomes_available(engine: &dyn ConnectorTestEngine) {
             CreatePipeline,
             Extend,
             WaitForRecords(1),
-            AssertRecordCount(1),
             KillServer,
-            WaitForUnhealthyAtLeast {
-                count: 1,
-                timeout: Duration::from_secs(8),
+            // The reader fails, and then an attempt to reconnect.
+            WaitForUnhealthy("NATS input"),
+            WaitForUnhealthy("NATS input"),
+            // The connector resumes at sequence 2.
+            ReplaceServer(5),
+            WaitForRecords(5),
+            VerifyRecords {
+                output_index: 0,
+                count: 5,
             },
-            RestartNatsSamePort,
-            CreateStream,
-            // Resume cursor is 2, so after restart publish enough messages to
-            // include sequences 2.. so at least two new records are consumed.
-            Publish(5),
-            WaitForRecordsNoFatal(5),
             AssertRecordCount(5),
-            AssertRecoveredWithoutErrors,
-            DisconnectAllowNonFatal,
+            WaitForHealthy,
+            Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
 /// PAUSE should stop the retry loop while in ERROR state; RESUME should restart
@@ -1272,7 +785,7 @@ pub fn pause_during_retry_loop(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        nats_stall_config,
+        notices_dead_server(),
         &[
             StartNats,
             CreateStream,
@@ -1281,40 +794,29 @@ pub fn pause_during_retry_loop(engine: &dyn ConnectorTestEngine) {
             Extend,
             WaitForRecords(1),
             KillServer,
-            WaitForUnhealthyAtLeast {
-                count: 1,
-                timeout: Duration::from_secs(8),
-            },
+            WaitForUnhealthy("NATS input"),
             Pause,
-            AssertNoUnhealthyIncrease {
-                duration: Duration::from_secs(6),
-            },
+            CompleteStep,
+            LetAnotherConnectorRetry,
+            AssertNoUnhealthyReport,
             Extend,
-            WaitForUnhealthyAtLeast {
-                count: 2,
-                timeout: Duration::from_secs(8),
-            },
-            RestartNatsSamePort,
-            CreateStream,
-            // Resume cursor is 2 after first record; publish enough records so
-            // sequences >=2 exist in the new stream.
-            Publish(4),
-            WaitForRecordsNoFatal(4),
+            WaitForUnhealthy("will retry in 1s"),
+            ReplaceServer(4),
+            WaitForRecords(4),
             AssertRecordCount(4),
-            DisconnectAllowNonFatal,
+            Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
-/// Retry loop should report non-fatal errors every retry interval while
-/// NATS is down and continue attempting reconnects.
+/// The connector reports each failed retry while NATS is down, and none of
+/// them is an error.
 #[engine_test(services(Nats))]
 pub fn retry_loop_when_server_unavailable(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        nats_stall_config,
+        notices_dead_server(),
         &[
             StartNats,
             CreateStream,
@@ -1322,33 +824,23 @@ pub fn retry_loop_when_server_unavailable(engine: &dyn ConnectorTestEngine) {
             CreatePipeline,
             Extend,
             WaitForRecords(1),
-            AssertRecordCount(1),
             KillServer,
-            // Stall detection and the health check take a few seconds, then
-            // the first retry waits the default 5s plus up to 25% jitter.
-            WaitForUnhealthyAtLeast {
-                count: 2,
-                timeout: Duration::from_secs(15),
-            },
-            DisconnectAllowNonFatal,
+            WaitForUnhealthy("NATS input"),
+            WaitForUnhealthy("NATS input"),
+            WaitForUnhealthy("NATS input"),
+            Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
-/// Tests that pausing while the reader is Running and may have queued an error
-/// (e.g. server just died) does not cause the next Extend to immediately enter
-/// ErrorRetrying due to a stale error left in the channel.
-///
-/// Sequence: consume 1 record → kill server → pause immediately (reader error
-/// may already be in-flight) → restart server + recreate stream → extend →
-/// new records should arrive without spurious error-retry transitions.
+/// A reader that fails while the connector pauses must not make the connector
+/// retry after the next Extend.
 #[engine_test(services(Nats))]
 pub fn no_stale_error_after_pause_extend(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        nats_stall_config,
+        json!({"inactivity_timeout": "1s"}),
         &[
             StartNats,
             CreateStream,
@@ -1356,36 +848,37 @@ pub fn no_stale_error_after_pause_extend(engine: &dyn ConnectorTestEngine) {
             CreatePipeline,
             Extend,
             WaitForRecords(1),
-            AssertRecordCount(1),
-            // Kill server: the reader task will notice and send an error,
-            // but we pause immediately so the worker may not have processed it yet.
-            KillServer,
+            // The pause waits for the reader, which is in a health check. The
+            // probe and its fallback then fail.
+            SetFaults(ProxyFaults {
+                hold_stream_infos: true,
+                ..Default::default()
+            }),
+            WaitForHeldRequest,
             Pause,
-            // Restart server and recreate stream before extending.
-            RestartNatsSamePort,
-            CreateStream,
-            // Resume cursor is 2 after the first record; publish records with
-            // sequences >= 2.
-            Publish(3),
+            SetFaults(ProxyFaults {
+                reject_stream_infos: 2,
+                ..Default::default()
+            }),
+            CompleteStep,
             Extend,
-            WaitForRecordsNoFatal(3),
+            Publish(2),
+            WaitForRecords(3),
+            AssertNoUnhealthyReport,
             AssertRecordCount(3),
-            DisconnectAllowNonFatal,
+            Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
-/// Tests that when the stream is healthy but quiet (no messages arriving),
-/// the inactivity timeout fires, the health check succeeds (consumer recreation
-/// works), and the connector does NOT produce a fatal error. After the quiet
-/// period, new messages published to the stream are still received correctly.
+/// The health checks of a healthy but quiet stream do not make the connector
+/// retry, and it still receives messages after them.
 #[engine_test(services(Nats))]
 pub fn quiet_but_healthy_no_false_alarm(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        nats_stall_config,
+        json!({"inactivity_timeout": "1s"}),
         &[
             StartNats,
             CreateStream,
@@ -1393,10 +886,7 @@ pub fn quiet_but_healthy_no_false_alarm(engine: &dyn ConnectorTestEngine) {
             CreatePipeline,
             Extend,
             WaitForRecords(1),
-            // Wait long enough for the inactivity timeout to fire at least twice
-            // (2 * timeout + slack). The health check should succeed each time.
-            Sleep(Duration::from_secs(2 * 2 + 3)),
-            // Publish new messages after the quiet period and confirm they arrive.
+            WaitForHealthChecks(2),
             Publish(2),
             WaitForRecords(3),
             VerifyRecords {
@@ -1404,20 +894,20 @@ pub fn quiet_but_healthy_no_false_alarm(engine: &dyn ConnectorTestEngine) {
                 count: 2,
             },
             AssertRecordCount(3),
+            AssertNoUnhealthyReport,
             Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
-/// Tests that a short server outage does not cause a false fatal error if NATS
-/// comes back on the same address before inactivity timeout expires.
+/// A server outage shorter than the inactivity timeout is not an error, and the
+/// connector resumes after the last record that it read.
 #[engine_test(services(Nats))]
 pub fn mid_run_server_restart_recovers_no_fatal(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        nats_stall_config,
+        json!({}),
         &[
             StartNats,
             CreateStream,
@@ -1426,24 +916,25 @@ pub fn mid_run_server_restart_recovers_no_fatal(engine: &dyn ConnectorTestEngine
             Extend,
             WaitForRecords(1),
             KillServer,
-            RestartNatsSamePort,
-            CreateStream,
-            Publish(5),
-            // At least one post-restart record should be consumed and no fatal error.
-            WaitForRecordsNoFatal(2),
-            DisconnectAllowNonFatal,
+            ReplaceServer(5),
+            WaitForRecords(5),
+            VerifyRecords {
+                output_index: 0,
+                count: 5,
+            },
+            Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
-/// Tests that inactivity timeout still drives first transport error emission.
+/// The configured inactivity timeout triggers the health check that notices an
+/// outage.
 #[engine_test(services(Nats))]
 pub fn inactivity_timeout_config_is_honored(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        |nats_url| nats_stall_config_with_timeout(nats_url, 1, 2),
+        json!({"inactivity_timeout": "1s"}),
         &[
             StartNats,
             CreateStream,
@@ -1451,125 +942,55 @@ pub fn inactivity_timeout_config_is_honored(engine: &dyn ConnectorTestEngine) {
             CreatePipeline,
             Extend,
             WaitForRecords(1),
-            KillServer,
-            WaitForUnhealthyAtLeast {
-                count: 1,
-                timeout: Duration::from_secs(6),
-            },
-            DisconnectAllowNonFatal,
+            SetFaults(ProxyFaults {
+                reject_stream_infos: usize::MAX,
+                ..Default::default()
+            }),
+            WaitForUnhealthy("stalled for 1s"),
+            Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
-/// Test that startup no longer fails fast: unavailable server should trigger
-/// retrying non-fatal errors after `Extend`.
+/// Startup does not fail when the server refuses the connection: the connector
+/// retries.
 #[engine_test(services(Nats))]
 pub fn connection_refused_enters_retry_loop(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
-    let nonexistent_url = "nats://127.0.0.1:59999";
     run_nats_mock_test(
         engine,
-        |_: &str| {
-            json!({
-                "stream": "test_input",
-                "transport": {
-                    "name": "nats_input",
-                    "config": {
-                        "connection_config": {
-                            "server_url": nonexistent_url,
-                            "request_timeout_secs": 1,
-                        },
-                        "stream_name": STREAM_NAME,
-                        "inactivity_timeout_secs": 1,
-                        "consumer_config": {
-                            "deliver_policy": "All",
-                            "subjects": [SUBJECT_NAME],
-                        },
-                    },
-                },
-                "format": {
-                    "name": "json",
-                    "config": {
-                        "update_format": "raw",
-                    },
-                },
-            })
-        },
+        json!({}),
         &[
-            StartNats,
             CreatePipeline,
             Extend,
-            WaitForUnhealthyAtLeast {
-                count: 1,
-                timeout: Duration::from_secs(8),
-            },
+            WaitForUnhealthy("Failed to connect to NATS server"),
             Pause,
-            DisconnectAllowNonFatal,
+            Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
-/// Startup retry loop should continue emitting non-fatal transport errors at
-/// retry cadence while the server remains unreachable.
+/// Startup keeps retrying while the server refuses connections.
 #[engine_test(services(Nats))]
 pub fn startup_connection_refused_retries_repeatedly(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
-    let nonexistent_url = "nats://127.0.0.1:59999";
     run_nats_mock_test(
         engine,
-        |_: &str| {
-            json!({
-                "stream": "test_input",
-                "transport": {
-                    "name": "nats_input",
-                    "config": {
-                        "connection_config": {
-                            "server_url": nonexistent_url,
-                            "request_timeout_secs": 1,
-                        },
-                        "stream_name": STREAM_NAME,
-                        "inactivity_timeout_secs": 1,
-                        "retry_interval_secs": 1,
-                        "consumer_config": {
-                            "deliver_policy": "All",
-                            "subjects": [SUBJECT_NAME],
-                        },
-                    },
-                },
-                "format": {
-                    "name": "json",
-                    "config": {
-                        "update_format": "raw",
-                    },
-                },
-            })
-        },
+        json!({}),
         &[
-            StartNats,
             CreatePipeline,
             Extend,
-            WaitForUnhealthyAtLeast {
-                count: 2,
-                timeout: Duration::from_secs(8),
-            },
-            Pause,
-            DisconnectAllowNonFatal,
+            WaitForUnhealthy("will retry in 1s"),
+            WaitForUnhealthy("retry #1 failed"),
+            WaitForUnhealthy("retry #2 failed"),
+            Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
 // ---------------------------------------------------------------------------
 // Consumer Lifecycle
 // ---------------------------------------------------------------------------
-
-/// Timeout for the server to reflect a consumer being created or deleted.
-///
-/// Well below the 30s `inactive_threshold` of the ordered consumer, so a
-/// passing test proves explicit deletion rather than server-side expiry.
-pub(crate) const CONSUMER_COUNT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Without a configured name, consumers are named after the table.
 #[engine_test(services(Nats))]
@@ -1577,7 +998,7 @@ pub fn consumer_name_defaults_to_table_prefix(engine: &dyn ConnectorTestEngine) 
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        basic_nats_config,
+        json!({}),
         &[
             StartNats,
             CreateStream,
@@ -1588,8 +1009,7 @@ pub fn consumer_name_defaults_to_table_prefix(engine: &dyn ConnectorTestEngine) 
             AssertConsumerNamesStartWith("nats_input"),
             Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
 /// Test that missing stream enters retry loop instead of failing pipeline open.
@@ -1598,45 +1018,16 @@ pub fn stream_not_found_enters_retry_loop(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        |nats_url| {
-            json!({
-                "stream": "test_input",
-                "transport": {
-                    "name": "nats_input",
-                    "config": {
-                        "connection_config": {
-                            "server_url": nats_url,
-                            "request_timeout_secs": 1,
-                        },
-                        "stream_name": "this_stream_does_not_exist",
-                        "inactivity_timeout_secs": 1,
-                        "consumer_config": {
-                            "deliver_policy": "All",
-                            "subjects": [SUBJECT_NAME],
-                        },
-                    },
-                },
-                "format": {
-                    "name": "json",
-                    "config": {
-                        "update_format": "raw",
-                    },
-                },
-            })
-        },
+        missing_stream(),
         &[
             StartNats,
             CreatePipeline,
             Extend,
-            WaitForUnhealthyAtLeast {
-                count: 1,
-                timeout: Duration::from_secs(8),
-            },
+            WaitForUnhealthy("Failed to get stream 'missing_stream'"),
             Pause,
-            DisconnectAllowNonFatal,
+            Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
 /// A configured consumer name is sanitized and used as the prefix.
@@ -1645,31 +1036,7 @@ pub fn consumer_name_uses_sanitized_configured_prefix(engine: &dyn ConnectorTest
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        |nats_url| {
-            json!({
-                "stream": "test_input",
-                "transport": {
-                    "name": "nats_input",
-                    "config": {
-                        "connection_config": {
-                            "server_url": nats_url,
-                        },
-                        "stream_name": STREAM_NAME,
-                        "consumer_config": {
-                            "name": "orders.v1 reader",
-                            "deliver_policy": "All",
-                            "filter_subjects": [SUBJECT_NAME],
-                        },
-                    },
-                },
-                "format": {
-                    "name": "json",
-                    "config": {
-                        "update_format": "raw",
-                    },
-                },
-            })
-        },
+        json!({"consumer_config": {"name": "orders.v1 reader"}}),
         &[
             StartNats,
             CreateStream,
@@ -1680,112 +1047,61 @@ pub fn consumer_name_uses_sanitized_configured_prefix(engine: &dyn ConnectorTest
             AssertConsumerNamesStartWith("orders_v1_reader"),
             Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
-/// Test that connection timeout contributes to retry cadence instead of blocking open.
+/// The connection timeout ends an attempt to connect to a server that accepts
+/// the connection and says nothing.
 #[engine_test(services(Nats))]
 pub fn connection_timeout(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
-    // Use a non-routable IP address that will cause a connection timeout
-    // 10.255.255.1 is a reserved address that should not respond
-    let non_routable_url = "nats://10.255.255.1:4222";
     run_nats_mock_test(
         engine,
-        |_: &str| {
-            json!({
-                "stream": "test_input",
-                "transport": {
-                    "name": "nats_input",
-                    "config": {
-                        "connection_config": {
-                            "server_url": non_routable_url,
-                            "connection_timeout_secs": 1,
-                            "request_timeout_secs": 1,
-                        },
-                        "stream_name": "some_stream",
-                        "inactivity_timeout_secs": 1,
-                        "consumer_config": {
-                            "deliver_policy": "All",
-                        },
-                    },
-                },
-                "format": {
-                    "name": "json",
-                    "config": {
-                        "update_format": "raw",
-                    },
-                },
-            })
-        },
+        json!({"connection_config": {"connection_timeout": "1s"}}),
         &[
             StartNats,
+            SetFaults(ProxyFaults {
+                silent: true,
+                ..Default::default()
+            }),
             CreatePipeline,
             Extend,
-            WaitForUnhealthyAtLeast {
-                count: 1,
-                timeout: Duration::from_secs(10),
-            },
+            WaitForUnhealthy("Failed to connect to NATS server"),
             Pause,
-            DisconnectAllowNonFatal,
+            Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
-/// Test that pausing while a startup retry attempt is in-flight interrupts the
-/// attempt instead of waiting for connect/request timeouts to elapse.
+/// A pause that arrives during an attempt to connect stops the retries once
+/// that attempt has failed.
 #[engine_test(services(Nats))]
-pub fn pause_interrupts_inflight_retry_attempt(engine: &dyn ConnectorTestEngine) {
+pub fn pause_during_inflight_attempt_stops_retries(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
-    // Use a non-routable IP address that causes a long connect timeout.
-    let non_routable_url = "nats://10.255.255.1:4222";
     run_nats_mock_test(
         engine,
-        |_: &str| {
-            json!({
-                "stream": "test_input",
-                "transport": {
-                    "name": "nats_input",
-                    "config": {
-                        "connection_config": {
-                            "server_url": non_routable_url,
-                            "connection_timeout_secs": 8,
-                            "request_timeout_secs": 8,
-                        },
-                        "stream_name": "some_stream",
-                        "inactivity_timeout_secs": 1,
-                        "retry_interval_secs": 1,
-                        "consumer_config": {
-                            "deliver_policy": "All",
-                        },
-                    },
-                },
-                "format": {
-                    "name": "json",
-                    "config": {
-                        "update_format": "raw",
-                    },
-                },
-            })
-        },
+        missing_stream(),
         &[
             StartNats,
+            SetFaults(ProxyFaults {
+                silent: true,
+                ..Default::default()
+            }),
             CreatePipeline,
             Extend,
-            Sleep(Duration::from_millis(150)),
+            WaitForConnection,
             Pause,
-            AssertNoUnhealthyIncrease {
-                duration: Duration::from_secs(3),
-            },
-            DisconnectAllowNonFatal,
+            // Ends the attempt.
+            SetFaults(ProxyFaults::default()),
+            CompleteStep,
+            LetAnotherConnectorRetry,
+            AssertNoUnhealthyReport,
+            Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
-/// Test that retry_interval controls retry cadence in ERROR state.
+/// The connector waits for `retry_interval` before it retries.
 ///
 /// Pinning `retry_max_interval` to `retry_interval` disables the
 /// exponential growth, so retries run at a fixed (jittered) interval.
@@ -1794,77 +1110,41 @@ pub fn retry_interval_config_is_honored(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        |nats_url| {
-            json!({
-                "stream": "test_input",
-                "transport": {
-                    "name": "nats_input",
-                    "config": {
-                        "connection_config": {
-                            "server_url": nats_url,
-                            "request_timeout_secs": 1,
-                        },
-                        "stream_name": "missing_stream",
-                        "inactivity_timeout_secs": 1,
-                        "retry_interval": "1s",
-                        "retry_max_interval": "1s",
-                        "consumer_config": {
-                            "deliver_policy": "All",
-                            "subjects": [SUBJECT_NAME],
-                        },
-                    },
-                },
-                "format": {
-                    "name": "json",
-                    "config": {
-                        "update_format": "raw",
-                    },
-                },
-            })
-        },
+        json!({
+            "stream_name": "missing_stream",
+            "retry_interval": "1h",
+            "retry_max_interval": "1h",
+        }),
         &[
             StartNats,
             CreatePipeline,
             Extend,
-            WaitForUnhealthyAtLeast {
-                count: 3,
-                timeout: Duration::from_secs(4),
-            },
-            Pause,
-            DisconnectAllowNonFatal,
+            WaitForRetryDelay(3600),
+            LetAnotherConnectorRetry,
+            AssertNoUnhealthyReport,
+            Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
 /// The delay between retries doubles on each consecutive failure.
-///
-/// With `retry_interval: 1s`, the third error (initial failure plus two
-/// failed retries) arrives within about three seconds. The next retry is
-/// then at least `nominal(3) / 2 = 2s` away, so no error may appear in the
-/// following 1.5s. A fixed 1s interval would fail this check.
 #[engine_test(services(Nats))]
 pub fn retry_backs_off_exponentially(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        |nats_url| missing_stream_retry_config(nats_url, 1, 60, None),
+        json!({"stream_name": "missing_stream", "retry_max_interval": "60s"}),
         &[
             StartNats,
             CreatePipeline,
             Extend,
-            WaitForUnhealthyAtLeast {
-                count: 3,
-                timeout: Duration::from_secs(6),
-            },
-            AssertNoUnhealthyIncrease {
-                duration: Duration::from_millis(1500),
-            },
+            WaitForRetryDelay(1),
+            WaitForRetryDelay(2),
+            WaitForRetryDelay(4),
             Pause,
-            DisconnectAllowNonFatal,
+            Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
 /// With `retry_max_attempts` set, the connector gives up with a fatal error
@@ -1874,19 +1154,16 @@ pub fn retry_max_attempts_ends_in_fatal_error(engine: &dyn ConnectorTestEngine) 
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        |nats_url| missing_stream_retry_config(nats_url, 1, 1, Some(2)),
+        json!({"stream_name": "missing_stream", "retry_max_attempts": 2}),
         &[
             StartNats,
             CreatePipeline,
             Extend,
-            ExpectFatalErrorContains {
-                timeout: Duration::from_secs(10),
-                needle: "gave up after 2 consecutive failed attempts (retry_max_attempts=2)",
-            },
-            DisconnectAllowNonFatal,
+            WaitForFatalError("gave up after 2 consecutive failed attempts (retry_max_attempts=2)"),
+            AssertUnhealthyReports(&["will retry in 1s", "retry #1 failed"]),
+            Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
 /// The circuit breaker applies to replay retries too.
@@ -1895,140 +1172,51 @@ pub fn replay_retry_max_attempts_ends_in_fatal_error(engine: &dyn ConnectorTestE
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        |nats_url| missing_stream_retry_config(nats_url, 1, 1, Some(1)),
+        json!({"stream_name": "missing_stream", "retry_max_attempts": 1}),
         &[
             StartNats,
             CreatePipeline,
             Replay { start: 1, end: 2 },
-            ExpectFatalErrorContains {
-                timeout: Duration::from_secs(10),
-                needle: "NATS replay gave up after",
-            },
+            WaitForFatalError("NATS replay gave up after"),
+            AssertUnhealthyReports(&["NATS replay failed (failure #1)"]),
+            Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
-/// Test that retry_interval_secs=0 is rejected early by configuration validation.
+/// `retry_interval: 0s` is rejected when the connector is created.
 #[engine_test(services(Nats))]
 pub fn retry_interval_zero_rejected(engine: &dyn ConnectorTestEngine) {
-    use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        |_nats_url| {
-            json!({
-                "stream": "test_input",
-                "transport": {
-                    "name": "nats_input",
-                    "config": {
-                        "connection_config": {
-                            "server_url": "nats://127.0.0.1:4222",
-                        },
-                        "stream_name": "some_stream",
-                        "inactivity_timeout_secs": 1,
-                        "retry_interval_secs": 0,
-                        "consumer_config": {
-                            "deliver_policy": "All",
-                        },
-                    },
-                },
-                "format": {
-                    "name": "json",
-                    "config": {
-                        "update_format": "raw",
-                    },
-                },
-            })
-        },
-        &[
-            StartNats,
-            CreatePipeline,
-            ExpectFatalErrorContains {
-                timeout: Duration::from_secs(1),
-                needle: "`retry_interval`",
-            },
-        ],
-    )
-    .unwrap();
+        json!({"retry_interval": "0s"}),
+        &[NatsMockAction::CreatePipelineFails("`retry_interval`")],
+    );
 }
 
 /// `retry_max_interval` below `retry_interval` is rejected when the
 /// connector is created.
 #[engine_test(services(Nats))]
 pub fn retry_max_interval_below_interval_rejected(engine: &dyn ConnectorTestEngine) {
-    use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        |_| missing_stream_retry_config("nats://127.0.0.1:4222", 10, 5, None),
-        &[
-            StartNats,
-            CreatePipeline,
-            ExpectFatalErrorContains {
-                timeout: Duration::from_secs(1),
-                needle: "`retry_max_interval` is 5s, but it must be at least `retry_interval` (10s)",
-            },
-        ],
-    )
-    .unwrap();
+        json!({"retry_interval": "10s", "retry_max_interval": "5s"}),
+        &[NatsMockAction::CreatePipelineFails(
+            "`retry_max_interval` is 5s, but it must be at least `retry_interval` (10s)",
+        )],
+    );
 }
 
 /// `retry_max_attempts: 0` is rejected when the connector is created.
 #[engine_test(services(Nats))]
 pub fn retry_max_attempts_zero_rejected(engine: &dyn ConnectorTestEngine) {
-    use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        |_| missing_stream_retry_config("nats://127.0.0.1:4222", 1, 1, Some(0)),
-        &[
-            StartNats,
-            CreatePipeline,
-            ExpectFatalErrorContains {
-                timeout: Duration::from_secs(1),
-                needle: "retry_max_attempts must be at least 1",
-            },
-        ],
-    )
-    .unwrap();
-}
-
-/// Config for a connector that retries against a stream that does not exist,
-/// so every attempt fails fast and deterministically.
-fn missing_stream_retry_config(
-    nats_url: &str,
-    retry_interval_secs: u64,
-    retry_max_interval_secs: u64,
-    retry_max_attempts: Option<u32>,
-) -> serde_json::Value {
-    let mut config = json!({
-        "stream": "test_input",
-        "transport": {
-            "name": "nats_input",
-            "config": {
-                "connection_config": {
-                    "server_url": nats_url,
-                    "request_timeout_secs": 1,
-                },
-                "stream_name": "missing_stream",
-                "inactivity_timeout_secs": 1,
-                "retry_interval": format!("{retry_interval_secs}s"),
-                "retry_max_interval": format!("{retry_max_interval_secs}s"),
-                "consumer_config": {
-                    "deliver_policy": "All",
-                    "subjects": [SUBJECT_NAME],
-                },
-            },
-        },
-        "format": {
-            "name": "json",
-            "config": {
-                "update_format": "raw",
-            },
-        },
-    });
-    if let Some(n) = retry_max_attempts {
-        config["transport"]["config"]["retry_max_attempts"] = json!(n);
-    }
-    config
+        json!({"retry_max_attempts": 0}),
+        &[NatsMockAction::CreatePipelineFails(
+            "retry_max_attempts must be at least 1",
+        )],
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2041,7 +1229,7 @@ pub fn replay_partial_range(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        basic_nats_config,
+        json!({}),
         &[
             StartNats,
             CreateStream,
@@ -2055,8 +1243,7 @@ pub fn replay_partial_range(engine: &dyn ConnectorTestEngine) {
             // Second pipeline: replay sequences [3, 8), i.e. sequences 3, 4, 5, 6, 7.
             CreatePipeline,
             Replay { start: 3, end: 8 },
-            WaitForReplayedRecords(5),
-            Sleep(Duration::from_millis(200)),
+            CompleteStep,
             AssertRecordCount(5),
             VerifyOutputSlice {
                 output_index: 0,
@@ -2065,8 +1252,7 @@ pub fn replay_partial_range(engine: &dyn ConnectorTestEngine) {
             },
             Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
 /// Replay all published records from a fresh pipeline and verify correctness.
@@ -2075,7 +1261,7 @@ pub fn replay_basic(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        basic_nats_config,
+        json!({}),
         &[
             StartNats,
             CreateStream,
@@ -2092,18 +1278,15 @@ pub fn replay_basic(engine: &dyn ConnectorTestEngine) {
             // Replay all 5 records: sequences [1, 6).
             CreatePipeline,
             Replay { start: 1, end: 6 },
-            WaitForReplayedRecords(5),
-            Sleep(Duration::from_millis(200)),
+            CompleteStep,
             AssertRecordCount(5),
-            VerifyOutputSlice {
+            VerifyRecords {
                 output_index: 0,
-                nats_seq: 1,
                 count: 5,
             },
             Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
 /// Replay records then extend to consume new records published after the replay range.
@@ -2112,7 +1295,7 @@ pub fn replay_then_extend(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        basic_nats_config,
+        json!({}),
         &[
             StartNats,
             CreateStream,
@@ -2125,27 +1308,19 @@ pub fn replay_then_extend(engine: &dyn ConnectorTestEngine) {
             Publish(10),
             CreatePipeline,
             Replay { start: 1, end: 6 },
-            WaitForReplayedRecords(5),
-            Sleep(Duration::from_millis(200)),
+            CompleteStep,
             AssertRecordCount(5),
-            VerifyOutputSlice {
-                output_index: 0,
-                nats_seq: 1,
-                count: 5,
-            },
-            // Now extend to consume the 5 new records (sequences [6, 11)).
+            // Now extend to consume the 10 new records (sequences [6, 16)).
             Extend,
             WaitForRecords(15),
             AssertRecordCount(15),
-            VerifyOutputSlice {
-                output_index: 5,
-                nats_seq: 6,
-                count: 10,
+            VerifyRecords {
+                output_index: 0,
+                count: 15,
             },
             Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
 /// Replay with an empty range should succeed immediately without errors.
@@ -2154,7 +1329,7 @@ pub fn replay_empty_range(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        basic_nats_config,
+        json!({}),
         &[
             StartNats,
             CreateStream,
@@ -2162,9 +1337,7 @@ pub fn replay_empty_range(engine: &dyn ConnectorTestEngine) {
             CreatePipeline,
             // Empty range: start == end (e.g., nothing to replay).
             Replay { start: 1, end: 1 },
-            // Empty replay produces no records; give the command time to be processed.
-            Sleep(Duration::from_millis(100)),
-            // Verify the empty replay produced exactly zero records.
+            CompleteStep,
             AssertRecordCount(0),
             // Extend to consume records normally.
             Extend,
@@ -2176,8 +1349,7 @@ pub fn replay_empty_range(engine: &dyn ConnectorTestEngine) {
             AssertRecordCount(3),
             Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
 /// Multiple sequential replays before extending.
@@ -2186,7 +1358,7 @@ pub fn replay_multiple_ranges(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        basic_nats_config,
+        json!({}),
         &[
             StartNats,
             CreateStream,
@@ -2199,34 +1371,21 @@ pub fn replay_multiple_ranges(engine: &dyn ConnectorTestEngine) {
             CreatePipeline,
             Replay { start: 1, end: 4 },
             WaitForReplayedRecords(3),
-            Sleep(Duration::from_millis(200)),
-            AssertRecordCount(3),
-            VerifyOutputSlice {
-                output_index: 0,
-                nats_seq: 1,
-                count: 3,
-            },
+            // The first step ends the replays, so only the last one can have a
+            // `CompleteStep`.
             Replay { start: 4, end: 8 },
-            WaitForReplayedRecords(7),
-            Sleep(Duration::from_millis(200)),
+            CompleteStep,
             AssertRecordCount(7),
-            VerifyOutputSlice {
-                output_index: 3,
-                nats_seq: 4,
-                count: 4,
-            },
             Extend,
             WaitForRecords(10),
             AssertRecordCount(10),
-            VerifyOutputSlice {
-                output_index: 7,
-                nats_seq: 8,
-                count: 3,
+            VerifyRecords {
+                output_index: 0,
+                count: 10,
             },
             Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2240,36 +1399,27 @@ pub fn replay_stream_deleted_retries_and_recovers(engine: &dyn ConnectorTestEngi
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        nats_stall_config,
+        json!({}),
         &[
             StartNats,
             CreateStream,
-            Publish(5_000),
-            StartProxy(Default::default()),
+            Publish(5),
             CreatePipeline,
             // Delete before starting the replay: fast machines finish a
-            // started replay before a disruption can land, so disrupting
-            // mid-replay is inherently racy.
+            // started replay before a disruption can land.
             DeleteStream,
-            Replay {
-                start: 1,
-                end: 5_001,
+            Replay { start: 1, end: 6 },
+            WaitForUnhealthy("Failed to get stream"),
+            ReplaceServer(5),
+            CompleteStep,
+            VerifyRecords {
+                output_index: 0,
+                count: 5,
             },
-            WaitForReplayUnhealthyAtLeast {
-                count: 1,
-                timeout: stall_timeout(),
-            },
-            // Replays validate the stream tail before reading. Do not expose
-            // an incomplete replacement stream while publication is running.
-            HoldStreamInfo,
-            CreateStream,
-            Publish(5_000),
-            ReleaseStreamInfo,
-            WaitForReplayedRecordsNoFatal(5_000),
-            DisconnectAllowNonFatal,
+            AssertRecordCount(5),
+            Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
 /// Replay should keep retrying with non-fatal errors while the server is
@@ -2279,36 +1429,28 @@ pub fn replay_server_killed_retries_non_fatal(engine: &dyn ConnectorTestEngine) 
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        nats_stall_config,
+        json!({}),
         &[
             StartNats,
             CreateStream,
-            Publish(5_000),
-            StartProxy(Default::default()),
+            Publish(5),
             CreatePipeline,
             // Kill before starting the replay: fast machines finish a
-            // started replay before a disruption can land, so disrupting
-            // mid-replay is inherently racy.
+            // started replay before a disruption can land.
             KillServer,
-            Replay {
-                start: 1,
-                end: 5_001,
+            Replay { start: 1, end: 6 },
+            WaitForUnhealthy("Failed to connect to NATS server"),
+            ReplaceServer(5),
+            CompleteStep,
+            VerifyRecords {
+                output_index: 0,
+                count: 5,
             },
-            WaitForReplayUnhealthyAtLeast {
-                count: 1,
-                timeout: stall_timeout(),
-            },
-            HoldStreamInfo,
-            RestartNatsSamePort,
-            CreateStream,
-            Publish(5_000),
-            ReleaseStreamInfo,
-            WaitForReplayedRecordsNoFatal(5_000),
-            AssertRecoveredWithoutErrors,
-            DisconnectAllowNonFatal,
+            AssertRecordCount(5),
+            WaitForHealthy,
+            Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
 /// A replay that fails after it sent some messages to the circuit retries
@@ -2319,30 +1461,33 @@ pub fn replay_retry_sends_each_message_once(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        nats_stall_config,
+        json!({}),
         &[
             StartNats,
             CreateStream,
-            Publish(5_000),
-            // The first pull delivers a batch, and the second one fails.
-            StartProxy(ProxyFaults {
+            // More than the 500 messages of the first pull, which the proxy
+            // lets through. The second one fails.
+            Publish(1_000),
+            SetFaults(ProxyFaults {
                 fail_pull: Some(2),
                 ..Default::default()
             }),
             CreatePipeline,
             Replay {
                 start: 1,
-                end: 5_001,
+                end: 1_001,
             },
-            WaitForReplayedRecordsNoFatal(5_000),
-            // Let a replay that sends messages twice send all of them.
-            Sleep(Duration::from_secs(1)),
-            AssertRecordCount(5_000),
-            AssertRecoveredWithoutErrors,
-            DisconnectAllowNonFatal,
+            WaitForUnhealthy("400"),
+            CompleteStep,
+            AssertRecordCount(1_000),
+            VerifyRecords {
+                output_index: 0,
+                count: 1_000,
+            },
+            WaitForHealthy,
+            Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
 /// Replay fails with a fatal error when the stream has been purged and the
@@ -2352,7 +1497,7 @@ pub fn replay_after_purge_errors(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        nats_stall_config,
+        json!({}),
         &[
             StartNats,
             CreateStream,
@@ -2368,48 +1513,41 @@ pub fn replay_after_purge_errors(engine: &dyn ConnectorTestEngine) {
             // Second pipeline: attempt to replay sequences [1, 6), which should fail.
             CreatePipeline,
             Replay { start: 1, end: 6 },
-            ExpectFatalErrorContains {
-                timeout: stall_timeout(),
-                needle: "Replay requested sequences",
-            },
+            WaitForFatalError("Replay requested sequences"),
             Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
-/// Replay fails fast when the requested end sequence is above the stream tail.
+/// Replay fails without a retry when the requested end sequence is above the
+/// stream tail.
 #[engine_test(services(Nats))]
 pub fn replay_end_after_last_sequence_fails_fast(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        nats_stall_config,
+        json!({}),
         &[
             StartNats,
             CreateStream,
             Publish(5),
             CreatePipeline,
-            // Tail is 5, but end-1 is 99 -> validation must fail immediately.
             Replay { start: 1, end: 100 },
-            ExpectFatalErrorWithin {
-                min: Duration::from_millis(0),
-                max: Duration::from_secs(2),
-            },
+            WaitForFatalError("Replay end sequence 99 exceeds available stream tail 5"),
+            AssertNoUnhealthyReport,
             Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
-/// Replay fails fast when the requested start sequence is older than the
-/// stream head (messages have been purged and replaced with newer ones).
+/// Replay fails without a retry when the requested start sequence is older than
+/// the stream head (messages have been purged and replaced with newer ones).
 #[engine_test(services(Nats))]
 pub fn replay_start_before_first_sequence_fails_fast(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        nats_stall_config,
+        json!({}),
         &[
             StartNats,
             CreateStream,
@@ -2422,39 +1560,33 @@ pub fn replay_start_before_first_sequence_fails_fast(engine: &dyn ConnectorTestE
             // Remove old messages and publish new ones at higher sequences.
             PurgeStream,
             Publish(3),
-            // Replay old sequence range should fail fast.
             CreatePipeline,
             Replay { start: 1, end: 2 },
-            ExpectFatalErrorWithin {
-                min: Duration::from_millis(0),
-                max: Duration::from_secs(2),
-            },
+            WaitForFatalError("Replay start sequence 1 is outside available stream range [6, 8]"),
+            AssertNoUnhealthyReport,
             Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
-/// Replay fails fast when requesting a non-empty range from an empty stream.
+/// Replay fails without a retry when requesting a non-empty range from an empty
+/// stream.
 #[engine_test(services(Nats))]
 pub fn replay_empty_stream_fails_fast(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        nats_stall_config,
+        json!({}),
         &[
             StartNats,
             CreateStream,
             CreatePipeline,
             Replay { start: 1, end: 2 },
-            ExpectFatalErrorWithin {
-                min: Duration::from_millis(0),
-                max: Duration::from_secs(2),
-            },
+            WaitForFatalError("the stream is empty"),
+            AssertNoUnhealthyReport,
             Disconnect,
         ],
-    )
-    .unwrap();
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2468,11 +1600,10 @@ pub fn disconnect_stops_delivery(engine: &dyn ConnectorTestEngine) {
     use NatsMockAction::*;
     run_nats_mock_test(
         engine,
-        basic_nats_config,
+        json!({}),
         &[
             StartNats,
             CreateStream,
-            // Publish and consume 3 records.
             Publish(3),
             CreatePipeline,
             Extend,
@@ -2481,70 +1612,12 @@ pub fn disconnect_stops_delivery(engine: &dyn ConnectorTestEngine) {
                 output_index: 0,
                 count: 3,
             },
-            // Disconnect the endpoint.
+            // The worker has exited, and the server has no consumer left to
+            // deliver to.
             Disconnect,
-            // Publish 5 more records (indices 3..8) while disconnected.
+            WaitForConsumers(0),
             Publish(5),
-            // Give the endpoint time to (incorrectly) receive them.
-            Sleep(Duration::from_millis(500)),
-            // Assert that no new records arrived: still exactly 3.
             AssertRecordCount(3),
         ],
-    )
-    .unwrap();
+    );
 }
-
-/// Config with one-second timeouts and retries, so a test sees many retry
-/// cycles quickly. The entries of `extra` are added to the connector
-/// configuration.
-pub(crate) fn fast_retry_config(nats_url: &str, extra: serde_json::Value) -> serde_json::Value {
-    let mut config = json!({
-        "stream": "test_input",
-        "transport": {
-            "name": "nats_input",
-            "config": {
-                "connection_config": {
-                    "server_url": nats_url,
-                    "request_timeout_secs": 1,
-                    "connection_timeout_secs": 1,
-                },
-                "stream_name": STREAM_NAME,
-                "inactivity_timeout_secs": 1,
-                "retry_interval": "1s",
-                "retry_max_interval": "1s",
-                "consumer_config": {
-                    "deliver_policy": "All",
-                    "filter_subjects": [SUBJECT_NAME],
-                },
-            },
-        },
-        "format": {
-            "name": "json",
-            "config": {
-                "update_format": "raw",
-            },
-        },
-    });
-    if let serde_json::Value::Object(extra) = extra {
-        for (key, value) in extra {
-            config["transport"]["config"][key] = value;
-        }
-    }
-    config
-}
-
-// ---------------------------------------------------------------------------
-// retry_max_attempts
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Responsiveness
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Exactly-once
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Consumer accounting and cleanup
-// ---------------------------------------------------------------------------

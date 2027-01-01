@@ -493,6 +493,7 @@ struct Metadata {
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test {
     use crate::test::{InputPipeline, engine_test, input_pipeline, published_schema};
     use actix::System;
@@ -501,18 +502,20 @@ pub mod test {
         web::{self, Bytes},
     };
     use async_stream::stream;
-    use feldera_adapterlib::test::{
-        ConnectorTestEngine, InputOptions, Updates, default_timeout_ms, wait, wait_for_rows,
-    };
+    use feldera_adapterlib::test::{ConnectorTestEngine, InputOptions, Updates, wait};
     use feldera_types::program_schema::{ColumnType, Field, Relation};
     use serde_json::json;
     use std::{
         collections::BTreeMap,
         io::Error as IoError,
-        sync::mpsc::channel,
-        thread::{self, sleep},
-        time::Duration,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+            mpsc::channel,
+        },
+        thread,
     };
+    use tokio::sync::watch;
 
     /// The table that the cases read into.
     pub fn relation() -> Relation {
@@ -537,7 +540,7 @@ pub mod test {
         pause_timeout: u32,
     ) -> InputPipeline
     where
-        F: Handler<Args> + Send + Copy,
+        F: Handler<Args> + Send,
         Args: FromRequest + 'static,
         F::Output: Responder + 'static,
     {
@@ -549,9 +552,11 @@ pub mod test {
                     let server = HttpServer::new(move || {
                         App::new()
                             .wrap(middleware::Logger::default())
-                            .service(web::resource("/test.csv").to(response))
+                            .service(web::resource("/test.csv").to(response.clone()))
                     })
                     .workers(1)
+                    // Drops the response as soon as the client disconnects.
+                    .h1_allow_half_closed(false)
                     .bind(("127.0.0.1", 0))
                     .unwrap();
                     sender.send(server.addrs()[0]).unwrap();
@@ -572,6 +577,38 @@ pub mod test {
         input_pipeline(engine, &relation(), &InputOptions::default(), config).unwrap()
     }
 
+    /// Queues what the endpoint of `pipeline` buffered, and waits until the endpoint did so.
+    ///
+    /// An endpoint handles commands in order, so the commands before this one took effect too. A
+    /// test that relies on it sends every Queue command through this function: the function takes
+    /// the next answer for its own.
+    pub fn queue_and_wait(pipeline: &InputPipeline) {
+        let queued = pipeline.consumer.state().n_extended;
+        pipeline.reader.queue(false);
+        wait("the endpoint to handle the Queue command", || {
+            pipeline.consumer.state().n_extended > queued
+        })
+        .unwrap();
+    }
+
+    /// Waits until the endpoint of `pipeline` parsed `count` records since it opened, and returns
+    /// the rows that arrived in the table.
+    ///
+    /// Queues once, after the records: a command that arrives before the server answers makes the
+    /// endpoint send its request again.
+    fn read_rows(pipeline: &InputPipeline, count: usize) -> Updates {
+        let parsed = || {
+            let state = pipeline.parser.state();
+            state.data.iter().filter(|byte| **byte == b'\n').count()
+        };
+        wait(&format!("the endpoint to read {count} records"), || {
+            parsed() >= count
+        })
+        .unwrap_or_else(|timeout| panic!("{timeout}; it read {}", parsed()));
+        queue_and_wait(pipeline);
+        pipeline.collection.updates().unwrap()
+    }
+
     /// A document arrives in order once the endpoint starts.
     #[engine_test]
     pub fn success(engine: &dyn ConnectorTestEngine) {
@@ -581,17 +618,13 @@ pub mod test {
             "test.csv",
             60,
         );
-        pipeline.consumer.on_error(Some(Box::new(|_, _| ())));
-        sleep(Duration::from_millis(10));
+        queue_and_wait(&pipeline);
         assert!(pipeline.parser.state().data.is_empty());
         assert!(!pipeline.consumer.state().eoi);
 
         pipeline.reader.extend();
-        let updates = wait_for_rows(pipeline.collection.as_ref(), 2, || {
-            pipeline.reader.queue(false)
-        });
         assert_eq!(
-            updates,
+            read_rows(&pipeline, 2),
             Updates::from_json(
                 published_schema(&relation()),
                 &[
@@ -609,140 +642,107 @@ pub mod test {
     pub fn failure(engine: &dyn ConnectorTestEngine) {
         let pipeline = setup(engine, || async { "" }, "nonexistent", 60);
         pipeline.consumer.on_error(Some(Box::new(|_, _| ())));
-        sleep(Duration::from_millis(10));
+        queue_and_wait(&pipeline);
         assert!(pipeline.consumer.state().endpoint_error.is_none());
         assert!(pipeline.parser.state().data.is_empty());
         assert!(!pipeline.consumer.state().eoi);
 
         pipeline.reader.extend();
-        wait(
-            || {
-                pipeline.reader.queue(false);
-                pipeline.consumer.state().endpoint_error.is_some()
-            },
-            default_timeout_ms(),
-        )
+        wait("the endpoint to report an error", || {
+            pipeline.consumer.state().endpoint_error.is_some()
+        })
         .unwrap();
     }
 
-    /// Reads a stream of 100 records, one every 10 ms, pausing and resuming the endpoint in the
-    /// middle, with a `pause_timeout` of 0, which drops the connection, or of 60 seconds.
-    fn check_pause(engine: &dyn ConnectorTestEngine, with_reconnect: bool) {
+    /// The number of records in a [`Document`].
+    const RECORDS: usize = 100;
+
+    /// A CSV document that each response sends from the start, as far as the test released it.
+    #[derive(Default)]
+    struct Document {
+        /// The number of records that the test released. Each open response subscribes to it.
+        released: watch::Sender<usize>,
+        requests: AtomicUsize,
+    }
+
+    impl Document {
+        async fn respond(self: Arc<Self>) -> HttpResponse {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            let mut released = self.released.subscribe();
+            HttpResponse::Ok().streaming::<_, IoError>(stream! {
+                for i in 0..RECORDS {
+                    released.wait_for(|count| *count > i).await.unwrap();
+                    yield Ok(Bytes::from(format!("foo,true,{i}\n")));
+                }
+            })
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(Ordering::Relaxed)
+        }
+    }
+
+    /// Reads a [`Document`], and pauses and resumes the endpoint in the middle. A `pause_timeout`
+    /// of 0 drops the connection during the pause.
+    fn check_pause(engine: &dyn ConnectorTestEngine, pause_timeout: u32) {
+        let document = Arc::new(Document::default());
         let pipeline = setup(
             engine,
-            || async {
-                let stream = stream! {
-                    for i in 0..100 {
-                        let s = format!("foo,true,{i}\n");
-                        yield Ok::<_, IoError>(Bytes::from(s));
-                        actix_web::rt::time::sleep(Duration::from_millis(10)).await;
-                    }
-                };
-                HttpResponse::Ok().streaming::<_, IoError>(stream)
+            {
+                let document = document.clone();
+                move || document.clone().respond()
             },
             "test.csv",
-            if with_reconnect { 0 } else { 60 },
+            pause_timeout,
         );
-        pipeline.consumer.on_error(Some(Box::new(|_, _| ())));
-        let rows = || pipeline.collection.len();
-        sleep(Duration::from_millis(10));
-        assert!(pipeline.parser.state().data.is_empty());
-        assert!(!pipeline.consumer.state().eoi);
+        queue_and_wait(&pipeline);
+        assert_eq!(document.requests(), 0, "a paused endpoint sent a request");
 
-        // Records arrive one every 10 ms. Busy machines are slow, so allow two seconds for the
-        // first ten.
         pipeline.reader.extend();
-        let timeout_ms = 2000;
-        wait(
-            || {
-                pipeline.reader.queue(false);
-                rows() >= 10
-            },
-            timeout_ms,
-        )
-        .unwrap_or_else(|()| panic!("only {} records after {timeout_ms} ms", rows()));
-        let n1 = rows();
+        for count in [10, 50] {
+            document.released.send_replace(count);
+            assert_eq!(read_rows(&pipeline, count).len(), count);
+        }
 
-        // More arrive 100 ms later, and at least ten more 100 ms after that.
-        sleep(Duration::from_millis(100));
-        pipeline.reader.queue(false);
-        let n2 = rows();
-        assert!(n2 > n1, "after 100 ms longer, no more records arrived");
-        sleep(Duration::from_millis(100));
-        pipeline.reader.queue(false);
-        sleep(Duration::from_millis(10));
-        let n3 = rows();
-        assert!(
-            n3 >= n1 + 10,
-            "at least {} records should have arrived, but {n3} did",
-            n1 + 10
-        );
-
-        wait(
-            || {
-                pipeline.reader.queue(false);
-                rows() >= 50
-            },
-            350,
-        )
-        .unwrap_or_else(|()| panic!("only {} records after 350 ms", rows()));
-
-        // A paused endpoint delivers no more records, after records already in flight.
         pipeline.reader.pause();
-        sleep(Duration::from_millis(100));
-        pipeline.reader.queue(false);
-        let n5 = rows();
-        for _ in 0..2 {
-            sleep(Duration::from_millis(100));
-            let n = rows();
-            pipeline.reader.queue(false);
-            assert_eq!(n5, n);
+        queue_and_wait(&pipeline);
+        if pause_timeout == 0 {
+            wait("the endpoint to drop the connection", || {
+                document.released.receiver_count() == 0
+            })
+            .unwrap();
         }
+        document.released.send_replace(RECORDS);
+        // Each command gives an endpoint that still reads a turn to do so.
+        for _ in 0..10 {
+            queue_and_wait(&pipeline);
+        }
+        assert_eq!(pipeline.collection.len(), 50, "a paused endpoint read on");
 
+        // After it reconnects, the endpoint skips the records that it already has.
         pipeline.reader.extend();
-        if with_reconnect {
-            // The endpoint reconnects, and the server starts the stream over, one record every
-            // 10 ms; the endpoint skips the records it already has, so none arrive for 400 ms.
-            for _ in 0..4 {
-                pipeline.reader.queue(false);
-                sleep(Duration::from_millis(100));
-                assert_eq!(n5, rows());
-            }
-        } else {
-            // Records arrive again at once.
-            sleep(Duration::from_millis(200));
-            pipeline.reader.queue(false);
-            sleep(Duration::from_millis(100));
-            assert!(rows() > n5);
-        }
-
-        wait(
-            || {
-                pipeline.reader.queue(false);
-                rows() >= 100
-            },
-            1000,
-        )
-        .unwrap_or_else(|()| panic!("only {} records after 1000 ms", rows()));
-        let expected: Vec<String> = (0..100)
+        let updates = read_rows(&pipeline, RECORDS);
+        let expected: Vec<String> = (0..RECORDS)
             .map(|i| format!(r#"{{"s": "foo", "b": true, "i": {i}}}"#))
             .collect();
         let expected: Vec<(i64, &str)> = expected.iter().map(|row| (1, row.as_str())).collect();
         assert_eq!(
-            pipeline.collection.updates().unwrap(),
+            updates,
             Updates::from_json(published_schema(&relation()), &expected).unwrap()
         );
+        let expected_requests = if pause_timeout == 0 { 2 } else { 1 };
+        assert_eq!(document.requests(), expected_requests);
     }
 
     /// With a `pause_timeout` of 0, a pause drops the connection, and a resume reconnects.
-    #[engine_test(ignore = "depends on timing")]
+    #[engine_test]
     pub fn pause_with_reconnect(engine: &dyn ConnectorTestEngine) {
-        check_pause(engine, true);
+        check_pause(engine, 0);
     }
 
     /// With a long `pause_timeout`, the connection stays up across a pause.
-    #[engine_test(ignore = "depends on timing")]
+    #[engine_test]
     pub fn pause_without_reconnect(engine: &dyn ConnectorTestEngine) {
-        check_pause(engine, false);
+        check_pause(engine, u32::MAX);
     }
 }

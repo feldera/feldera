@@ -721,6 +721,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use crate::operator::dynamic::join::test::check_join_across_iterations;
     use crate::utils::test::CIRCUIT_CASES;

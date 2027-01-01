@@ -30,7 +30,10 @@ from feldera.testutils import (
     FELDERA_TEST_NUM_WORKERS,
 )
 from tests import TEST_CLIENT, enterprise_only
-from tests.utils import DeltaTestLocation, run_delta_spark, wait_for_condition
+from tests.delta_spark import run_delta_spark
+from tests.platform.helper import counter_total
+from tests.utils import DeltaTestLocation
+from tests.wait import wait_for_condition
 
 # ─── helpers ───────────────────────────────────────────────────────────
 
@@ -178,8 +181,6 @@ def test_merge_tracks_the_view_row_count(pipeline_name):
         wait_for_condition(
             "the connector reports the rows it tombstoned",
             lambda: _transmitted_records(pipeline) >= before + 3,
-            timeout_s=60.0,
-            poll_interval_s=0.5,
         )
 
         # Deleting a key the view no longer holds is a no-op, not a double subtraction.
@@ -376,16 +377,12 @@ def test_merge_compacts_when_asked_to(pipeline_name):
         wait_for_condition(
             "the connector compacts, folding data files together",
             folded,
-            timeout_s=60.0,
-            poll_interval_s=1.0,
         )
         # Rewriting the files must not lose the rows in them. Polled, since flushes
         # after the first pack may still be in flight.
         wait_for_condition(
             "every row reaches the table",
             lambda: loc.live_row_count() == 100,
-            timeout_s=60.0,
-            poll_interval_s=1.0,
         )
 
         pipeline.stop(force=True)
@@ -460,15 +457,6 @@ def _superseded_in_vectors(loc: DeltaTestLocation) -> list[int]:
         for add in _active_adds(loc).values()
         if add.get("deletionVector")
     ]
-
-
-def _merge_metric(pipeline, name: str) -> int:
-    """One `output_connector_delta_merge_*` counter, summed over its label sets."""
-    total = 0
-    for line in pipeline.metrics().splitlines():
-        if line.startswith((f"{name}{{", f"{name} ")):
-            total += int(float(line.rsplit(" ", 1)[1]))
-    return total
 
 
 @enterprise_only
@@ -578,7 +566,7 @@ def test_merge_splits_a_batch_across_threads(pipeline_name):
                     "enable_output_buffer": True,
                     # Flush when the whole backfill is buffered, however slowly it arrives.
                     "max_output_buffer_size_records": rows,
-                    "max_output_buffer_time": "30s",
+                    "max_output_buffer_time": "1h",
                 },
             ),
         )
@@ -591,14 +579,12 @@ def test_merge_splits_a_batch_across_threads(pipeline_name):
         wait_for_condition(
             "the backfill reaches the table",
             lambda: loc.live_row_count() == rows,
-            timeout_s=180.0,
-            poll_interval_s=1.0,
         )
 
-        walked = _merge_metric(
+        walked = counter_total(
             pipeline, "output_connector_delta_merge_ranges_walked_total"
         )
-        flushes = _merge_metric(
+        flushes = counter_total(
             pipeline, "output_connector_delta_merge_flush_latency_microseconds_count"
         )
         assert walked > flushes, (
@@ -606,29 +592,25 @@ def test_merge_splits_a_batch_across_threads(pipeline_name):
             "The test cannot say anything about parallel ranges."
         )
 
-        commits_after_backfill = len(loc.log_json_paths())
-
-        # Update every hundredth key. Their old rows are scattered over every file the
-        # backfill wrote, so the ranges of this flush tombstone files in common.
-        updated = list(range(0, rows, 100))
+        # Update every second key. Their old rows are scattered over every file the
+        # backfill wrote, so the ranges of this flush tombstone files in common. An
+        # update is two records, so the buffer is full, and flushes, once it has all.
+        updated = list(range(0, rows, 2))
         updates = []
         for i in updated:
             updates.append({"delete": {"id": i, "tag": f"v1_{i}"}})
             updates.append({"insert": {"id": i, "tag": f"v2_{i}"}})
         pipeline.input_json("t", updates, update_format="insert_delete", wait=True)
-        # Wait for the flush to land, not for the count the assertion is about, so a wrong
-        # count reports itself rather than timing out.
-        wait_for_condition(
-            "the update flush commits",
-            lambda: len(loc.log_json_paths()) > commits_after_backfill,
-            timeout_s=180.0,
-            poll_interval_s=1.0,
-        )
 
-        tombstoned = sum(_superseded_in_vectors(loc))
-        assert tombstoned == len(updated), (
-            f"expected {len(updated)} superseded rows in deletion vectors, found "
-            f"{tombstoned}; the rows a split backfill wrote were not all locatable"
+        def tombstoned() -> int:
+            return sum(_superseded_in_vectors(loc))
+
+        # If it is stuck at another count, the rows a split backfill wrote were not all
+        # locatable.
+        wait_for_condition(
+            f"{len(updated)} superseded rows are in deletion vectors",
+            lambda: tombstoned() == len(updated),
+            progress=tombstoned,
         )
         assert loc.live_row_count() == rows
 

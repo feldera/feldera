@@ -542,6 +542,7 @@ impl CheckpointSync for StaticCheckpointSync {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
     use std::path::Path;

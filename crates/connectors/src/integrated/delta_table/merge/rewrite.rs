@@ -528,6 +528,7 @@ fn with_partition_columns(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::super::test::{
         append_ids, commit, fixture_table, live_ids, partitioned_fixture_table, tombstone_ids,

@@ -104,6 +104,7 @@ pub fn wrap_sql_result<T>(data: T) -> SqlResult<T> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{SUMMARY_UNKNOWN, SqlRuntimeError};
     use crate::SqlString;

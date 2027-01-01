@@ -42,6 +42,7 @@ macro_rules! hash_repr_struct {
 pub(crate) use hash_repr_struct;
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     //! Does a composite work out its faithfulness from its fields?
     //!

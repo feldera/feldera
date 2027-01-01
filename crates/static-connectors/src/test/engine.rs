@@ -1470,6 +1470,7 @@ fn indexed_relation() -> Relation {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::borrow::Cow;
     use std::collections::BTreeMap;

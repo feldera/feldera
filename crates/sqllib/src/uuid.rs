@@ -246,6 +246,7 @@ pub fn u128_to_uuid_(n: u128) -> Uuid {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::Uuid;
 

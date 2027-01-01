@@ -140,6 +140,7 @@ impl<'a, R: Rng> GeneratorContext<'a, R> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub mod tests {
     use super::*;
     use crate::{

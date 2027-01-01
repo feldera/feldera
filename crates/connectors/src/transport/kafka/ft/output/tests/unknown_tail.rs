@@ -3,8 +3,7 @@
 //! These tests use the Kafka test broker, because they delete records.
 
 use super::*;
-use crate::test::kafka::KafkaResources;
-use feldera_types::transport::kafka::default_redpanda_server;
+use crate::test::kafka::{INITIALIZATION_TIMEOUT, KafkaResources};
 use std::ops::Range;
 
 /// A sink on `topic` whose pipeline replays transactions through
@@ -17,7 +16,7 @@ fn sink(
     let config = serde_json::from_value(json!({
         "topic": topic,
         "bootstrap.servers": default_redpanda_server(),
-        "initialization_timeout": "30s",
+        "initialization_timeout": INITIALIZATION_TIMEOUT,
         "fault_tolerance": {
             "ignore_unknown_last_transaction": ignore_unknown_last_transaction,
         }
@@ -34,7 +33,7 @@ fn sink(
 /// partition, then deletes all of its records, as retention does. Returns the
 /// offset where the topic now starts and ends.
 fn write_then_delete(resources: &KafkaResources, topic: &str, transactions: Range<u64>) -> i64 {
-    let n_transactions = transactions.clone().count();
+    let written = transactions.clone().count();
     let (mut endpoint, _) = sink(topic, None, false);
     for transaction in transactions {
         endpoint
@@ -46,17 +45,12 @@ fn write_then_delete(resources: &KafkaResources, topic: &str, transactions: Rang
         endpoint.batch_end().unwrap();
     }
     drop(endpoint);
-    // A commit can return before the broker writes its commit marker, and
-    // until then the high watermark stops before the last transaction.
-    wait(|| committed(topic).len() == n_transactions, 30_000)
-        .unwrap_or_else(|_| panic!("{topic} does not have {n_transactions} committed records"));
+    // A commit can return before the broker writes its commit marker, which `committed` waits
+    // for. Until then, the high watermark stops before the last transaction.
+    assert_eq!(committed(topic, 1).len(), written);
     let (_, high) = resources.watermarks(topic, 1)[0].as_ref().copied().unwrap();
     resources.delete_records(topic, 0, high);
     high
-}
-
-fn committed(topic: &str) -> Vec<SpooledRecord> {
-    read_records(&default_redpanda_server(), topic, 1, "read_committed")
 }
 
 /// Writes one record in `transaction` and commits it.
@@ -86,11 +80,10 @@ fn a_replay_into_a_deleted_topic_is_fatal() {
         endpoint.push_buffer(b"second run 1")?;
         endpoint.batch_end()
     });
-    wait(
-        || callbacks.errors().iter().any(|(fatal, ..)| *fatal),
-        30_000,
-    )
-    .unwrap_or_else(|_| panic!("no fatal error: {:?}", callbacks.errors()));
+    wait("a fatal error", || {
+        callbacks.errors().iter().any(|(fatal, ..)| *fatal)
+    })
+    .unwrap_or_else(|timeout| panic!("{timeout}; got {:?}", callbacks.errors()));
     let errors = callbacks.errors();
     assert!(
         errors[0].2.contains("ignore_unknown_last_transaction"),
@@ -119,7 +112,7 @@ fn ignore_unknown_last_transaction_writes_the_replay() {
     write(&mut endpoint, 1);
     write(&mut endpoint, 2);
     assert_eq!(callbacks.errors(), Vec::new());
-    assert_eq!(committed(topic).len(), 2);
+    assert_eq!(committed(topic, 1).len(), 2);
 }
 
 /// Deleted records do not matter when the first transaction is not a replay:
@@ -137,7 +130,7 @@ fn a_new_transaction_after_deletion_is_written() {
         assert!(endpoint.tail_unknown);
         write(&mut endpoint, 3);
         assert_eq!(callbacks.errors(), Vec::new(), "{topic}");
-        assert_eq!(committed(topic).len(), 1, "{topic}");
+        assert_eq!(committed(topic, 1).len(), 1, "{topic}");
     }
 }
 
@@ -159,7 +152,7 @@ fn a_replay_into_an_intact_topic_skips_written_transactions() {
     write(&mut endpoint, 1);
     write(&mut endpoint, 2);
     assert_eq!(callbacks.errors(), Vec::new());
-    assert_eq!(committed(topic).len(), 3);
+    assert_eq!(committed(topic, 1).len(), 3);
 }
 
 /// Records deleted from one partition only: the other partition still gives
@@ -177,6 +170,8 @@ fn one_intact_partition_is_enough() {
         write(&mut endpoint, transaction);
     }
     drop(endpoint);
+    // This also waits for the last commit marker, after which the watermarks stay as they are.
+    assert_eq!(committed(topic, 2).len(), 4);
     let (_, high) = resources.watermarks(topic, 2)[0].as_ref().copied().unwrap();
     resources.delete_records(topic, 0, high);
     let before = resources
@@ -206,6 +201,7 @@ fn one_intact_partition_is_enough() {
 #[test]
 fn a_partition_with_only_aborted_data_is_not_unknown() {
     use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+    use rdkafka::util::Timeout;
 
     let topic = "ft_unknown_tail_aborted";
     let resources = KafkaResources::create_topics(&[(topic, 1)]);
@@ -214,7 +210,7 @@ fn a_partition_with_only_aborted_data_is_not_unknown() {
         .set("transactional.id", "ft_unknown_tail_aborted_producer")
         .create()
         .unwrap();
-    producer.init_transactions(Duration::from_secs(30)).unwrap();
+    producer.init_transactions(Timeout::Never).unwrap();
     producer.begin_transaction().unwrap();
     producer
         .send(
@@ -224,17 +220,22 @@ fn a_partition_with_only_aborted_data_is_not_unknown() {
         )
         .map_err(|(error, _)| error)
         .unwrap();
-    producer.flush(Duration::from_secs(30)).unwrap();
-    producer.abort_transaction(Duration::from_secs(30)).unwrap();
+    producer.flush(Timeout::Never).unwrap();
+    producer.abort_transaction(Timeout::Never).unwrap();
     drop(producer);
-    let (start, high) = resources.watermarks(topic, 1)[0].as_ref().copied().unwrap();
-    assert_eq!(start, 0);
-    assert!(high > 0);
+    // The broker can answer the abort before it writes the abort marker, and until then the
+    // watermark is 0.
+    let watermarks = || resources.watermarks(topic, 1)[0].as_ref().copied().unwrap();
+    wait("the broker to write the abort marker", || {
+        watermarks().1 > 0
+    })
+    .unwrap();
+    assert_eq!(watermarks().0, 0);
 
     let (mut endpoint, callbacks) = sink(topic, Some(2), false);
     assert!(!endpoint.tail_unknown);
     assert_eq!(endpoint.next_transaction, 0);
     write(&mut endpoint, 0);
     assert_eq!(callbacks.errors(), Vec::new());
-    assert_eq!(committed(topic).len(), 1);
+    assert_eq!(committed(topic, 1).len(), 1);
 }

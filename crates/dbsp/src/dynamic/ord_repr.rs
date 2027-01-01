@@ -277,6 +277,7 @@ ord_repr_for_tuples! {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::OrdRepr;
     use crate::{

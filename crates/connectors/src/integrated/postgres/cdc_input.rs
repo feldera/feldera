@@ -239,6 +239,17 @@ impl PostgresCdcInputReader {
     pub(super) fn state(&self) -> PipelineState {
         *self.sender.borrow()
     }
+
+    /// The writes of etl that had to wait for the end of a pause so far, before any of their rows
+    /// were queued.
+    pub(super) fn writes_held(&self) -> usize {
+        self.inner.writes_held.load(Ordering::Relaxed)
+    }
+
+    /// The buffers with rows of the initial copy that were queued so far.
+    pub(super) fn copied_buffers(&self) -> usize {
+        self.inner.copy.queued.load(Ordering::Relaxed)
+    }
 }
 
 impl PostgresCdcInputReader {
@@ -660,6 +671,9 @@ struct PostgresCdcInputInner {
     stopping: Arc<AtomicBool>,
     /// Results the stop could not answer; see [`ParkedResults`].
     parked: Arc<ParkedResults>,
+    /// See [`FelderaDestination::writes_held`].
+    #[cfg(any(test, feature = "testing"))]
+    writes_held: Arc<AtomicUsize>,
     /// Cancelled after a fatal error that the reader found, which stops the
     /// connector.  A state transition cannot undo it, unlike a termination
     /// sent through the pipeline state.
@@ -705,6 +719,8 @@ impl PostgresCdcInputInner {
             strict,
             stopping: Arc::new(AtomicBool::new(false)),
             parked: Arc::new(ParkedResults::default()),
+            #[cfg(any(test, feature = "testing"))]
+            writes_held: Arc::default(),
             failed: CancellationToken::new(),
         }
     }
@@ -958,6 +974,8 @@ impl PostgresCdcInputInner {
             consumer: self.consumer.clone(),
             stopping: Arc::clone(&self.stopping),
             parked: Arc::clone(&self.parked),
+            #[cfg(any(test, feature = "testing"))]
+            writes_held: Arc::clone(&self.writes_held),
         };
 
         let table_error_monitor = TableErrorMonitor {
@@ -1135,15 +1153,15 @@ impl PostgresCdcInputInner {
         &self,
         pipeline_wait: impl Future<Output = EtlResult<()>>,
     ) -> EtlResult<()> {
-        match tokio::time::timeout(ETL_STOP_GRACE, pipeline_wait).await {
+        let grace = etl_stop_grace(&self.config.publication);
+        match tokio::time::timeout(grace, pipeline_wait).await {
             Ok(result) => result,
             Err(_) => {
-                STOPPED_PAST_GRACE.lock().unwrap().insert(self.pipeline_id);
                 warn!(
-                    "postgres_cdc {}: etl did not stop within {ETL_STOP_GRACE:?}, so its \
+                    "postgres_cdc {}: etl did not stop within {:?}, so its \
                      replication connections are closed by force. PostgreSQL offers the changes \
                      they had not confirmed again on the next start",
-                    &self.endpoint_name
+                    &self.endpoint_name, grace
                 );
                 Ok(())
             }
@@ -1630,6 +1648,9 @@ struct FelderaDestination {
     /// Where a write that starts once the connector stops leaves its result;
     /// see [`ParkedResults`].
     parked: Arc<ParkedResults>,
+    /// The writes that had to wait in [`FelderaDestination::wait_unpaused`].
+    #[cfg(any(test, feature = "testing"))]
+    writes_held: Arc<AtomicUsize>,
 }
 
 /// What [`FelderaDestination::wait_unpaused`] lets a write do.
@@ -2160,7 +2181,15 @@ impl FelderaDestination {
             return Admission::Stopping;
         }
         let mut rx = self.pipeline_state_rx.clone();
-        match rx.wait_for(|state| state != &PipelineState::Paused).await {
+        let unpaused = rx.wait_for(|state| {
+            let is_paused = state == &PipelineState::Paused;
+            #[cfg(any(test, feature = "testing"))]
+            if is_paused {
+                self.writes_held.fetch_add(1, Ordering::Relaxed);
+            }
+            !is_paused
+        });
+        match unpaused.await {
             // A stop on a table error leaves the pipeline running, so the
             // flag is the authority, not the state.
             Ok(state) if *state == PipelineState::Running => {
@@ -3081,11 +3110,26 @@ struct CompletionWatcher {
 }
 
 /// How long a stop waits for the watcher to answer its durable writes.
-pub(crate) const WATCHER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const WATCHER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a stop waits for etl to close its replication connections on its
 /// own; see [`PostgresCdcInputInner::await_etl_stop`].
-pub(crate) const ETL_STOP_GRACE: Duration = Duration::from_secs(5);
+const ETL_STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// For testing purposes, replaces [`ETL_STOP_GRACE`] for the connectors that read a publication.
+#[cfg(any(test, feature = "testing"))]
+pub(super) static ETL_STOP_GRACES: Mutex<BTreeMap<String, Duration>> = Mutex::new(BTreeMap::new());
+
+#[cfg(any(test, feature = "testing"))]
+fn etl_stop_grace(publication: &str) -> Duration {
+    let graces = ETL_STOP_GRACES.lock().unwrap();
+    graces.get(publication).copied().unwrap_or(ETL_STOP_GRACE)
+}
+
+#[cfg(not(any(test, feature = "testing")))]
+fn etl_stop_grace(_publication: &str) -> Duration {
+    ETL_STOP_GRACE
+}
 
 /// How long the connector's runtime waits for the tasks it still hosts once
 /// the worker task has returned, before it drops them. Dropping them is what
@@ -3107,13 +3151,6 @@ fn block_on_then_shut_down<F: Future>(runtime: tokio::runtime::Runtime, future: 
         Err(payload) => std::panic::resume_unwind(payload),
     }
 }
-
-/// The etl pipelines, by [`pipeline_id`], whose stop ran past
-/// [`ETL_STOP_GRACE`] and closed etl's connections by force. Such a stop
-/// releases its slots late. A test of prompt release checks that its own
-/// pipelines are absent; keying by pipeline keeps the stragglers of other
-/// tests, whose wrapper threads outlive their bodies, out of its verdict.
-pub(crate) static STOPPED_PAST_GRACE: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
 /// Worker threads of the runtime a connector runs etl on. The most parallel
 /// work etl does for one connector is the initial copy, which reads
@@ -3244,6 +3281,7 @@ fn memory_backpressure_config_from(
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod tests {
     use super::{
         Admission, CopyBarrier, FelderaDestination, ParkedResults, count_snapshot_buffers,
@@ -3265,6 +3303,8 @@ pub mod tests {
         schema::{ColumnSchema, PgLsn, TableName, TableSchema, Type},
         store::TableState,
     };
+    #[cfg(test)]
+    use feldera_adapterlib::test::recv;
     use feldera_adapterlib::{
         format::{BufferSize, ParseError},
         test::{ConnectorTestEngine, InputOptions},
@@ -3280,6 +3320,7 @@ pub mod tests {
         serde_with_context::{DeserializeWithContext, SqlSerdeConfig},
         size::ConfigSize,
     };
+    use futures::FutureExt;
     use serde_json::json;
     #[cfg(test)]
     use std::str::FromStr;
@@ -4168,8 +4209,7 @@ pub mod tests {
     /// in for an etl worker stuck past the stop grace.
     ///
     /// The blocking task stays stuck until the test releases it, so a
-    /// regression hangs without end and the generous timeout below cannot
-    /// mistake a slow CI host for a hang.
+    /// regression hangs without end.
     #[test]
     fn a_panic_on_the_worker_task_still_shuts_the_runtime_down_in_time() {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -4200,9 +4240,7 @@ pub mod tests {
             let _ = done_tx.send(outcome.is_err());
         });
 
-        let panicked = done_rx
-            .recv_timeout(Duration::from_secs(30))
-            .expect("the wrapper thread hung on the runtime after a panic");
+        let panicked = recv("the end of the runtime after a panic", &done_rx);
         drop(release_tx);
         assert!(panicked, "the panic is resumed once the runtime is gone");
         thread.join().unwrap();
@@ -4429,6 +4467,7 @@ pub mod tests {
             consumer: Box::new(consumer),
             stopping: Arc::clone(stopping),
             parked: Arc::new(ParkedResults::default()),
+            writes_held: Arc::default(),
         }
     }
 
@@ -4454,8 +4493,8 @@ pub mod tests {
     ) {
         let copy = Arc::new(CopyBarrier::new());
         let destination = destination(engine, &copy);
-        destination.push_snapshot_buffer((None, Vec::new()), jiff::Timestamp::now());
-        destination.push_snapshot_buffer((None, Vec::new()), jiff::Timestamp::now());
+        destination.push_snapshot_buffer((None, Vec::new()), jiff::Timestamp::UNIX_EPOCH);
+        destination.push_snapshot_buffer((None, Vec::new()), jiff::Timestamp::UNIX_EPOCH);
 
         let flag = Arc::new(AtomicBool::new(false));
         assert!(
@@ -4506,10 +4545,10 @@ pub mod tests {
         let flag = Arc::new(AtomicBool::new(false));
         for id in 0..2 {
             let buffer = event_buffer(&destination, id);
-            destination.push_event_buffer(buffer, jiff::Timestamp::now(), None);
+            destination.push_event_buffer(buffer, jiff::Timestamp::UNIX_EPOCH, None);
         }
         let last = event_buffer(&destination, 2);
-        destination.push_event_buffer(last, jiff::Timestamp::now(), Some(terminal(&flag)));
+        destination.push_event_buffer(last, jiff::Timestamp::UNIX_EPOCH, Some(terminal(&flag)));
 
         for flush in 1..=2 {
             let (_, _, flushed) = destination.queue.flush_with_aux();
@@ -4543,7 +4582,7 @@ pub mod tests {
         let destination = destination_with(engine, &copy, MockInputConsumer::new(), true);
 
         let buffer = event_buffer(&destination, 0);
-        destination.push_event_buffer(buffer, jiff::Timestamp::now(), None);
+        destination.push_event_buffer(buffer, jiff::Timestamp::UNIX_EPOCH, None);
 
         // The handler's flush.
         let (_, _, flushed) = destination.queue.flush_with_aux();
@@ -4554,7 +4593,7 @@ pub mod tests {
         // row of it.
         let flag = Arc::new(AtomicBool::new(false));
         let buffer = event_buffer(&destination, 1);
-        destination.push_event_buffer(buffer, jiff::Timestamp::now(), Some(terminal(&flag)));
+        destination.push_event_buffer(buffer, jiff::Timestamp::UNIX_EPOCH, Some(terminal(&flag)));
 
         // The handler's answers, drawn from what its own flush returned.
         assert!(
@@ -4568,6 +4607,20 @@ pub mod tests {
         assert_eq!(acks.len(), 1, "the flush that takes its rows answers it");
         acks.pop().unwrap()();
         assert!(answered(&flag));
+    }
+
+    /// A pause holds a write until the pipeline runs again.
+    #[engine_test]
+    pub fn a_pause_holds_a_write(engine: &dyn ConnectorTestEngine) {
+        let (state, pipeline_state_rx) = channel(PipelineState::Paused);
+        let destination = FelderaDestination {
+            pipeline_state_rx,
+            ..destination(engine, &Arc::new(CopyBarrier::new()))
+        };
+        let mut admission = std::pin::pin!(destination.wait_unpaused());
+        assert_eq!(admission.as_mut().now_or_never(), None);
+        state.send(PipelineState::Running).unwrap();
+        assert_eq!(admission.now_or_never(), Some(Admission::Admit));
     }
 
     #[engine_test]
@@ -4855,7 +4908,7 @@ pub mod tests {
         );
 
         let buffer = event_buffer(&destination, 0);
-        destination.push_snapshot_buffer(buffer, jiff::Timestamp::now());
+        destination.push_snapshot_buffer(buffer, jiff::Timestamp::UNIX_EPOCH);
 
         // The reader flushes the buffer, and the barrier counts it, which is
         // what lets a terminal barrier be answered afterwards.
@@ -4987,7 +5040,7 @@ pub mod tests {
             errored(
                 "connection refused",
                 TableRetryPolicy::TimedRetry {
-                    next_retry: Utc::now(),
+                    next_retry: DateTime::UNIX_EPOCH,
                 },
             )
         };
@@ -5067,7 +5120,7 @@ pub mod tests {
         let timed = errored(
             "connection refused",
             TableRetryPolicy::TimedRetry {
-                next_retry: Utc::now(),
+                next_retry: DateTime::UNIX_EPOCH,
             },
         );
         assert_eq!(

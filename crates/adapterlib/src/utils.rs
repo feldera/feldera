@@ -35,6 +35,7 @@ pub fn truncate_with_ellipsis(s: &str, budget: usize) -> Cow<'_, str> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::truncate_ellipse;
 

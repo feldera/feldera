@@ -257,8 +257,6 @@ describe('CommitProgressIndicator.svelte', () => {
   })
 
   describe('screenshots', () => {
-    // The browser is slow while the other test files run. Thus, the screenshot can take longer.
-    const screenshotOptions = { timeout: 15_000 }
     // Makes each screenshot stable:
     // - A desktop viewport shows the label and the bar of each row side by side.
     // - The theme is the one of `src/app.html`.
@@ -304,17 +302,13 @@ describe('CommitProgressIndicator.svelte', () => {
     it('shows an idle transaction row', async () => {
       const { container } = await renderTile(makeMetrics({}))
       await settleBars()
-      await expect
-        .element(row(container, 0))
-        .toMatchScreenshot('transaction-idle', screenshotOptions)
+      await expect.element(row(container, 0)).toMatchScreenshot('transaction-idle')
     })
 
     it('shows a running transaction without the commit bar', async () => {
       const { container } = await renderTile(running(7))
       await settleBars()
-      await expect
-        .element(row(container, 0))
-        .toMatchScreenshot('transaction-running', screenshotOptions)
+      await expect.element(row(container, 0)).toMatchScreenshot('transaction-running')
     })
 
     it('shows the commit bar of a long commit', async () => {
@@ -323,9 +317,7 @@ describe('CommitProgressIndicator.svelte', () => {
       await rerender({ metrics: committing(7, flushing(7, 2, 11)) })
       await expect.element(commitBar()).toBeInTheDocument()
       await settleBars()
-      await expect
-        .element(row(container, 0))
-        .toMatchScreenshot('transaction-long-commit', screenshotOptions)
+      await expect.element(row(container, 0)).toMatchScreenshot('transaction-long-commit')
     })
 
     it('shows the bar of a bootstrap', async () => {
@@ -336,9 +328,7 @@ describe('CommitProgressIndicator.svelte', () => {
         })
       )
       await settleBars()
-      await expect
-        .element(row(container, 1))
-        .toMatchScreenshot('bootstrap-backfilling', screenshotOptions)
+      await expect.element(row(container, 1)).toMatchScreenshot('bootstrap-backfilling')
     })
 
     it('shows the bar of a bootstrap without counts while synchronizing', async () => {
@@ -346,9 +336,7 @@ describe('CommitProgressIndicator.svelte', () => {
         makeMetrics({ concurrent_bootstrap_phase: 'Synchronizing' })
       )
       await settleBars()
-      await expect
-        .element(row(container, 1))
-        .toMatchScreenshot('bootstrap-synchronizing', screenshotOptions)
+      await expect.element(row(container, 1)).toMatchScreenshot('bootstrap-synchronizing')
     })
 
     it('shows the commit bar and the bootstrap bar side by side', async () => {
@@ -373,7 +361,7 @@ describe('CommitProgressIndicator.svelte', () => {
       // Both rows use the same test ID for their bars.
       await expect.poll(() => commitBar().elements()).toHaveLength(2)
       await settleBars()
-      await expect.element(tile(container)).toMatchScreenshot('both-bars', screenshotOptions)
+      await expect.element(tile(container)).toMatchScreenshot('both-bars')
     })
   })
 

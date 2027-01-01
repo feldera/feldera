@@ -1160,6 +1160,7 @@ impl syn::parse::Parse for TupleDef {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use quote::quote;

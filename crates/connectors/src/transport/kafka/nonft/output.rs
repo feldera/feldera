@@ -53,7 +53,6 @@ const DELIVERY_WAIT_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Pending deliveries include the record currently waiting for queue space.
 /// IDs preserve enqueue order even when acknowledgements arrive out of order.
-#[derive(Default)]
 struct DeliveryState {
     next_id: usize,
     pending: BTreeMap<usize, Instant>,
@@ -62,6 +61,26 @@ struct DeliveryState {
     /// Set after a fatal error.  The sink then sends nothing more.
     fatal_error: Option<String>,
     unhealthy: bool,
+    /// [`DELIVERY_STALL_TIMEOUT`], which a test changes.
+    stall_timeout: Duration,
+    /// How often `batch_end` started to wait for a delivery.
+    #[cfg(test)]
+    n_batch_end_waits: usize,
+}
+
+impl Default for DeliveryState {
+    fn default() -> Self {
+        Self {
+            next_id: 0,
+            pending: BTreeMap::new(),
+            last_delivery: None,
+            fatal_error: None,
+            unhealthy: false,
+            stall_timeout: DELIVERY_STALL_TIMEOUT,
+            #[cfg(test)]
+            n_batch_end_waits: 0,
+        }
+    }
 }
 
 /// Producer context object used to handle async delivery notifications from
@@ -121,7 +140,7 @@ impl KafkaOutputContext {
         id
     }
 
-    fn complete_delivery(&self, id: usize, error: Option<&KafkaError>) {
+    fn complete_delivery(&self, id: usize, error: Option<&KafkaError>, now: Instant) {
         let mut state = self.delivery_state.lock().unwrap();
         state.pending.remove(&id);
         self.delivery_done.notify_all();
@@ -130,7 +149,7 @@ impl KafkaOutputContext {
                 self.metrics
                     .delivered_messages
                     .fetch_add(1, Ordering::Relaxed);
-                state.last_delivery = Some(Instant::now());
+                state.last_delivery = Some(now);
             }
             Some(error)
                 if matches!(
@@ -166,11 +185,11 @@ impl KafkaOutputContext {
                 }
             }
         }
-        self.update_health(&mut state, Instant::now());
+        self.update_health(&mut state, now);
     }
 
-    fn check_health(&self) {
-        self.update_health(&mut self.delivery_state.lock().unwrap(), Instant::now());
+    fn check_health(&self, now: Instant) {
+        self.update_health(&mut self.delivery_state.lock().unwrap(), now);
     }
 
     /// Reports the sink unhealthy while its deliveries stall, and healthy
@@ -184,14 +203,15 @@ impl KafkaOutputContext {
             // The sink has stopped, so its health no longer changes.
             return;
         }
+        let stall_timeout = state.stall_timeout;
         let progressing = state
             .last_delivery
-            .is_some_and(|last| now.duration_since(last) < DELIVERY_STALL_TIMEOUT);
+            .is_some_and(|last| now.duration_since(last) < stall_timeout);
         let overdue = state.pending.first_key_value().and_then(|(_, started)| {
             let age = now.duration_since(*started);
-            (age >= DELIVERY_STALL_TIMEOUT && !progressing).then(|| {
+            (age >= stall_timeout && !progressing).then(|| {
                 format!(
-                    "output queued for topic '{}' has waited {age:.0?} for delivery and no delivery completed in the last {DELIVERY_STALL_TIMEOUT:?}; check broker availability",
+                    "output queued for topic '{}' has waited {age:.0?} for delivery and no delivery completed in the last {stall_timeout:?}; check broker availability",
                     self.topic
                 )
             })
@@ -286,6 +306,7 @@ impl ProducerContext for KafkaOutputContext {
         self.complete_delivery(
             delivery_opaque,
             delivery_result.as_ref().err().map(|(error, _)| error),
+            Instant::now(),
         );
     }
 }
@@ -378,7 +399,7 @@ impl KafkaOutputEndpoint {
                     _ = stopping.cancelled() => break,
                     _ = interval.tick() => {
                         let Some(context) = context.upgrade() else { break };
-                        context.check_health();
+                        context.check_health(Instant::now());
                     }
                 }
             }
@@ -396,6 +417,13 @@ impl KafkaOutputEndpoint {
 }
 
 impl KafkaOutputEndpoint {
+    /// Makes the sink report a stall after `stall_timeout`.
+    #[cfg(test)]
+    pub(super) fn set_stall_timeout(&self, stall_timeout: Duration) {
+        let mut state = self.kafka_producer.context().delivery_state.lock().unwrap();
+        state.stall_timeout = stall_timeout;
+    }
+
     /// Enqueues `record`, waiting out a full producer queue, and reports the
     /// wait to the metrics and the health status.
     fn send<T1, T2>(&self, record: BaseRecord<T1, T2, ()>) -> AnyResult<()>
@@ -549,6 +577,10 @@ impl OutputEndpoint for KafkaOutputEndpoint {
                     &context.redactor,
                 )));
             }
+            #[cfg(test)]
+            {
+                state.n_batch_end_waits += 1;
+            }
             state = context
                 .delivery_done
                 .wait_timeout(state, DELIVERY_WAIT_INTERVAL)
@@ -572,6 +604,7 @@ impl OutputEndpoint for KafkaOutputEndpoint {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::super::test::{RecordingCallbacks, endpoint};
     use super::*;
@@ -579,6 +612,7 @@ mod tests {
     use feldera_types::adapter_stats::ConnectorHealthStatus;
     use rdkafka::mocking::MockCluster;
     use serde_json::json;
+    use std::thread::{JoinHandle, spawn};
 
     fn context() -> (KafkaOutputContext, Arc<RecordingCallbacks>) {
         let config = serde_json::from_value(serde_json::json!({"topic": "test"})).unwrap();
@@ -588,40 +622,61 @@ mod tests {
         (context, callbacks)
     }
 
+    /// Starts a delivery, and returns its ID and when it started.
+    fn start_delivery(context: &KafkaOutputContext) -> (usize, Instant) {
+        let id = context.start_delivery();
+        (id, context.delivery_state.lock().unwrap().pending[&id])
+    }
+
+    /// A thread that runs `batch_end`.
+    type BatchEnd = JoinHandle<(AnyResult<()>, KafkaOutputEndpoint)>;
+
+    /// Runs `batch_end` in a thread, and returns the thread once `batch_end` waits for a
+    /// delivery.
+    fn waiting_batch_end(mut endpoint: KafkaOutputEndpoint) -> BatchEnd {
+        let context = endpoint.kafka_producer.context().clone();
+        let batch = spawn(move || (endpoint.batch_end(), endpoint));
+        wait("`batch_end` to wait", || {
+            context.delivery_state.lock().unwrap().n_batch_end_waits > 0 || batch.is_finished()
+        })
+        .unwrap();
+        assert!(!batch.is_finished(), "batch ended before delivery");
+        batch
+    }
+
+    fn finish(batch: BatchEnd) -> (AnyResult<()>, KafkaOutputEndpoint) {
+        wait("`batch_end` to return", || batch.is_finished()).unwrap();
+        batch.join().unwrap()
+    }
+
     /// An old pending message makes the sink unhealthy only while deliveries
     /// have stopped: a slow broker that keeps acknowledging is not a stall.
     #[test]
     fn a_stall_is_an_old_pending_message_without_recent_deliveries() {
         let (context, callbacks) = context();
-        let old = context.start_delivery();
-        context
-            .delivery_state
-            .lock()
-            .unwrap()
-            .pending
-            .insert(old, Instant::now() - DELIVERY_STALL_TIMEOUT);
+        let (old, start) = start_delivery(&context);
         let recent = context.start_delivery();
-        context.check_health();
+        let old_is_overdue = start + DELIVERY_STALL_TIMEOUT;
+        context.check_health(old_is_overdue);
         assert!(matches!(
             callbacks.health_status(),
             Some(ConnectorHealthStatus::Unhealthy)
         ));
         // Different partitions can acknowledge out of enqueue order: a
         // delivery is progress, even with the old message still pending.
-        context.complete_delivery(recent, None);
+        context.complete_delivery(recent, None, old_is_overdue);
         assert!(matches!(
             callbacks.health_status(),
             Some(ConnectorHealthStatus::Healthy)
         ));
         // Deliveries stop again while the old message still waits.
-        context.delivery_state.lock().unwrap().last_delivery =
-            Some(Instant::now() - DELIVERY_STALL_TIMEOUT);
-        context.check_health();
+        let deliveries_stopped = old_is_overdue + DELIVERY_STALL_TIMEOUT;
+        context.check_health(deliveries_stopped);
         assert!(matches!(
             callbacks.health_status(),
             Some(ConnectorHealthStatus::Unhealthy)
         ));
-        context.complete_delivery(old, None);
+        context.complete_delivery(old, None, deliveries_stopped);
         assert!(matches!(
             callbacks.health_status(),
             Some(ConnectorHealthStatus::Healthy)
@@ -652,10 +707,11 @@ mod tests {
     #[test]
     fn a_purge_at_shutdown_is_counted_but_not_reported() {
         let (context, callbacks) = context();
-        let id = context.start_delivery();
+        let (id, start) = start_delivery(&context);
         context.complete_delivery(
             id,
             Some(&KafkaError::MessageProduction(RDKafkaErrorCode::PurgeQueue)),
+            start,
         );
         assert_eq!(context.metrics.delivery_errors.load(Ordering::Relaxed), 1);
         assert!(callbacks.errors().is_empty(), "{:?}", callbacks.errors());
@@ -671,6 +727,8 @@ mod tests {
         let cluster = MockCluster::new(1).unwrap();
         cluster.create_topic("test_topic", 1, 1).unwrap();
         let (mut endpoint, callbacks) = endpoint(&cluster, json!({}));
+        // A slow delivery is not a stall here.
+        endpoint.set_stall_timeout(Duration::MAX);
         let error = endpoint
             .push_buffer(&vec![b'x'; DEFAULT_MAX_MESSAGE_SIZE + 1])
             .unwrap_err();
@@ -738,14 +796,10 @@ mod tests {
         let (mut endpoint, callbacks) = endpoint(&cluster, json!({}));
         cluster.broker_down(1).unwrap();
         endpoint.push_buffer(b"record").unwrap();
-        let batch = std::thread::spawn(move || {
-            endpoint.batch_end().unwrap();
-            endpoint
-        });
-        std::thread::sleep(Duration::from_secs(1));
-        assert!(!batch.is_finished(), "batch ended before delivery");
+        let batch = waiting_batch_end(endpoint);
         cluster.broker_up(1).unwrap();
-        let _endpoint = batch.join().unwrap();
+        let (result, _endpoint) = finish(batch);
+        result.unwrap();
         assert_eq!(
             callbacks.metric("kafka_output_delivered_messages_total"),
             1.0
@@ -788,11 +842,10 @@ mod tests {
         cluster.broker_down(1).unwrap();
         endpoint.push_buffer(b"record").unwrap();
         let shutdown = endpoint.shutdown.clone();
-        let batch = std::thread::spawn(move || endpoint.batch_end());
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(!batch.is_finished(), "batch ended before delivery");
+        let batch = waiting_batch_end(endpoint);
         shutdown.cancel();
-        assert!(batch.join().unwrap().is_err());
+        let (result, _endpoint) = finish(batch);
+        assert!(result.is_err());
     }
 
     /// A record that times out before delivery is lost, so the sink reports
@@ -828,8 +881,10 @@ mod tests {
         endpoint.push_buffer(b"also expires").unwrap();
         // Wait for the reports and not for the metric: the producer thread
         // counts a failed delivery before it reports it.
-        wait(|| callbacks.errors().len() == 2, 15_000)
-            .expect("the explicit timeout must still apply");
+        wait("both deliveries to expire at the explicit timeout", || {
+            callbacks.errors().len() == 2
+        })
+        .unwrap();
         let errors = callbacks.errors();
         assert!(
             errors
@@ -840,40 +895,26 @@ mod tests {
         assert_eq!(callbacks.metric("kafka_output_delivery_errors_total"), 2.0);
         assert_no_loss_in_health(&callbacks);
         cluster.broker_up(1).unwrap();
-        // Use this producer's connection and metadata: probing with another
-        // client does not ensure this producer has reconnected before its short
-        // delivery deadline starts.
-        endpoint
-            .kafka_producer
-            .client()
-            .fetch_metadata(Some("test_topic"), Duration::from_secs(10))
-            .unwrap();
-        // The reconnect can still outlast the 1 s deadline; retry until one
-        // record is delivered.
-        wait(
-            || {
-                let errors = callbacks.metric("kafka_output_delivery_errors_total");
-                endpoint.push_buffer(b"recovered").unwrap();
-                wait(
-                    || {
-                        callbacks.metric("kafka_output_delivered_messages_total") > 0.0
-                            || callbacks.metric("kafka_output_delivery_errors_total") > errors
-                    },
-                    15_000,
-                )
-                .unwrap();
+        // The reconnect can outlast the 1 s deadline of a record, so send
+        // records until one is delivered.
+        wait("a record to be delivered after the broker is back", || {
+            let errors = callbacks.metric("kafka_output_delivery_errors_total");
+            endpoint.push_buffer(b"recovered").unwrap();
+            wait("the record to be delivered or to fail", || {
                 callbacks.metric("kafka_output_delivered_messages_total") > 0.0
-            },
-            90_000,
-        )
-        .expect("a record must be delivered after the broker is back");
+                    || callbacks.metric("kafka_output_delivery_errors_total") > errors
+            })
+            .unwrap();
+            callbacks.metric("kafka_output_delivered_messages_total") > 0.0
+        })
+        .unwrap();
+        // The producer thread counts a delivery before it reports the health.
+        wait("a delivery to restore the health", || {
+            callbacks
+                .health_status()
+                .is_none_or(|status| matches!(status, ConnectorHealthStatus::Healthy))
+        })
+        .unwrap();
         assert_no_loss_in_health(&callbacks);
-        let health = callbacks.health_history();
-        assert!(
-            health
-                .last()
-                .is_none_or(|health| matches!(health.status, ConnectorHealthStatus::Healthy)),
-            "{health:?}"
-        );
     }
 }

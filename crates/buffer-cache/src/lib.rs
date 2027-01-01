@@ -93,4 +93,5 @@ pub trait BufferCache<K, V>: Any + Send + Sync {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests;

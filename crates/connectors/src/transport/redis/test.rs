@@ -23,7 +23,7 @@ pub fn relation() -> Relation {
     relations::every_type("redis")
 }
 
-/// The view of [`redis_output_fail`], with the columns of [`relations::basic`].
+/// The view of [`redis_output_tls`], with the columns of [`relations::basic`].
 pub fn basic_relation() -> Relation {
     relations::basic("redis_basic")
 }
@@ -60,6 +60,7 @@ fn record() -> Value {
     })
 }
 
+/// An inserted row appears in Redis under its key, and its deletion removes it.
 #[engine_test(services(Redis))]
 pub fn redis_output(engine: &dyn PipelineTestEngine) {
     let temp_input_file1 = NamedTempFile::new().unwrap();
@@ -180,166 +181,80 @@ pub fn redis_output(engine: &dyn PipelineTestEngine) {
     }))
     .unwrap();
 
-    let (err_sender, err_receiver) = crossbeam::channel::unbounded();
+    let key = format!("{}:{}", serialized["struct1"], serialized["decimal_10_3"]);
+    let client = redis::Client::open(redis_url()).unwrap();
+    let mut conn = client.get_connection().unwrap();
+    let _: () = conn.del(&key).unwrap();
 
+    let (err_sender, err_receiver) = crossbeam::channel::unbounded();
     let controller = engine
         .controller(
             &TestCircuit::identity(relation()),
             &config,
-            Box::new(move |e, _| {
-                let msg = format!("redis_output_test: error: {e}");
-                println!("{msg}");
-                err_sender.send(msg).unwrap()
-            }),
+            Box::new(move |e, _| err_sender.send(e.to_string()).unwrap()),
         )
         .unwrap();
+    let wait_for_key = |conn: &mut redis::Connection, is_present: bool| {
+        wait("the Redis entry to update", || {
+            conn.exists::<_, bool>(&key).unwrap() == is_present || !err_receiver.is_empty()
+        })
+        .unwrap();
+        assert_eq!(
+            err_receiver.try_iter().collect::<Vec<_>>(),
+            Vec::<String>::new()
+        );
+    };
 
     controller.start();
     controller.start_input_endpoint("file1").unwrap();
-
-    wait(
-        || {
-            controller.status().num_total_processed_records()
-                == insert_records.as_array().unwrap().len() as u64
-                || !err_receiver.is_empty()
-        },
-        1_000,
-    )
-    .expect("timeout");
-
-    let client = redis::Client::open(redis_url()).unwrap();
-    let mut conn = client.get_connection().unwrap();
-
-    wait(
-        || {
-            let keys = conn.keys::<_, HashSet<String>>("*").unwrap();
-            insert_records.as_array().unwrap().iter().all(|v| {
-                let key = format!("{}:{}", v["insert"]["struct1"], v["insert"]["decimal_10_3"]);
-                keys.contains(&key)
-            })
-        },
-        5_000,
-    )
-    .expect("timeout while waiting for redis entry to update");
-
-    for record in insert_records.as_array().unwrap() {
-        let key = format!(
-            "{}:{}",
-            record["insert"]["struct1"], record["insert"]["decimal_10_3"]
-        );
-        let s: String = conn.get(&key).expect("error reading from redis");
-        assert_eq!(
-            record["insert"],
-            serde_json::from_str::<serde_json::Value>(&s).unwrap()
-        );
-    }
+    wait_for_key(&mut conn, true);
+    let value: String = conn.get(&key).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&value).unwrap(), serialized);
 
     // The connector writes the update as a `SET` of the key. A `DEL` of the
     // key after the `SET` would leave the key missing.
     controller.start_input_endpoint("update").unwrap();
-
-    let key = format!("{}:{}", updated["struct1"], updated["decimal_10_3"]);
-    wait(
-        || {
-            let value: Option<String> = conn.get(&key).unwrap();
-            value.is_some_and(|s| serde_json::from_str::<Value>(&s).unwrap() == updated)
-                || !err_receiver.is_empty()
-        },
-        5_000,
-    )
-    .expect("timeout while waiting for redis entry to update");
+    wait("the Redis entry to update", || {
+        let value: Option<String> = conn.get(&key).unwrap();
+        value.is_some_and(|s| serde_json::from_str::<Value>(&s).unwrap() == updated)
+            || !err_receiver.is_empty()
+    })
+    .unwrap();
     assert!(err_receiver.is_empty(), "{:?}", err_receiver.try_recv());
 
     controller.start_input_endpoint("file2").unwrap();
-
-    wait(
-        || {
-            let keys = conn.keys::<_, HashSet<String>>("*").unwrap();
-            delete_records.as_array().unwrap().iter().all(|v| {
-                let key = format!("{}:{}", v["delete"]["struct1"], v["delete"]["decimal_10_3"]);
-                !keys.contains(&key)
-            })
-        },
-        5_000,
-    )
-    .expect("timeout while waiting for redis entry to update");
+    wait_for_key(&mut conn, false);
 
     controller.stop().unwrap();
 }
 
-#[engine_test(services(Redis))]
-pub fn redis_output_fail(engine: &dyn PipelineTestEngine) {
-    let temp_input_file1 = NamedTempFile::new().unwrap();
+/// The CSV format, which writes no key, refuses to feed Redis.
+#[test]
+fn csv_format_is_refused() {
+    // Only `cargo test` builds this case, so module imports would be unused elsewhere.
+    use crate::{format::get_output_format, test::MockOutputConsumer};
 
-    let val = json!({
-        "id": 1,
-        "b": false,
-        "i": null,
-        "s": "test"
-    });
-
-    temp_input_file1
-        .as_file()
-        .write_all(&serde_json::to_vec(&val).unwrap())
-        .unwrap();
-
-    let config = serde_json::from_value(json!({
-        "name": "test",
-        "workers": 4,
-        "inputs": {
-            "file1": {
-                "stream": "test_input1",
-                "transport": {
-                    "name": "file_input",
-                    "config": {
-                        "path": temp_input_file1.path()
-                    }
-                },
-                "format": {
-                    "name": "json",
-                    "config": {
-                        "update_format": "raw",
-                        "array": false
-                    }
-                }
-            }
+    let connector = serde_json::from_value(json!({
+        "transport": {
+            "name": "redis_output",
+            "config": { "connection_string": "redis://localhost:6379/0" }
         },
-        "outputs": {
-            "test_output1": {
-                "stream": "test_output1",
-                "transport": {
-                    "name": "redis_output",
-                    "config": {
-                        "connection_string": redis_url(),
-                        "key_separator": ":"
-                    }
-                },
-                "format": {
-                    "name": "csv",
-                    "config": {
-                        "key_fields": [
-                            "s",
-                            "id"
-                        ]
-                    }
-                }
-            }
-        }
+        "format": { "name": "csv" }
     }))
     .unwrap();
-
-    let Err(err) = engine.controller(
-        &TestCircuit::identity(basic_relation()),
-        &config,
-        Box::new(move |e, _| {
-            let msg = format!("redis_output_test: error: {e}");
-            println!("{msg}");
-        }),
-    ) else {
-        panic!("redis connector with csv format did not panic as expected");
-    };
-
-    assert!(err.to_string().contains("not yet supported"));
+    let error = get_output_format("csv")
+        .unwrap()
+        .new_encoder(
+            "test_output1",
+            &connector,
+            &None,
+            &basic_relation(),
+            Box::new(MockOutputConsumer::new()),
+            false,
+        )
+        .err()
+        .expect("the CSV format must refuse a Redis output");
+    assert!(error.to_string().contains("not yet supported"), "{error}");
 }
 
 /// Writes rows to Redis through a TLS server that requires a client
@@ -415,14 +330,11 @@ pub fn redis_output_tls(engine: &dyn PipelineTestEngine) {
         .unwrap();
     controller.start();
 
-    wait(
-        || {
-            let present: HashSet<String> = conn.keys("redis-tls:*").unwrap();
-            keys.iter().all(|key| present.contains(key)) || !err_receiver.is_empty()
-        },
-        10_000,
-    )
-    .expect("timeout while waiting for the rows in Redis");
+    wait("the rows in Redis", || {
+        let present: HashSet<String> = conn.keys("redis-tls:*").unwrap();
+        keys.iter().all(|key| present.contains(key)) || !err_receiver.is_empty()
+    })
+    .unwrap();
     assert_eq!(
         err_receiver.try_iter().collect::<Vec<_>>(),
         Vec::<String>::new()

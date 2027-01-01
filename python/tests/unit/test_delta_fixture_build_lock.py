@@ -1,296 +1,238 @@
-"""Concurrent builders of one cached Delta fixture must not collide.
+"""Delta Spark fixtures (``tests/delta_spark.py``): one build for all processes that
+need it, one Spark run at a time, and a cache that never hands out half a table.
 
-``ensure_delta_spark_fixture`` caches at a path shared by every test needing
-that fixture, so xdist workers reach it at once. The build is not idempotent
-(data file and physical column names are fresh per build), so two builders
-placing a tree at once leave a log describing files the tree does not have.
-
-The builder subprocess is stubbed: this covers the locking, not PySpark.
+A build is not idempotent (data file and physical column names are fresh per build),
+so two builders placing a tree at once leave a log describing files the tree does not
+have. No test here runs Spark: a fake writes the tables.
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import multiprocessing
-import os
 import pathlib
 import shutil
 import subprocess
 import sys
-import time
 import uuid
+from types import ModuleType
 
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 
-from tests.utils import (  # noqa: E402
-    BUILD_POINTER,
-    LOCAL_FIXTURE_ROOT,
-    DeltaTestLocation,
-)
+from tests import delta_spark, utils  # noqa: E402
+from tests.delta_spark import DeltaSparkFixture  # noqa: E402
+from tests.utils import BUILD_POINTER, DeltaTestLocation  # noqa: E402
+from tests.wait import wait_for_condition  # noqa: E402
 
 # Any existing file: the builder run is stubbed, only its bytes are hashed.
 _STUB_BUILDER = __file__
 
-# Wide enough that an unlocked second builder lands inside the first's window.
-_BUILD_SECONDS = 1.0
-_BUILDERS = 2
+pytestmark = pytest.mark.skipif(
+    shutil.which("uv") is None, reason="the fixtures need `uv` on PATH"
+)
 
 
-def _write_fake_delta_tree(staging: pathlib.Path, seed: int) -> None:
-    """Write a minimal Delta tree whose data file name is unique to ``seed``.
+@pytest.fixture(name="cache_root", autouse=True)
+def cache_root_fixture(monkeypatch, tmp_path) -> pathlib.Path:
+    """Gives each test a cache of its own on the local backend. The S3 branch wants
+    MinIO credentials."""
+    monkeypatch.delenv("CI", raising=False)
+    for module in (utils, delta_spark):
+        monkeypatch.setattr(module, "LOCAL_FIXTURE_ROOT", tmp_path)
+    return tmp_path
 
-    The log names a data file only this build produced, which is what makes a
-    concurrent build destructive.
-    """
-    log_dir = staging / "_delta_log"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    data_file = f"part-00000-{seed}.parquet"
-    (staging / data_file).write_text(str(seed), encoding="utf-8")
+
+def _write_fake_delta_tree(tree: pathlib.Path, build: str) -> None:
+    """Write a minimal Delta tree whose log names a data file of this ``build`` only,
+    which is what makes a concurrent build destructive."""
+    log_dir = tree / "_delta_log"
+    log_dir.mkdir(parents=True)
+    data_file = f"part-00000-{build}.parquet"
+    (tree / data_file).write_text(build, encoding="utf-8")
     (log_dir / "00000000000000000000.json").write_text(
         json.dumps({"add": {"path": data_file}}), encoding="utf-8"
     )
 
 
-def _build_fixture(subpath: str, build_log: str, barrier) -> None:
-    """Child process: build the fixture once, recording that it did.
+def _fake_run(command, *, timeout_s) -> str:
+    """Stands in for ``_run_in_group``: writes the trees of a run of the builders."""
+    if "run_builders.py" in command[-2]:
+        for _script, tree, *_args in json.loads(command[-1]):
+            _write_fake_delta_tree(pathlib.Path(tree), uuid.uuid4().hex)
+    return ""
 
-    Spawned, so the ``flock`` is crossed by real processes as xdist does it.
+
+def _is_build(command) -> bool:
+    return "run_builders.py" in command[-2]
+
+
+def _build_with_a_rival(root, subpath, barrier, rival_arrived, num_running, builds):
+    """Child process: build a fixture while another process builds one.
+
+    Spawned, so the ``flock`` is crossed by real processes as xdist does it. The fake
+    Spark holds its run open until the rival either blocks on a lock or is running, too.
     """
-    # Drive the local backend; the S3 branch wants MinIO credentials.
-    os.environ.pop("CI", None)
+    real_flock = fcntl.flock
 
-    from tests import utils
+    def flock(handle, operation):
+        if operation == fcntl.LOCK_EX:
+            try:
+                return real_flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                rival_arrived.set()
+        return real_flock(handle, operation)
 
-    def fake_builder_run(cmd, **kwargs):
-        staging = pathlib.Path(cmd[-1])
-        time.sleep(_BUILD_SECONDS)
-        _write_fake_delta_tree(staging, seed=os.getpid())
-        with open(build_log, "a", encoding="utf-8") as handle:
-            handle.write(f"{os.getpid()}\n")
-        return subprocess.CompletedProcess(cmd, 0)
+    def fake_run(command, *, timeout_s):
+        if not _is_build(command):
+            return ""
+        with num_running.get_lock():
+            num_running.value += 1
+            is_overlapping = num_running.value > 1
+        if is_overlapping:
+            rival_arrived.set()
+        rival_arrived.wait()
+        output = _fake_run(command, timeout_s=timeout_s)
+        builds.put(is_overlapping)
+        with num_running.get_lock():
+            num_running.value -= 1
+        return output
 
-    utils._run_spark_subprocess = fake_builder_run
-
-    loc = utils.DeltaTestLocation.create("fixture_lock_test", stable_subpath=subpath)
+    utils.LOCAL_FIXTURE_ROOT = delta_spark.LOCAL_FIXTURE_ROOT = root
+    delta_spark.fcntl.flock = flock
+    delta_spark._run_in_group = fake_run
     barrier.wait()
-    utils.ensure_delta_spark_fixture(loc, _STUB_BUILDER)
+    DeltaSparkFixture(subpath, _STUB_BUILDER).location("snapshot")
 
 
-def _build_distinct_fixture(subpath: str, run_log: str, barrier) -> None:
-    """Child process: build its own fixture, logging when Spark ran."""
-    os.environ.pop("CI", None)
-
-    from tests import utils
-
-    def fake_builder_run(cmd, **kwargs):
-        start = time.monotonic()
-        time.sleep(_BUILD_SECONDS)
-        _write_fake_delta_tree(pathlib.Path(cmd[-1]), seed=os.getpid())
-        with open(run_log, "a", encoding="utf-8") as handle:
-            handle.write(f"{start} {time.monotonic()}\n")
-        return subprocess.CompletedProcess(cmd, 0)
-
-    utils._run_spark_subprocess = fake_builder_run
-
-    loc = utils.DeltaTestLocation.create("fixture_lock_test", stable_subpath=subpath)
-    barrier.wait()
-    utils.ensure_delta_spark_fixture(loc, _STUB_BUILDER)
-
-
-def test_builders_of_different_fixtures_do_not_overlap(tmp_path):
-    """Spark runs share the uv and Ivy caches, so they must run one at a time.
-
-    Neither cache tolerates concurrent writers, so the per-fixture lock is not
-    enough when two workers build different fixtures.
-    """
-    if shutil.which("uv") is None:
-        pytest.skip("ensure_delta_spark_fixture requires `uv` on PATH")
-
-    subpaths = [f"build_lock_test_{uuid.uuid4().hex}" for _ in range(_BUILDERS)]
-    run_log = tmp_path / "runs.txt"
+def _run_rivals(root: pathlib.Path, subpaths: list[str]) -> list[bool]:
+    """Build the fixtures at ``subpaths`` in one process each. Returns, for each build
+    that ran, whether it overlapped with another one."""
     ctx = multiprocessing.get_context("spawn")
-    barrier = ctx.Barrier(_BUILDERS)
-    workers = [
+    builds = ctx.SimpleQueue()
+    shared = (ctx.Barrier(len(subpaths)), ctx.Event(), ctx.Value("i", 0), builds)
+    # Daemons, so that a wedged builder cannot outlive the test run.
+    rivals = [
         ctx.Process(
-            target=_build_distinct_fixture, args=(subpath, str(run_log), barrier)
+            target=_build_with_a_rival, args=(root, subpath, *shared), daemon=True
         )
         for subpath in subpaths
     ]
-    try:
-        for worker in workers:
-            worker.start()
-        for worker in workers:
-            worker.join(timeout=120)
-            if worker.is_alive():
-                worker.terminate()
-                worker.join(timeout=10)
-    finally:
-        for subpath in subpaths:
-            shutil.rmtree(LOCAL_FIXTURE_ROOT / subpath, ignore_errors=True)
-
-    assert [worker.exitcode for worker in workers] == [0] * _BUILDERS
-    runs = sorted(
-        tuple(map(float, line.split()))
-        for line in run_log.read_text(encoding="utf-8").splitlines()
-    )
-    assert len(runs) == _BUILDERS
-    for (_, prev_end), (next_start, _) in zip(runs, runs[1:]):
-        assert next_start >= prev_end, (
-            f"Spark runs overlapped ({runs}): concurrent runs corrupt the "
-            "shared uv and Ivy caches"
-        )
+    for rival in rivals:
+        rival.start()
+    for rival in rivals:
+        rival.join()
+    assert [rival.exitcode for rival in rivals] == [0] * len(rivals)
+    overlaps = []
+    while not builds.empty():
+        overlaps.append(builds.get())
+    return overlaps
 
 
-def _fixture_dir(subpath: str) -> pathlib.Path:
-    """Local cache directory of the stub builder's fixture at ``subpath``."""
-    from tests import utils
-
-    key = utils._fixture_key(_STUB_BUILDER, (), utils.DELTA_SPARK_SPEC)
-    return LOCAL_FIXTURE_ROOT / subpath / key
+def test_builders_of_different_fixtures_do_not_overlap(cache_root):
+    """Spark runs share the uv and Ivy caches, which tolerate no concurrent writers,
+    so they must run one at a time."""
+    assert _run_rivals(cache_root, ["a", "b"]) == [False, False]
 
 
-@pytest.fixture(name="fixture_subpath")
-def fixture_subpath_fixture():
-    """A cache path of this test's own, removed afterwards."""
-    subpath = f"build_lock_test_{uuid.uuid4().hex}"
-    yield subpath
-    shutil.rmtree(LOCAL_FIXTURE_ROOT / subpath, ignore_errors=True)
-
-
-def test_concurrent_builders_build_once(tmp_path, fixture_subpath):
+def test_concurrent_builders_build_once(monkeypatch, cache_root):
     """Racing builders produce exactly one build and one coherent tree."""
-    if shutil.which("uv") is None:
-        pytest.skip("ensure_delta_spark_fixture requires `uv` on PATH")
-
-    build_log = tmp_path / "builds.txt"
-    ctx = multiprocessing.get_context("spawn")
-    barrier = ctx.Barrier(_BUILDERS)
-    workers = [
-        ctx.Process(
-            target=_build_fixture,
-            args=(fixture_subpath, str(build_log), barrier),
-        )
-        for _ in range(_BUILDERS)
-    ]
-    for worker in workers:
-        worker.start()
-    for worker in workers:
-        worker.join(timeout=120)
-        # A wedged builder is the failure under test: reap it, or
-        # multiprocessing's atexit join hangs pytest instead of failing it.
-        if worker.is_alive():
-            worker.terminate()
-            worker.join(timeout=10)
-
-    builds = build_log.read_text(encoding="utf-8").split() if build_log.exists() else []
-    assert len(builds) == 1, (
-        f"exactly one process may build the fixture, but {len(builds)} did "
-        f"({builds}); the losers must wait on the lock and then see the "
-        "finished fixture instead of rebuilding over it"
+    assert _run_rivals(cache_root, ["a", "a"]) == [False], (
+        "the loser must wait on the lock and then see the finished fixture"
     )
 
-    assert [worker.exitcode for worker in workers] == [0] * _BUILDERS, (
-        "a non-zero exit means the builders tripped over each other's place-tree"
-    )
-
-    fixture_dir = _fixture_dir(fixture_subpath)
-    assert (fixture_dir / DeltaTestLocation.READY_MARKER).is_file(), (
-        "the completion marker must be present once the tree is placed"
-    )
-
-    log_file = fixture_dir / "_delta_log" / "00000000000000000000.json"
+    monkeypatch.setattr(delta_spark, "_run_in_group", None)  # no further build
+    table = DeltaSparkFixture("a", _STUB_BUILDER).location("snapshot").local_dir
+    log_file = table / "_delta_log" / "00000000000000000000.json"
     added = json.loads(log_file.read_text(encoding="utf-8"))["add"]["path"]
-    assert (fixture_dir / added).is_file(), (
+    assert (table / added).is_file(), (
         f"the log names data file '{added}' which is not in the tree: the "
         "fixture is a mix of two builds"
     )
 
 
-def test_half_placed_fixture_is_rebuilt(monkeypatch, fixture_subpath):
-    """A tree left behind by a builder that died mid-place must not be reused.
+def test_missing_fixtures_share_one_run(monkeypatch):
+    """The fixtures of all collected modules are built in one run, so that no test
+    waits for the builds of others."""
+    runs = []
 
-    It already has a ``_delta_log``, so the log-existence check alone would
-    hand the wreckage to every later test.
-    """
-    if shutil.which("uv") is None:
-        pytest.skip("ensure_delta_spark_fixture requires `uv` on PATH")
+    def fake_run(command, *, timeout_s):
+        runs.append(command)
+        return _fake_run(command, timeout_s=timeout_s)
 
-    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr(delta_spark, "_run_in_group", fake_run)
+    modules = [ModuleType("a"), ModuleType("b")]
+    for module in modules:
+        module.FIXTURE = DeltaSparkFixture(module.__name__, _STUB_BUILDER)
 
-    from tests import utils
+    delta_spark.prepare_delta_spark(modules)
+    assert [len(json.loads(run[-1])) for run in runs if _is_build(run)] == [2]
 
-    # Log placed, data file and marker never written.
-    fixture_dir = _fixture_dir(fixture_subpath)
-    (fixture_dir / "_delta_log").mkdir(parents=True, exist_ok=True)
-    (fixture_dir / "_delta_log" / "00000000000000000000.json").write_text(
-        json.dumps({"add": {"path": "part-00000-vanished.parquet"}}), encoding="utf-8"
-    )
-    assert utils.DeltaTestLocation(
-        uri="", connector_config={}, root_path="", local_dir=fixture_dir
-    ).delta_log_exists(), "precondition: the half-placed tree looks present"
+    runs.clear()
+    delta_spark.prepare_delta_spark(modules)
+    for module in modules:
+        assert module.FIXTURE.location("snapshot").delta_log_exists()
+    assert runs == []
 
-    builds = []
 
-    def fake_builder_run(cmd, **kwargs):
-        _write_fake_delta_tree(pathlib.Path(cmd[-1]), seed=len(builds))
-        builds.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0)
+def test_only_one_process_of_a_run_prepares(monkeypatch):
+    """After a failed preparation, the other processes of the run do not repeat it."""
+    runs = []
 
-    monkeypatch.setattr(utils, "_run_spark_subprocess", fake_builder_run)
+    def failing_run(command, *, timeout_s):
+        runs.append(command)
+        raise subprocess.CalledProcessError(1, command)
 
-    loc = utils.DeltaTestLocation.create(
-        "fixture_lock_test", stable_subpath=fixture_subpath
-    )
-    utils.ensure_delta_spark_fixture(loc, _STUB_BUILDER)
+    monkeypatch.setattr(delta_spark, "_run_in_group", failing_run)
+    module = ModuleType("a")
+    module.FIXTURE = DeltaSparkFixture("a", _STUB_BUILDER)
 
-    assert len(builds) == 1, (
-        "a fixture without the completion marker must be rebuilt, not reused"
-    )
-    assert (fixture_dir / DeltaTestLocation.READY_MARKER).is_file()
-    assert not (fixture_dir / "part-00000-vanished.parquet").exists(), (
+    delta_spark.prepare_delta_spark([module])
+    assert len(runs) == delta_spark._DOWNLOAD_TRIES
+    delta_spark.prepare_delta_spark([module])
+    assert len(runs) == delta_spark._DOWNLOAD_TRIES, "expected no further run"
+
+    with pytest.raises(subprocess.CalledProcessError):
+        module.FIXTURE.location("snapshot")
+
+
+def test_half_placed_fixture_is_rebuilt(monkeypatch):
+    """A tree left behind by a builder that died mid-place must not be reused."""
+    monkeypatch.setattr(delta_spark, "_run_in_group", _fake_run)
+    fixture = DeltaSparkFixture("a", _STUB_BUILDER)
+    table = fixture.location("snapshot").local_dir
+    (table / DeltaTestLocation.READY_MARKER).unlink()
+    (table / "part-00000-stale.parquet").touch()
+
+    assert fixture.location("snapshot").local_dir == table
+    assert (table / DeltaTestLocation.READY_MARKER).is_file()
+    assert not (table / "part-00000-stale.parquet").exists(), (
         "the rebuild must replace the half-placed tree, not merge with it"
     )
 
 
-def test_hung_builder_is_timed_out_and_retried(monkeypatch, tmp_path, fixture_subpath):
-    """A builder that hangs (e.g. in Ivy resolution) must be killed and retried.
+def test_hung_download_is_timed_out_and_retried(monkeypatch):
+    """A download that hangs (e.g. in Ivy resolution) must be killed and retried, and
+    done only once per test run."""
+    limits = []
 
-    Without a timeout it would hold the test until pytest-timeout fires.
-    """
-    if shutil.which("uv") is None:
-        pytest.skip("ensure_delta_spark_fixture requires `uv` on PATH")
+    def fake_run(command, *, timeout_s):
+        limits.append(timeout_s)
+        if len(limits) == 1:
+            raise subprocess.TimeoutExpired(command, timeout_s)
+        return "done"
 
-    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr(delta_spark, "_run_in_group", fake_run)
 
-    from tests import utils
+    assert delta_spark.run_delta_spark("stub_script.py") == "done"
+    limit_s = delta_spark._DOWNLOAD_LIMIT_S
+    assert limits == [limit_s, limit_s, None], "expected two downloads, then the script"
 
-    monkeypatch.setattr(utils.time, "sleep", lambda _: None)
-    calls = []
-
-    def fake_builder_run(cmd, timeout_s=None, **kwargs):
-        calls.append(timeout_s)
-        if timeout_s is None:
-            pytest.fail("the builder subprocess must be run with a timeout")
-        if len(calls) == 1:
-            raise subprocess.TimeoutExpired(cmd, timeout_s)
-        _write_fake_delta_tree(pathlib.Path(cmd[-1]), seed=len(calls))
-        return subprocess.CompletedProcess(cmd, 0, stdout="done")
-
-    monkeypatch.setattr(utils, "_run_spark_subprocess", fake_builder_run)
-
-    loc = utils.DeltaTestLocation.create(
-        "fixture_lock_test", stable_subpath=fixture_subpath
-    )
-    utils.ensure_delta_spark_fixture(loc, _STUB_BUILDER)
-
-    assert len(calls) == 2, "a timed-out build must be retried once"
-    assert (_fixture_dir(fixture_subpath) / DeltaTestLocation.READY_MARKER).is_file()
-
-    calls.clear()
-    assert utils.run_delta_spark("stub_script.py", [tmp_path]) == "done"
-    assert len(calls) == 2, "run_delta_spark must retry a timed-out run"
+    limits[1:] = []
+    delta_spark.run_delta_spark("stub_script.py")
+    assert limits == [limit_s, None], "expected no further download"
 
 
 def _process_state(pid: int) -> str:
@@ -300,34 +242,37 @@ def _process_state(pid: int) -> str:
     ).stdout.strip()
 
 
-def test_timed_out_run_kills_the_whole_process_group(tmp_path):
+def test_timed_out_run_kills_the_whole_process_group(monkeypatch, tmp_path):
     """Killing only ``uv`` would leave the Spark JVM under it running.
 
     A real subprocess tree stands in for ``uv -> python -> JVM``: the child
     starts a grandchild, records its pid, then hangs.
     """
-    from tests import utils
-
     pid_file = tmp_path / "grandchild.pid"
+    # Renamed into place, so that the file is never seen without the pid.
     script = (
-        "import subprocess, sys, time\n"
-        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
-        "time.sleep(60)\n"
+        "import os, subprocess, sys\n"
+        "hang = [sys.executable, '-c', 'import signal; signal.pause()']\n"
+        "child = subprocess.Popen(hang)\n"
+        f"open({str(pid_file)!r} + '.new', 'w').write(str(child.pid))\n"
+        f"os.rename({str(pid_file)!r} + '.new', {str(pid_file)!r})\n"
+        "child.wait()\n"
     )
-    with pytest.raises(subprocess.TimeoutExpired):
-        utils._run_spark_subprocess(
-            [sys.executable, "-c", script], capture_output=True, timeout_s=3
-        )
 
-    assert pid_file.is_file(), "the child never got to start its grandchild"
+    def time_out_once_hung(proc, timeout=None):
+        wait_for_condition("the grandchild runs", pid_file.is_file)
+        raise subprocess.TimeoutExpired(proc.args, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", time_out_once_hung)
+    with pytest.raises(subprocess.TimeoutExpired):
+        delta_spark._run_in_group([sys.executable, "-c", script], timeout_s=1)
+    monkeypatch.undo()
+
     grandchild = int(pid_file.read_text())
     # A dead but not yet reaped grandchild still shows up, as a zombie.
-    utils.wait_for_condition(
+    wait_for_condition(
         f"grandchild {grandchild} killed with the group",
         lambda: _process_state(grandchild) in ("", "Z", "Z+"),
-        timeout_s=10,
-        poll_interval_s=0.1,
     )
 
 
@@ -336,8 +281,6 @@ def test_timed_out_run_kills_the_whole_process_group(tmp_path):
 )
 def test_stable_path_is_suite_namespaced(monkeypatch, tag, expected):
     """Concurrent CI suites must not share a fixture path in the MinIO bucket."""
-    from tests import utils
-
     monkeypatch.setenv("CI", "1")
     monkeypatch.setenv("FELDERA_TEST_TAG_SUFFIX", tag)
     monkeypatch.setenv("CI_K8S_MINIO_ACCESS_KEY_ID", "key")
@@ -365,45 +308,27 @@ class _FakeBucket:
         return getattr(self._fs, name)
 
 
-def _remote_location(monkeypatch, root: pathlib.Path, subpath: str):
-    """A CI-shaped (bucket) fixture location, backed by a local directory."""
-    from tests import utils
-
-    monkeypatch.setenv("CI", "1")
-    monkeypatch.setenv("CI_K8S_MINIO_ACCESS_KEY_ID", "key")
-    monkeypatch.setenv("CI_K8S_MINIO_SECRET_ACCESS_KEY", "secret")
-    monkeypatch.setattr(
-        utils.ObjectStore,
-        "pyarrow_fs",
-        lambda self: _FakeBucket(root),
-    )
-    return utils.DeltaTestLocation.create("p", stable_subpath=subpath)
-
-
 @pytest.fixture(name="remote")
 def remote_fixture(monkeypatch, tmp_path):
     """Builds the stub fixture in a fake bucket; returns (ensure, builds, root)."""
-    if shutil.which("uv") is None:
-        pytest.skip("ensure_delta_spark_fixture requires `uv` on PATH")
-
-    from tests import utils
-
+    root = tmp_path / "bucket"
+    monkeypatch.setenv("CI", "1")
+    monkeypatch.setenv("CI_K8S_MINIO_ACCESS_KEY_ID", "key")
+    monkeypatch.setenv("CI_K8S_MINIO_SECRET_ACCESS_KEY", "secret")
+    monkeypatch.setattr(utils.ObjectStore, "pyarrow_fs", lambda self: _FakeBucket(root))
     builds = []
 
-    def fake_builder_run(cmd, **kwargs):
-        _write_fake_delta_tree(pathlib.Path(cmd[-1]), seed=len(builds))
-        builds.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0)
+    def fake_run(command, *, timeout_s):
+        if _is_build(command):
+            builds.append(command)
+        return _fake_run(command, timeout_s=timeout_s)
 
-    monkeypatch.setattr(utils, "_run_spark_subprocess", fake_builder_run)
-    subpath = f"build_lock_test_{uuid.uuid4().hex}"
+    monkeypatch.setattr(delta_spark, "_run_in_group", fake_run)
 
-    def ensure(builder=_STUB_BUILDER, is_present=None):
-        loc = _remote_location(monkeypatch, tmp_path, subpath)
-        utils.ensure_delta_spark_fixture(loc, builder, is_present=is_present)
-        return loc
+    def ensure(builder=_STUB_BUILDER, **options):
+        return DeltaSparkFixture("a", builder, **options).location("snapshot")
 
-    return ensure, builds, tmp_path
+    return ensure, builds, root
 
 
 def _age_pointer(root: pathlib.Path, loc, days: float) -> None:

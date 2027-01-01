@@ -577,6 +577,7 @@ fn retain_live(filters: &mut Vec<Weak<TrackingBloomFilter>>) {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{AFTER_COLLECT, AFTER_LIMIT_READ};
     use super::{
@@ -587,6 +588,7 @@ mod tests {
     use crate::storage::tracking_bloom_filter::{
         BloomFilterModuleHandle, MAX_RESTORE_FAILURES, MIN_EVICTABLE_BYTES, TrackingBloomFilter,
     };
+    use crate::utils::test::start_instant;
     use feldera_modular_bloom::{ModularBloomFilter, ModularBloomFilterBuilder, ModuleLayout};
     use feldera_types::memory_pressure::MemoryPressure::{self, *};
     use std::cell::RefCell;
@@ -687,7 +689,7 @@ mod tests {
         let e = BloomFilterManager::new(false, 1e-4);
         enrolled(&e, false);
         assert!(e.live_filters().is_empty());
-        assert_eq!(e.tick(Critical, None, Instant::now()), Tick::Idle);
+        assert_eq!(e.tick(Critical, None, start_instant()), Tick::Idle);
         assert_eq!(e.max_modules(), None);
     }
 
@@ -721,7 +723,7 @@ mod tests {
         let e = BloomFilterManager::new(true, 1e-4);
         let (filter, _) = enrolled(&e, false);
         let full = filter.resident_bytes();
-        let mut now = Instant::now();
+        let mut now = start_instant();
 
         assert_eq!(e.tick(Low, None, now), Tick::Idle);
         assert_eq!(e.max_modules(), Some(4));
@@ -753,7 +755,7 @@ mod tests {
     fn the_last_module_goes_only_at_critical_pressure() {
         let e = BloomFilterManager::new(true, 1e-1);
         assert_eq!(e.max_modules(), Some(1));
-        let now = Instant::now();
+        let now = start_instant();
         let tick = e.tick(High, None, now);
         assert_eq!(tick, Tick::Held(Hold::LastModule));
         assert_eq!(e.tick(Critical, None, now), Tick::Step { from: 1, to: 0 });
@@ -768,7 +770,7 @@ mod tests {
         let (filter, _) = enrolled(&e, false);
         let full = filter.resident_bytes();
         let module = filter.layout().bytes_per_module();
-        let now = Instant::now();
+        let now = start_instant();
 
         let freeable = full - module;
         let tick = e.tick(High, over(freeable), now);
@@ -809,7 +811,7 @@ mod tests {
         let e = BloomFilterManager::new(true, 1e-4);
         let (filter, _) = enrolled(&e, false);
         let full = filter.resident_bytes();
-        let now = Instant::now();
+        let now = start_instant();
         assert!(
             over_high(full).unwrap().excess() > 100 * full,
             "the filter could end the pressure, so this tests nothing"
@@ -843,7 +845,7 @@ mod tests {
         let memory = over_high(LIMIT / 50);
         assert!(memory.unwrap().rss < (0.95 * LIMIT as f64) as usize);
         assert!(full < LIMIT / 50);
-        let mut now = Instant::now();
+        let mut now = start_instant();
         for _ in 0..5 {
             assert_eq!(
                 e.tick(Critical, memory, now),
@@ -880,7 +882,7 @@ mod tests {
         let e = BloomFilterManager::new(true, 1e-4);
         let (filter, _) = enrolled(&e, false);
         let module = filter.layout().bytes_per_module();
-        let mut now = Instant::now();
+        let mut now = start_instant();
         let snapshot = filter.snapshot();
         assert_eq!(
             e.tick(High, over(module), now),
@@ -908,7 +910,7 @@ mod tests {
         let (first, _) = enrolled(&e, false);
         let (second, _) = enrolled(&e, false);
         let module = first.layout().bytes_per_module();
-        let mut now = Instant::now();
+        let mut now = start_instant();
         down_to_two_then_low_pressure(&e, &mut now);
 
         // Two filters each want one module back, and one more is in flight.
@@ -936,7 +938,7 @@ mod tests {
     fn low_pressure_raises_the_module_limit_slowly() {
         let e = BloomFilterManager::new(true, 1e-4);
         let (filter, _) = enrolled(&e, false);
-        let mut now = Instant::now();
+        let mut now = start_instant();
         e.tick(Critical, None, now);
         assert_eq!(e.max_modules(), Some(3));
 
@@ -991,7 +993,7 @@ mod tests {
         let e = BloomFilterManager::new(true, 1e-4);
         let (filter, _) = enrolled(&e, false);
         drop(filter);
-        e.tick(Low, None, Instant::now());
+        e.tick(Low, None, start_instant());
         assert!(e.filters.lock().unwrap().is_empty());
     }
 
@@ -1094,7 +1096,7 @@ mod tests {
     fn moderate_pressure_does_not_restore() {
         let e = BloomFilterManager::new(true, 1e-4);
         let (filter, reads) = enrolled(&e, false);
-        let mut now = Instant::now();
+        let mut now = start_instant();
         down_to_two_then_low_pressure(&e, &mut now);
         now += Duration::from_secs(1);
         e.tick(Low, None, now);
@@ -1120,7 +1122,7 @@ mod tests {
     fn a_failing_read_is_tried_three_times() {
         let e = BloomFilterManager::new(true, 1e-4);
         let (filter, reads) = enrolled(&e, true);
-        let mut now = Instant::now();
+        let mut now = start_instant();
         down_to_two_then_low_pressure(&e, &mut now);
         run(&e, Low, 10, &mut now);
         assert_eq!(filter.resident_modules(), 2);
@@ -1151,7 +1153,7 @@ mod tests {
         });
         let filter = e.enroll(filter);
 
-        let mut now = Instant::now();
+        let mut now = start_instant();
         down_to_two_then_low_pressure(&e, &mut now);
         run(&e, Low, 10, &mut now);
         assert_eq!(filter.resident_modules(), 2);
@@ -1213,7 +1215,7 @@ mod tests {
         let e = BloomFilterManager::new(true, 1e-4);
         let filter = e.enroll(loaded_with(2));
         assert_eq!(filter.resident_modules(), 2);
-        e.tick(Low, None, Instant::now());
+        e.tick(Low, None, start_instant());
         assert_eq!(filter.resident_modules(), 4);
     }
 
@@ -1242,7 +1244,7 @@ mod tests {
         let e = BloomFilterManager::new(true, 1e-4);
         let (filter, _) = enrolled(&e, false);
         let module = filter.layout().bytes_per_module();
-        let mut now = Instant::now();
+        let mut now = start_instant();
         let snapshot = filter.snapshot();
         assert_eq!(
             e.tick(High, over(module), now),
@@ -1277,7 +1279,7 @@ mod tests {
         let e = BloomFilterManager::new(true, 1e-4);
         let (filter, _) = enrolled(&e, false);
         let module = filter.layout().bytes_per_module();
-        let mut now = Instant::now();
+        let mut now = start_instant();
         let before = filter.resident_bytes();
         assert_eq!(
             e.tick(High, over(module), now),
@@ -1341,7 +1343,7 @@ mod tests {
         let e = BloomFilterManager::new(true, 1e-4);
         let (filter, _) = enrolled(&e, false);
         let module = filter.layout().bytes_per_module();
-        let mut now = Instant::now();
+        let mut now = start_instant();
         let _snapshot = filter.snapshot();
         assert_eq!(
             e.tick(High, over(2 * module), now),
@@ -1365,7 +1367,7 @@ mod tests {
         let (held, _) = enrolled(&e, false);
         let (_free, _) = enrolled(&e, false);
         let module = held.layout().bytes_per_module();
-        let mut now = Instant::now();
+        let mut now = start_instant();
         let _cursor = held.snapshot();
         assert_eq!(
             e.tick(High, over(4 * module), now),
@@ -1397,7 +1399,7 @@ mod tests {
         let e = BloomFilterManager::new(true, 1e-4);
         let (filter, _) = enrolled(&e, false);
         let module = filter.layout().bytes_per_module();
-        let mut now = Instant::now();
+        let mut now = start_instant();
         let oldest = filter.snapshot();
         assert_eq!(
             e.tick(High, over(2 * module), now),
@@ -1432,7 +1434,7 @@ mod tests {
         let e = BloomFilterManager::new(true, 1e-4);
         let (filter, _) = enrolled(&e, false);
         let module = filter.layout().bytes_per_module();
-        let mut now = Instant::now();
+        let mut now = start_instant();
         let snapshot = filter.snapshot();
         down_to_two_then_low_pressure(&e, &mut now);
         now += Duration::from_secs(1);
@@ -1501,7 +1503,7 @@ mod tests {
             move || *late.borrow_mut() = Some(enrolled(&e, false).0)
         });
         assert_eq!(
-            e.tick(High, None, Instant::now()),
+            e.tick(High, None, start_instant()),
             Tick::Step { from: 4, to: 3 }
         );
         let late = late.borrow_mut().take().unwrap();
@@ -1514,7 +1516,7 @@ mod tests {
     #[test]
     fn a_filter_enrolled_during_a_step_up_is_restored() {
         let e = Arc::new(BloomFilterManager::new(true, 1e-4));
-        let start = Instant::now();
+        let start = start_instant();
         let mut now = start;
         assert_eq!(e.tick(High, None, now), Tick::Step { from: 4, to: 3 });
 
@@ -1549,7 +1551,7 @@ mod tests {
         e: &Arc<BloomFilterManager>,
         filter: TrackingBloomFilter,
     ) -> (Arc<TrackingBloomFilter>, Instant) {
-        let start = Instant::now();
+        let start = start_instant();
         let now = Rc::new(RefCell::new(start));
         assert_eq!(e.tick(High, None, start), Tick::Step { from: 4, to: 3 });
         AFTER_LIMIT_READ.with(|slot| {
@@ -1617,7 +1619,7 @@ mod tests {
             let (e, late) = (e.clone(), late.clone());
             move || *late.borrow_mut() = Some(e.enroll(loaded_with(2)))
         });
-        let now = Instant::now();
+        let now = start_instant();
         e.tick(Low, None, now);
         let late = late.borrow_mut().take().unwrap();
         assert_eq!(late.resident_modules(), 2);
@@ -1634,7 +1636,7 @@ mod tests {
             e.enroll(loaded_failing(2, true)),
             e.enroll(loaded_failing(2, true)),
         ];
-        let mut now = Instant::now();
+        let mut now = start_instant();
         for _ in 0..MAX_RESTORE_FAILURES {
             now += Duration::from_secs(1);
             e.tick(Low, None, now);

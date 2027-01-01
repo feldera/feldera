@@ -111,6 +111,8 @@ nix = { workspace = true, features = ["process", "time", "fs", "feature", "resou
 pin-project-lite = { workspace = true }
 
 [dev-dependencies]
+feldera-test = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 # Only the filter_predictor benchmark, which compares against it.
 fastbloom = { workspace = true }
 # Only the lazy_input_map benchmark, which tracks its peak RSS.
@@ -290,3 +292,6 @@ path = "examples/dist/coord.rs"
 [[example]]
 name = "pool"
 path = "examples/dist/pool.rs"
+
+[lints]
+workspace = true

@@ -2328,6 +2328,132 @@ impl FileReader for CountingFileReader {
     }
 }
 
+/// A [`FileReader`] whose asynchronous reads finish only when the test releases
+/// them.
+#[derive(derive_more::Debug)]
+struct HeldFileReader {
+    inner: Arc<dyn FileReader>,
+
+    /// The blocks and the callback of each read.
+    #[debug(skip)]
+    #[allow(clippy::type_complexity)]
+    held: Mutex<
+        Vec<(
+            Vec<BlockLocation>,
+            Box<dyn FnOnce(Vec<Result<Arc<FBuf>, StorageError>>) + Send>,
+        )>,
+    >,
+}
+
+impl HeldFileReader {
+    fn new(inner: Arc<dyn FileReader>) -> Self {
+        Self {
+            inner,
+            held: Mutex::default(),
+        }
+    }
+
+    /// Finishes the reads asked for so far.
+    fn release(&self) {
+        let held = std::mem::take(&mut *self.held.lock().unwrap());
+        for (blocks, callback) in held {
+            let results = blocks
+                .into_iter()
+                .map(|location| self.inner.read_block(location));
+            callback(results.collect());
+        }
+    }
+}
+
+impl FileRw for HeldFileReader {
+    fn file_id(&self) -> FileId {
+        self.inner.file_id()
+    }
+
+    fn path(&self) -> &StoragePath {
+        self.inner.path()
+    }
+}
+
+impl FileCommitter for HeldFileReader {
+    fn commit(&self) -> Result<(), StorageError> {
+        self.inner.commit()
+    }
+}
+
+impl FileReader for HeldFileReader {
+    fn mark_for_checkpoint(&self) {
+        self.inner.mark_for_checkpoint();
+    }
+
+    fn read_block(&self, location: BlockLocation) -> Result<Arc<FBuf>, StorageError> {
+        self.inner.read_block(location)
+    }
+
+    fn read_async(
+        &self,
+        blocks: Vec<BlockLocation>,
+        callback: Box<dyn FnOnce(Vec<Result<Arc<FBuf>, StorageError>>) + Send>,
+    ) {
+        self.held.lock().unwrap().push((blocks, callback));
+    }
+
+    fn get_size(&self) -> Result<u64, StorageError> {
+        self.inner.get_size()
+    }
+}
+
+/// `fetch` hands its block reads to the blocking pool, where no accumulator is
+/// installed, and awaits them.  The worker's runtime parks with no system call
+/// for the park hook to look at, so the wait has to name the read itself or it
+/// lands in the breakdown's catch-all.
+#[test]
+fn a_fetch_waiting_for_a_block_read_declares_the_read() {
+    use crate::profile::{ParkReason, current_park_reason};
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+
+    let factories = Factories::<DynData, DynWeight>::new::<u32, i64>();
+    let dir = tempdir().unwrap();
+    let mut writer = Writer1::new(
+        &factories,
+        test_buffer_cache,
+        &*backend_at(&dir.path().to_string_lossy()),
+        Parameters::default(),
+        FilterPlan::<DynData>::decide_filter(None, 1),
+    )
+    .unwrap();
+    writer.write0((1u32.erase(), 1i64.erase())).unwrap();
+    let (handle, _filter, _bounds) = writer.close(BatchMetadata::default()).unwrap();
+
+    let file = Arc::new(HeldFileReader::new(handle));
+    let reader: Reader<(&'static DynData, &'static DynWeight, ())> = Reader::new(
+        &[&factories.any_factories()],
+        test_buffer_cache,
+        file.clone(),
+    )
+    .unwrap();
+    reader.evict();
+
+    let keys_factory: &dyn Factory<dyn Vector<DynData>> = WithFactory::<LeanVec<u32>>::FACTORY;
+    let mut keys = keys_factory.default_box();
+    keys.push_ref(1u32.erase());
+    let fetch = reader.fetch_zset(FilteredKeys::all(&*keys)).unwrap();
+    let mut fetched = Box::pin(fetch.async_results(VecWSetFactories::new::<u32, (), i64>()));
+    let mut context = Context::from_waker(Waker::noop());
+
+    assert_eq!(current_park_reason(), ParkReason::Unattributed);
+    assert!(fetched.as_mut().poll(&mut context).is_pending());
+    assert_eq!(current_park_reason(), ParkReason::StorageRead);
+
+    file.release();
+    assert!(fetched.as_mut().poll(&mut context).is_ready());
+    drop(fetched);
+    assert_eq!(current_park_reason(), ParkReason::Unattributed);
+}
+
 /// Opens a batch file, counting what loading its membership filter reads.
 ///
 /// The filter block is read on demand, so counting around that one call leaves
@@ -2672,7 +2798,7 @@ fn inconsistent_value_stamp_is_corruption() {
 /// written, then opened again under a new file id, which is what makes every
 /// block a cache miss on the first visit.
 mod read_ahead {
-    use super::{BatchMetadata, Parameters, Reader, Writer1, Writer2};
+    use super::{BatchMetadata, HeldFileReader, Parameters, Reader, Writer1, Writer2};
     use crate::{
         Runtime,
         circuit::{
@@ -2687,22 +2813,23 @@ mod read_ahead {
     };
     use feldera_buffer_cache::ThreadType;
     use feldera_storage::{FileReader, StoragePath};
+    use feldera_test::wait;
+    use feldera_types::config::{FileBackendConfig, StorageBackendConfig};
     use feldera_types::size::ConfigSize;
-    use feldera_types::{
-        config::{FileBackendConfig, StorageBackendConfig},
-        duration::ConfigDuration,
+    use std::{
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
     };
-    use std::{path::Path, sync::Arc};
     use tempfile::tempdir;
 
     type Column = (&'static DynData, &'static DynData, ());
     type TwoColumns = (&'static DynData, &'static DynData, Column);
 
-    pub(super) fn config(
-        dir: &Path,
-        read_ahead: Option<u64>,
-        ioop_delay_ms: Option<u64>,
-    ) -> CircuitConfig {
+    pub(super) fn config(dir: &Path, read_ahead: Option<u64>) -> CircuitConfig {
         let mut config = CircuitConfig::with_workers(1).with_storage(Some(
             CircuitStorageConfig::for_config(
                 StorageConfig {
@@ -2713,7 +2840,7 @@ mod read_ahead {
                     min_spill_size: Some(ConfigSize::ZERO),
                     backend: StorageBackendConfig::File(Box::new(FileBackendConfig {
                         async_threads: Some(true),
-                        ioop_latency: ioop_delay_ms.map(ConfigDuration::from_millis),
+                        ioop_latency: None,
                         sync: None,
                         sync_mode: None,
                     })),
@@ -2787,6 +2914,7 @@ mod read_ahead {
             path,
         )
         .unwrap()
+        .with_endless_patience()
     }
 
     /// Walks every key with a cursor made under `hint` and returns how many it
@@ -2822,7 +2950,7 @@ mod read_ahead {
     #[test]
     fn a_declared_walk_reads_ahead_and_an_undeclared_one_does_not() {
         let dir = tempdir().unwrap();
-        run_in_circuit_with_storage_config(config(dir.path(), None, None), || {
+        run_in_circuit_with_storage_config(config(dir.path(), None), || {
             let (_handle, path, factories) = write_keys(KEYS);
 
             let hinted = reopen(&path, &factories);
@@ -2860,7 +2988,7 @@ mod read_ahead {
     #[test]
     fn a_zero_depth_disables_read_ahead() {
         let dir = tempdir().unwrap();
-        run_in_circuit_with_storage_config(config(dir.path(), Some(0), None), || {
+        run_in_circuit_with_storage_config(config(dir.path(), Some(0)), || {
             let (_handle, path, factories) = write_keys(KEYS);
             let reader = reopen(&path, &factories);
             let (seen, stats) = walk(&reader, AccessHint::Sequential);
@@ -2870,17 +2998,43 @@ mod read_ahead {
         });
     }
 
-    /// With every read taking 20 ms, the walk reaches the next block long
-    /// before its read-ahead lands.  It must wait for that read rather than
-    /// issue its own: each block crosses the device once, so the blocks read
-    /// ahead account for every block the cache served.
+    /// The walk reaches a block before its read-ahead lands, because each
+    /// read-ahead lands only once the walk waits.  It must wait for that read
+    /// rather than issue its own: each block crosses the device once, so the
+    /// blocks read ahead account for every block the cache served.
     #[test]
     fn a_walk_that_overtakes_its_read_ahead_waits_rather_than_reading_twice() {
         let dir = tempdir().unwrap();
-        run_in_circuit_with_storage_config(config(dir.path(), None, Some(20)), || {
+        run_in_circuit_with_storage_config(config(dir.path(), None), || {
+            // Opened again, the file has none of its blocks in the cache.
             let (_handle, path, factories) = write_keys(40_000);
-            let reader = reopen(&path, &factories);
-            let (seen, stats) = walk(&reader, AccessHint::Sequential);
+            let file = Runtime::storage_backend().unwrap().open(&path).unwrap();
+            let file = Arc::new(HeldFileReader::new(file));
+            let reader: Reader<Column> = Reader::new(
+                &[&factories.any_factories()],
+                Runtime::buffer_cache,
+                file.clone(),
+            )
+            .unwrap()
+            .with_endless_patience();
+
+            let is_waiting = reader.waits_for_read_ahead();
+            let is_done = AtomicBool::new(false);
+            let (seen, stats) = thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !is_done.load(Ordering::Relaxed) {
+                        wait("the reader to wait or to end", || {
+                            is_waiting() || is_done.load(Ordering::Relaxed)
+                        })
+                        .unwrap();
+                        file.release();
+                    }
+                });
+                let walked = walk(&reader, AccessHint::Sequential);
+                is_done.store(true, Ordering::Relaxed);
+                walked
+            });
+
             assert_eq!(seen, 40_000);
             let misses = foreground(&stats, CacheAccess::Miss);
             let prefetches = foreground(&stats, CacheAccess::Prefetch);
@@ -2903,7 +3057,7 @@ mod read_ahead {
     #[test]
     fn the_value_column_inherits_the_declaration() {
         let dir = tempdir().unwrap();
-        run_in_circuit_with_storage_config(config(dir.path(), None, None), || {
+        run_in_circuit_with_storage_config(config(dir.path(), None), || {
             const VALUES: i64 = 100_000;
             let factories0 = Factories::<DynData, DynData>::new::<i64, ()>();
             let factories1 = Factories::<DynData, DynData>::new::<i64, ()>();
@@ -2930,7 +3084,8 @@ mod read_ahead {
                 &*backend,
                 &path,
             )
-            .unwrap();
+            .unwrap()
+            .with_endless_patience();
             let keys = reader.rows().with_hint(AccessHint::Sequential);
             let key = unsafe { keys.first() }.unwrap();
             let values = key.next_column().unwrap();
@@ -2957,7 +3112,7 @@ mod key_block_size {
     use super::{BatchMetadata, Parameters, Reader, Writer2};
     use crate::{
         DynZWeight, Runtime, ZWeight,
-        circuit::runtime::tests::with_mock_process_rss,
+        circuit::runtime::tests::wait_for_memory_pressure,
         dynamic::{DynData, DynUnit, Erase},
         storage::{
             buffer_cache::CacheAccess,
@@ -2968,15 +3123,13 @@ mod key_block_size {
             FallbackIndexedWSetFactories, Spine, Trace, TraceRole, cursor::AccessHint,
             spine_async::MIN_LEVEL0_MERGE_BATCHES, test::run_in_circuit_with_storage_config,
         },
+        utils::ProcessMemory,
     };
     use feldera_storage::StoragePath;
+    use feldera_test::wait;
     use feldera_types::memory_pressure::MemoryPressure;
     use futures::executor::block_on;
-    use std::{
-        sync::Arc,
-        thread::sleep,
-        time::{Duration, Instant},
-    };
+    use std::sync::Arc;
     use tempfile::tempdir;
 
     type TwoColumns = (
@@ -2990,7 +3143,7 @@ mod key_block_size {
     #[test]
     fn a_larger_key_block_means_fewer_key_blocks() {
         let dir = tempdir().unwrap();
-        run_in_circuit_with_storage_config(config(dir.path(), Some(0), None), || {
+        run_in_circuit_with_storage_config(config(dir.path(), Some(0)), || {
             let key_blocks = |parameters: Parameters| {
                 let (_handle, path, factories) = write_keys_with(300_000, parameters);
                 let (seen, stats) = walk(&reopen(&path, &factories), AccessHint::Unknown);
@@ -3012,7 +3165,7 @@ mod key_block_size {
     #[test]
     fn value_blocks_keep_their_size_when_key_blocks_grow() {
         let dir = tempdir().unwrap();
-        run_in_circuit_with_storage_config(config(dir.path(), Some(0), None), || {
+        run_in_circuit_with_storage_config(config(dir.path(), Some(0)), || {
             let value_blocks = |parameters: Parameters| {
                 const VALUES: i64 = 100_000;
                 let factories0 = Factories::<DynData, DynData>::new::<i64, ()>();
@@ -3129,7 +3282,7 @@ mod key_block_size {
     #[test]
     fn a_spine_merges_in_its_layout() {
         let dir = tempdir().unwrap();
-        run_in_circuit_with_storage_config(config(dir.path(), Some(0), None), || {
+        run_in_circuit_with_storage_config(config(dir.path(), Some(0)), || {
             let small = merged_key_blocks_per_100k(BatchLayout::default());
             let large = merged_key_blocks_per_100k(BatchLayout {
                 key_block_bytes: Some(32 * 1024),
@@ -3167,24 +3320,20 @@ mod key_block_size {
         for batch in 0..(MIN_LEVEL0_MERGE_BATCHES + 2) as i64 {
             block_on(spine.insert(memory_batch(&factories, batch * KEYS, KEYS)));
         }
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            // A merge under a zero storage threshold writes a file; the inputs
-            // stay in memory, so the largest file is the merge that landed.
-            let merged = spine
+        // A merge under a zero storage threshold writes a file; the inputs stay
+        // in memory, so the largest file is the merge that landed.
+        let mut key_blocks = None;
+        wait("the merger to write a file", || {
+            key_blocks = spine
                 .get_batches()
                 .into_iter()
                 .filter(|batch| batch.file_path().is_some())
-                .max_by_key(|batch| batch.len_upper_bound());
-            if let Some(merged) = merged {
-                return key_blocks_per_100k(merged.file_path().unwrap());
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the merger wrote no file in a minute"
-            );
-            sleep(Duration::from_millis(20));
-        }
+                .max_by_key(|batch| batch.len_upper_bound())
+                .map(|merged| key_blocks_per_100k(merged.file_path().unwrap()));
+            key_blocks.is_some()
+        })
+        .unwrap();
+        key_blocks.unwrap()
     }
 
     /// A batch a spine spills as it is inserted, which it does from High
@@ -3195,31 +3344,24 @@ mod key_block_size {
         // 9.2 GiB against a 10 GiB ceiling reads as High: a spine spills what
         // it is handed, while a builder still builds in memory (that takes
         // Critical), so the file measured below is the spine's.
-        with_mock_process_rss(GIB * 92 / 10, || {
-            let dir = tempdir().unwrap();
-            let config = config(dir.path(), Some(0), None).with_max_rss_bytes(Some(10 * GIB));
-            run_in_circuit_with_storage_config(config, || {
-                let deadline = Instant::now() + Duration::from_secs(30);
-                while Runtime::memory_pressure().unwrap() < MemoryPressure::High {
-                    assert!(
-                        Instant::now() < deadline,
-                        "the runtime never saw the pinned RSS"
-                    );
-                    sleep(Duration::from_millis(50));
-                }
-                let small = spilled_key_blocks_per_100k(BatchLayout::default());
-                let large = spilled_key_blocks_per_100k(BatchLayout {
-                    key_block_bytes: Some(32 * 1024),
-                });
-                assert!(
-                    small >= 80,
-                    "{small} key blocks per 100k keys in the default layout"
-                );
-                assert!(
-                    large * 3 <= small,
-                    "32 KiB key blocks gave {large} key blocks per 100k keys against {small}"
-                );
+        let dir = tempdir().unwrap();
+        let config = config(dir.path(), Some(0))
+            .with_process_memory(&ProcessMemory::with_rss_bytes(GIB * 92 / 10))
+            .with_max_rss_bytes(Some(10 * GIB));
+        run_in_circuit_with_storage_config(config, || {
+            wait_for_memory_pressure(&Runtime::runtime().unwrap(), MemoryPressure::High);
+            let small = spilled_key_blocks_per_100k(BatchLayout::default());
+            let large = spilled_key_blocks_per_100k(BatchLayout {
+                key_block_bytes: Some(32 * 1024),
             });
+            assert!(
+                small >= 80,
+                "{small} key blocks per 100k keys in the default layout"
+            );
+            assert!(
+                large * 3 <= small,
+                "32 KiB key blocks gave {large} key blocks per 100k keys against {small}"
+            );
         });
     }
 

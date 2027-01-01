@@ -13,9 +13,8 @@
 import { flushSync } from 'svelte'
 import { afterEach, describe, expect, it } from 'vitest'
 import { render } from 'vitest-browser-svelte'
+import { nextFrames } from '#lib/functions/vitest/eventLoop.ts'
 import ReverseScrollFixture from './ReverseScrollFixture.svelte'
-
-const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
 
 let mounted: { unmount: () => Promise<void> } | undefined
 let mountTarget: HTMLDivElement | undefined
@@ -57,8 +56,7 @@ describe('useReverseScrollContainer', () => {
     // Settle first: the scroll event for the mount scroll has to be delivered while the content is
     // still 1000px tall, or `onscroll` reports "not the bottom" and the resize below queues no
     // scroll pass at all - leaving nothing for this test to race.
-    await nextFrame()
-    await nextFrame()
+    await nextFrames(2)
     expect(container.scrollTop).toBe(800)
 
     component.setContentHeight(4000)
@@ -67,16 +65,13 @@ describe('useReverseScrollContainer', () => {
     // callbacks, so its scroll pass is queued for the next frame. Two frames land us in that next
     // frame with the pass still pending: this callback was registered a frame earlier than the
     // observer's, and a microtask checkpoint runs between the two.
-    await nextFrame()
-    await nextFrame()
+    await nextFrames(2)
 
     // What LogList does when a search hits a match: give up the bottom, then scroll to the row.
     component.scroll.stickToBottom = false
     container.scrollTop = 500
 
-    await nextFrame()
-    await nextFrame()
-    await nextFrame()
+    await nextFrames(3)
     expect(container.scrollTop).toBe(500)
   })
 })

@@ -83,6 +83,7 @@ pub fn q4(_circuit: &mut RootCircuit, input: NexmarkStream) -> Q4Stream {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::{

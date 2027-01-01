@@ -14,10 +14,11 @@ import uuid
 from contextlib import contextmanager
 from typing import Iterator
 
-from confluent_kafka import Producer
+from confluent_kafka import Consumer, KafkaError, Producer
 from confluent_kafka.admin import AdminClient, NewTopic
 
 from tests import KAFKA_BOOTSTRAP
+from tests.wait import WAIT_LIMIT_S, wait_for_condition
 
 # Tells the broker to apply its own `default.replication.factor` (KIP-464).
 # The CI cluster's default is 3, with `min.insync.replicas` 2, so a topic stays
@@ -50,9 +51,13 @@ def kafka_producer() -> Producer:
     return Producer({"bootstrap.servers": KAFKA_BOOTSTRAP, "enable.idempotence": True})
 
 
-def create_topic(
-    admin: AdminClient, topic: str, timeout_s: float = 30.0, num_partitions: int = 1
-) -> None:
+def flush(producer: Producer) -> None:
+    """Wait until the broker has all the messages of the producer."""
+    unsent = producer.flush(timeout=WAIT_LIMIT_S)
+    assert unsent == 0, f"the broker did not take {unsent} messages"
+
+
+def create_topic(admin: AdminClient, topic: str, num_partitions: int = 1) -> None:
     """Create a topic with the broker's default replication factor.
 
     A topic with one replica goes offline while its broker restarts, and
@@ -62,7 +67,6 @@ def create_topic(
     Args:
         admin: Client of the cluster to create the topic in.
         topic: Name of the new topic.
-        timeout_s: How long to wait for the broker to create the topic.
         num_partitions: Number of partitions of the new topic.
 
     Returns:
@@ -77,7 +81,51 @@ def create_topic(
             )
         ]
     )
-    futures[topic].result(timeout=timeout_s)
+    futures[topic].result(timeout=WAIT_LIMIT_S)
+
+
+def consume_all(topic: str) -> list[tuple[bytes | None, bytes | None]]:
+    """Read every message that the single partition of a topic holds.
+
+    Args:
+        topic: Name of the topic to read from its first offset.
+
+    Returns:
+        The key and the value of each message, in the order of the partition.
+    """
+    consumer = Consumer(
+        {
+            "bootstrap.servers": KAFKA_BOOTSTRAP,
+            "group.id": f"test-{uuid.uuid4().hex}",
+            "auto.offset.reset": "earliest",
+            # Reports the end of the partition, which ends the loop below.
+            "enable.partition.eof": True,
+            "enable.auto.commit": False,
+        }
+    )
+    consumer.subscribe([topic])
+    messages = []
+
+    def reached_end() -> bool:
+        message = consumer.poll(timeout=1.0)
+        if message is None:
+            return False
+        if message.error():
+            if message.error().code() == KafkaError._PARTITION_EOF:
+                return True
+            raise RuntimeError(f"Kafka consumer error: {message.error()}")
+        messages.append((message.key(), message.value()))
+        return False
+
+    try:
+        wait_for_condition(
+            f"the consumer reaches the end of topic '{topic}'",
+            reached_end,
+            poll_interval_s=0,
+        )
+    finally:
+        consumer.close()
+    return messages
 
 
 def delete_topic_best_effort(admin: AdminClient, topic: str) -> None:

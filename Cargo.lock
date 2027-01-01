@@ -4382,6 +4382,7 @@ dependencies = [
  "feldera-samply",
  "feldera-size-of",
  "feldera-storage",
+ "feldera-test",
  "feldera-types",
  "futures",
  "futures-util",
@@ -5616,6 +5617,7 @@ dependencies = [
  "directories",
  "feldera-datetime",
  "feldera-rest-api",
+ "feldera-test",
  "feldera-types",
  "futures",
  "futures-util",
@@ -5671,6 +5673,7 @@ dependencies = [
  "feldera-datetime",
  "feldera-fxp",
  "feldera-storage",
+ "feldera-test",
  "feldera-types",
  "futures",
  "jiff",
@@ -5787,6 +5790,7 @@ dependencies = [
  "feldera-datetime",
  "feldera-sqllib",
  "feldera-storage",
+ "feldera-test",
  "feldera-types",
  "futures-util",
  "iceberg",
@@ -5879,6 +5883,7 @@ version = "0.402.0"
 dependencies = [
  "bytes",
  "feldera-datetime",
+ "feldera-test",
  "feldera-types",
  "http 1.4.2",
  "log",
@@ -5992,6 +5997,13 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "feldera-test"
+version = "0.402.0"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]
@@ -9391,6 +9403,7 @@ dependencies = [
  "feldera-ir",
  "feldera-mtls",
  "feldera-observability",
+ "feldera-test",
  "feldera-types",
  "flate2",
  "fs_extra",

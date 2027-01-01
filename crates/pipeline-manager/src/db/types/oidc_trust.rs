@@ -73,6 +73,7 @@ pub fn claim_matches(pattern: &str, value: &str) -> bool {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::claim_matches;
 

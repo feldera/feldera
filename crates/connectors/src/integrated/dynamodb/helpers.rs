@@ -327,8 +327,8 @@ struct ChunkRetries<'a> {
     endpoint_name: &'a str,
     /// Retries so far.
     retries: usize,
-    /// When the first retry started: the chunk's time in the loop.
-    first_retry: Option<Instant>,
+    /// When the first retry started: the chunk's time in the loop, on the clock of the delays.
+    first_retry: Option<tokio::time::Instant>,
 }
 
 impl<'a> ChunkRetries<'a> {
@@ -383,7 +383,9 @@ impl<'a> ChunkRetries<'a> {
             return Err(error);
         }
         self.retries += 1;
-        let first_retry = *self.first_retry.get_or_insert_with(Instant::now);
+        let first_retry = *self
+            .first_retry
+            .get_or_insert_with(tokio::time::Instant::now);
         let description = format!(
             "retrying {} for {outstanding} item(s) (retry {}{}): {cause}",
             self.operation,
@@ -943,8 +945,10 @@ pub(crate) fn client_config(config: &DynamoDBWriterConfig) -> aws_sdk_dynamodb::
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+    use crate::integrated::dynamodb::health::test::RecordingPublisher;
     use aws_sdk_dynamodb::error::ErrorMetadata;
     use aws_sdk_dynamodb::types::Put;
     use aws_sdk_dynamodb::types::error::{
@@ -954,7 +958,9 @@ mod tests {
     use aws_smithy_runtime_api::http::{Response, StatusCode};
     use aws_smithy_types::body::SdkBody;
     use aws_smithy_types::retry::ErrorKind;
+    use futures::poll;
     use std::fmt;
+    use std::pin::pin;
 
     /// A throwaway transact item; the partition logic never inspects its contents.
     fn put_item(id: &str) -> TransactWriteItem {
@@ -1470,6 +1476,31 @@ mod tests {
         let unbounded = RetryPolicy::new(None);
         assert!(!unbounded.exhausted(1_000_000));
         assert_eq!(unbounded.budget(), "");
+    }
+
+    /// The endpoint turns unhealthy when a chunk reaches the threshold, during
+    /// the wait for a retry, and not before.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_retry_loop_turns_unhealthy_at_the_threshold() {
+        let policy = RetryPolicy::with_delay(None, Arc::new(|_| Box::pin(std::future::pending())));
+        let metrics = Arc::new(DynamoDBOutputMetrics::default());
+        let publisher = RecordingPublisher::default();
+        let health = RetryHealth::new(Box::new(publisher.clone()), metrics.clone());
+        let mut chunk = ChunkRetries::new(&policy, &metrics, &health, "BatchWriteItem", "out");
+        let mut retry = pin!(chunk.retry_or_give_up(1, "throttled"));
+
+        assert!(poll!(retry.as_mut()).is_pending());
+        tokio::time::advance(UNHEALTHY_AFTER - Duration::from_millis(1)).await;
+        assert!(poll!(retry.as_mut()).is_pending());
+        assert!(publisher.reports().is_empty());
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(poll!(retry.as_mut()).is_pending());
+        let reports = publisher.reports();
+        assert!(
+            matches!(&reports[..], [Err(cause)] if cause.contains("retry 1")),
+            "{reports:?}"
+        );
     }
 
     #[test]

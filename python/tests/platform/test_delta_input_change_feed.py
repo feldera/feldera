@@ -27,7 +27,6 @@ Three fixtures, all from ``fixtures/change_data_feed.py``:
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from typing import NamedTuple
 
 from feldera import PipelineBuilder
@@ -40,7 +39,8 @@ from feldera.testutils import (
 )
 
 from tests import TEST_CLIENT
-from tests.utils import DeltaTestLocation, ensure_delta_spark_fixture
+from tests.delta_spark import DeltaSparkFixture
+from tests.utils import DeltaTestLocation
 
 
 TABLE = "change_feed_data"
@@ -87,14 +87,6 @@ EXTRA_VALUE = "set"
 OFF_UPDATE_INPUT_RECORDS = TOTAL_ROWS + 2 * TOTAL_ROWS
 AUTO_UPDATE_INPUT_RECORDS = TOTAL_ROWS + 2
 
-# Bump to invalidate cached fixture copies when the builder changes.
-FIXTURE_VERSION = "change_feed_plain_v2"
-DV_FIXTURE_VERSION = "change_feed_dv_partitioned_v2"
-MAPPED_FIXTURE_VERSION = "change_feed_column_mapped_v2"
-ADD_COLUMN_FIXTURE_VERSION = "change_feed_add_column_v1"
-
-_FIXTURE_BUILDER = Path(__file__).parent / "fixtures" / "change_data_feed.py"
-
 
 def _log_has_cdc_entries(loc: DeltaTestLocation) -> bool:
     """Return True when any Delta log entry references a change data file.
@@ -118,6 +110,25 @@ def _log_has_cdc_entries(loc: DeltaTestLocation) -> bool:
             if action.get("cdc"):
                 return True
     return False
+
+
+def _fixture(subpath: str, *flags: str) -> DeltaSparkFixture:
+    return DeltaSparkFixture(
+        subpath,
+        "change_data_feed.py",
+        (TOTAL_ROWS, EXPECTED_ACTIVE, *flags),
+        is_present=_log_has_cdc_entries,
+    )
+
+
+PLAIN_FIXTURE = _fixture("change_feed_plain_v2")
+DV_FIXTURE = _fixture(
+    "change_feed_dv_partitioned_v2", "--deletion-vectors", "--partitioned"
+)
+MAPPED_FIXTURE = _fixture(
+    "change_feed_column_mapped_v2", "--partitioned", "--column-mapping"
+)
+ADD_COLUMN_FIXTURE = _fixture("change_feed_add_column_v1", "--add-column")
 
 
 def _build_sql(loc: DeltaTestLocation, *, columns: str, extra_config: dict) -> str:
@@ -177,7 +188,7 @@ def _run_to_completion(
         ),
     ).create_or_replace()
     pipeline.start()
-    pipeline.wait_for_completion(force_stop=False, timeout_s=600)
+    pipeline.wait_for_completion()
 
     # `grp` is only selected for a partitioned fixture; the unpartitioned SQL
     # table does not declare the column.
@@ -226,33 +237,15 @@ def _ingest(
     mode: str,
     version: int,
     end_version: int,
-    fixture_version: str = FIXTURE_VERSION,
-    deletion_vectors: bool = False,
+    fixture: DeltaSparkFixture = PLAIN_FIXTURE,
     partitioned: bool = False,
-    column_mapping: bool = False,
     add_column: bool = False,
     change_feed: str = "auto",
     columns: str = "id BIGINT NOT NULL, name VARCHAR, value DOUBLE",
 ) -> ChangeFeedIngest:
     """Ensure the fixture exists, replay `version`..`end_version`, summarize."""
-    flags = (
-        (["--deletion-vectors"] if deletion_vectors else [])
-        + (["--partitioned"] if partitioned else [])
-        + (["--column-mapping"] if column_mapping else [])
-        + (["--add-column"] if add_column else [])
-    )
-    loc = DeltaTestLocation.create(
-        pipeline_name,
-        mode=mode,
-        stable_subpath=fixture_version,
-    )
+    loc = fixture.location(mode)
     try:
-        ensure_delta_spark_fixture(
-            loc,
-            _FIXTURE_BUILDER,
-            [TOTAL_ROWS, EXPECTED_ACTIVE, *flags],
-            is_present=_log_has_cdc_entries,
-        )
         return _run_to_completion(
             pipeline_name,
             _build_sql(
@@ -291,7 +284,7 @@ def test_delta_input_change_feed_added_column(pipeline_name):
         mode="snapshot_and_follow",
         version=CREATE_VERSION,
         end_version=EXTRA_UPDATE_VERSION,
-        fixture_version=ADD_COLUMN_FIXTURE_VERSION,
+        fixture=ADD_COLUMN_FIXTURE,
         add_column=True,
         columns="id BIGINT NOT NULL, name VARCHAR, value DOUBLE, extra VARCHAR",
     )
@@ -468,8 +461,7 @@ def test_delta_input_change_feed_deletion_vector_delete(pipeline_name):
         mode="snapshot_and_follow",
         version=CREATE_VERSION,
         end_version=DELETE_VERSION,
-        fixture_version=DV_FIXTURE_VERSION,
-        deletion_vectors=True,
+        fixture=DV_FIXTURE,
         partitioned=True,
         columns="id BIGINT NOT NULL, name VARCHAR, value DOUBLE, grp VARCHAR",
     )
@@ -515,8 +507,7 @@ def test_delta_input_change_feed_partition_column(pipeline_name):
             mode="snapshot_and_follow",
             version=CREATE_VERSION,
             end_version=DELETE_VERSION,
-            fixture_version=DV_FIXTURE_VERSION,
-            deletion_vectors=True,
+            fixture=DV_FIXTURE,
             partitioned=True,
             columns="id BIGINT NOT NULL, name VARCHAR, value DOUBLE, grp VARCHAR",
         ),
@@ -547,9 +538,8 @@ def test_delta_input_change_feed_column_mapping(pipeline_name):
         mode="snapshot_and_follow",
         version=CREATE_VERSION,
         end_version=DELETE_VERSION,
-        fixture_version=MAPPED_FIXTURE_VERSION,
+        fixture=MAPPED_FIXTURE,
         partitioned=True,
-        column_mapping=True,
         columns="id BIGINT NOT NULL, name VARCHAR, value DOUBLE, grp VARCHAR",
     )
 

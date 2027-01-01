@@ -67,3 +67,6 @@ harness = false
 [package.metadata.cargo-machete]
 # The md-5 package's library is named md5, which cargo-machete cannot match.
 ignored = ["md-5"]
+
+[lints]
+workspace = true

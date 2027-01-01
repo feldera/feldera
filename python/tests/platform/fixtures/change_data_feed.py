@@ -1,6 +1,6 @@
 """Build Delta tables that record a Change Data Feed, for the `change_feed` input tests.
 
-``tests.utils.ensure_delta_spark_fixture`` runs this as a subprocess::
+``tests.delta_spark`` runs this as a subprocess::
 
     uv run --with "delta-spark>=4.2,<5" python change_data_feed.py \\
         <dest> <total_rows> <expected_active> \\

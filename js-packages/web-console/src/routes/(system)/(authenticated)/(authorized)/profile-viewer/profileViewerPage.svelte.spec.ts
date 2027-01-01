@@ -10,6 +10,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { render } from 'vitest-browser-svelte'
+import { nextTask } from '#lib/functions/vitest/eventLoop.ts'
 
 const { PLATFORM_VERSION } = vi.hoisted(() => ({ PLATFORM_VERSION: '1.0.0' }))
 
@@ -301,7 +302,7 @@ describe('profile viewer — uploaded bundles', () => {
 
     await expect.poll(() => pickSupportBundle.mock.calls.length).toBe(1)
     // Let the dismissed pick settle before checking that nothing moved.
-    await new Promise((resolve) => setTimeout(resolve))
+    await nextTask()
     expect(addToBundleHistory).not.toHaveBeenCalled()
     expect(processProfileFiles).not.toHaveBeenCalled()
     expect(goto).not.toHaveBeenCalled()

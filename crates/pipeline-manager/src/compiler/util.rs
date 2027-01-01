@@ -791,6 +791,7 @@ impl DiskSpace {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::compiler::util::{
         CleanupDecision, DirectoryContent, checksum_buffer, checksum_file,
@@ -804,10 +805,10 @@ mod test {
     use crate::db::types::pipeline::PipelineId;
     use crate::db::types::version::Version;
     use std::fs::Metadata;
+    use std::path::Path;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::SystemTime;
     use tokio::fs;
-    use tokio::time::sleep;
     use uuid::Uuid;
 
     #[tokio::test]
@@ -938,6 +939,11 @@ mod test {
         );
     }
 
+    fn set_modified_long_ago(path: &Path) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+    }
+
     #[tokio::test]
     async fn checksum_based_file_copying() {
         let tempdir = tempfile::tempdir().unwrap();
@@ -963,8 +969,7 @@ mod test {
         create_new_file_with_content(&dir_path.join("file3.txt"), "b")
             .await
             .unwrap();
-        let metadata3_before = fs::metadata(&dir_path.join("file3.txt")).await.unwrap();
-        sleep(Duration::from_millis(5)).await; // Shortly sleep to be sure clock progress
+        set_modified_long_ago(&dir_path.join("file3.txt"));
         copy_file_if_checksum_differs(&dir_path.join("file1.txt"), &dir_path.join("file3.txt"))
             .await
             .unwrap();
@@ -975,17 +980,13 @@ mod test {
             "a"
         );
         let metadata3_after = fs::metadata(&dir_path.join("file3.txt")).await.unwrap();
-        assert_ne!(
-            metadata3_before.modified().unwrap(),
-            metadata3_after.modified().unwrap(),
-        );
+        assert_ne!(metadata3_after.modified().unwrap(), SystemTime::UNIX_EPOCH);
 
         // File exists, but is the same so is not overwritten (modified timestamp does not change)
         create_new_file_with_content(&dir_path.join("file4.txt"), "a")
             .await
             .unwrap();
-        let metadata4_before = fs::metadata(&dir_path.join("file4.txt")).await.unwrap();
-        sleep(Duration::from_millis(5)).await; // Shortly sleep to be sure clock progress
+        set_modified_long_ago(&dir_path.join("file4.txt"));
         copy_file_if_checksum_differs(&dir_path.join("file1.txt"), &dir_path.join("file4.txt"))
             .await
             .unwrap();
@@ -996,10 +997,7 @@ mod test {
             "a"
         );
         let metadata4_after = fs::metadata(&dir_path.join("file4.txt")).await.unwrap();
-        assert_eq!(
-            metadata4_before.modified().unwrap(),
-            metadata4_after.modified().unwrap(),
-        );
+        assert_eq!(metadata4_after.modified().unwrap(), SystemTime::UNIX_EPOCH);
     }
 
     #[tokio::test]

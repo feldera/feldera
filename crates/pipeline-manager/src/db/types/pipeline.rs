@@ -647,6 +647,7 @@ pub struct ExtendedPipelineDescrEventInfo {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{
         ClientMetadata, PatchClientMetadata, parse_string_as_runtime_desired_status,

@@ -466,6 +466,7 @@ pub(crate) async fn create_tenant(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{parse_tenant_id, parse_user_id};
     use crate::db::error::DBError;

@@ -333,6 +333,7 @@ pub(crate) fn validate_storage_status_details(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{
         MAXIMUM_API_KEY_NAME_LENGTH, MAXIMUM_CONNECTOR_NAME_LENGTH, MAXIMUM_DESCRIPTION_LENGTH,
@@ -779,6 +780,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod log_test {
     use super::validate_deployment_config;
     use crate::test_log_capture::Capture;

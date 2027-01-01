@@ -19,7 +19,8 @@ vi.mock('#lib/services/supportBundleHistory.ts', async (importOriginal) => ({
   observeBundleHistory
 }))
 
-// This import follows the vi.mock call above, so that the mock is in place.
+// These imports follow the vi.mock call above, so that the mock is in place.
+import { watch } from '#lib/services/testSupportBundleHelpers.ts'
 import { useSupportBundleHistory } from './useSupportBundleHistory.svelte'
 
 const actualHistory = await vi.importActual<typeof import('#lib/services/supportBundleHistory.ts')>(
@@ -37,11 +38,8 @@ const readInAnEffect = () => {
 
 const add = (name: string) => actualHistory.addToBundleHistory(new File(['archive'], name))
 
-/**
- * Long enough for an unwanted update to have arrived, had one been coming, and for
- * `createSubscriber` to count a destroyed reader down. It does that in a microtask.
- */
-const settle = () => new Promise((resolve) => setTimeout(resolve, 100))
+const namesOf = ({ current }: ReturnType<typeof useSupportBundleHistory>) =>
+  current.map((entry) => entry.name)
 
 describe('useSupportBundleHistory', () => {
   beforeEach(async () => {
@@ -56,9 +54,7 @@ describe('useSupportBundleHistory', () => {
     const { history, stop } = readInAnEffect()
 
     try {
-      await vi.waitFor(() =>
-        expect(history.current.map((entry) => entry.name)).toEqual(['already-there.zip'])
-      )
+      await expect.poll(() => namesOf(history)).toEqual(['already-there.zip'])
     } finally {
       stop()
     }
@@ -68,12 +64,10 @@ describe('useSupportBundleHistory', () => {
     const { history, stop } = readInAnEffect()
 
     try {
-      await vi.waitFor(() => expect(history.current).toHaveLength(0))
+      await expect.poll(() => history.current).toHaveLength(0)
       await add('added-later.zip')
 
-      await vi.waitFor(() =>
-        expect(history.current.map((entry) => entry.name)).toEqual(['added-later.zip'])
-      )
+      await expect.poll(() => namesOf(history)).toEqual(['added-later.zip'])
     } finally {
       stop()
     }
@@ -84,16 +78,21 @@ describe('useSupportBundleHistory', () => {
     const { history, stop } = readInAnEffect()
     // On the name, not the length: `current` still holds the list the previous test
     // left behind, which is also one entry long.
-    await vi.waitFor(() =>
-      expect(history.current.map((entry) => entry.name)).toEqual(['before.zip'])
-    )
+    await expect.poll(() => namesOf(history)).toEqual(['before.zip'])
 
     stop()
-    await settle()
-    await add('after.zip')
-    await settle()
+    // A watcher of the history shows when the write has reached the subscribers.
+    const watcher = watch(actualHistory.observeBundleHistory())
+    try {
+      await add('after.zip')
+      await expect
+        .poll(() => watcher.seen.at(-1)?.map((entry) => entry.name))
+        .toContain('after.zip')
+    } finally {
+      watcher.stop()
+    }
 
-    expect(history.current.map((entry) => entry.name)).toEqual(['before.zip'])
+    expect(namesOf(history)).toEqual(['before.zip'])
   })
 
   it('holds an empty history when the database cannot be read', async () => {
@@ -109,7 +108,7 @@ describe('useSupportBundleHistory', () => {
     const { history, stop } = readInAnEffect()
 
     try {
-      await vi.waitFor(() => expect(history.current).toEqual([]))
+      await expect.poll(() => history.current).toEqual([])
     } finally {
       stop()
     }

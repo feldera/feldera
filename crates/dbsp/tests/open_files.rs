@@ -2,6 +2,7 @@
 //!
 //! This test reads process-wide counters, so it must be the only test in this
 //! file: a second test would run concurrently and count into the same totals.
+#![deny(clippy::disallowed_methods)]
 
 use dbsp::circuit::metrics::FILES_OPEN;
 use dbsp::storage::backend::posixio_impl::PosixBackend;

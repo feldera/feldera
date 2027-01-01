@@ -273,6 +273,7 @@ impl TableProvider for SnapshotGroupsProvider {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{chunk_ranges, was_read, SnapshotPosition};
 

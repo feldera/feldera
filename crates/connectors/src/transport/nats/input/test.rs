@@ -3,30 +3,35 @@
 //! `nats_input` and `nats_pipeline` cover the connector with an engine.
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod auth_tests;
 pub mod control_tests;
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod custom_tests;
 pub mod hardening_tests;
 pub mod jetstream_proxy;
 pub mod mock_tests;
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod util {
-    use anyhow::{Result as AnyResult, anyhow};
-    use async_nats::{self, Client, jetstream};
-    use nix::{
-        sys::wait::{WaitPidFlag, WaitStatus, waitpid},
-        unistd::Pid,
-    };
-    use serde::{Deserialize, Serialize};
+    use super::jetstream_proxy::JetStreamProxy;
+    use anyhow::{Result as AnyResult, bail};
+    use async_nats::{ConnectOptions, jetstream};
+    use feldera_adapterlib::test::{default_timeout, wait};
+    use futures::TryStreamExt;
+    use serde::Deserialize;
+    use serde_json::Value as JsonValue;
     use std::{
         fs,
+        future::Future,
         path::PathBuf,
         process::{Child, Command, Stdio},
-        time::{Duration, Instant},
+        time::Duration,
     };
     use tempfile::TempDir;
+    use tokio::runtime::Runtime;
 
     /// The JetStream stream that the NATS suites read.
     pub const STREAM_NAME: &str = "str";
@@ -34,8 +39,10 @@ pub mod util {
     /// The subject of [`STREAM_NAME`].
     pub const SUBJECT_NAME: &str = "sub";
 
-    /// How long to wait for a spawned `nats-server` to bind its client port.
-    const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+    /// The time limit of a request that must not fail on a slow machine.
+    pub fn patient_timeout() -> Duration {
+        default_timeout()
+    }
 
     /// A running `nats-server`, killed when the guard is dropped.
     ///
@@ -71,67 +78,35 @@ pub mod util {
         /// would not: it also succeeds against an unrelated server that already
         /// held the port.
         fn wait_until_ready(&mut self) -> AnyResult<String> {
-            let deadline = Instant::now() + STARTUP_TIMEOUT;
-            loop {
-                // Parse before checking liveness, so a server that became ready
-                // and then died still counts as started. Parsing on every poll
-                // also tolerates reading the file while it is still being
+            let mut addr = None;
+            let mut exit_status = None;
+            // The outcome is in `addr` and `exit_status`.
+            let _ = wait("the server to start", || {
+                // Check for the exit before parsing, so a server that became
+                // ready and then died still counts as started. Parsing on every
+                // poll also tolerates reading the file while it is still being
                 // written: a partial read simply does not parse yet.
-                if let Some(addr) = fs::read_to_string(&self.ports_file)
+                exit_status = self.process.try_wait().transpose();
+                addr = fs::read_to_string(&self.ports_file)
                     .ok()
-                    .and_then(|content| parse_ports_file(&content))
-                {
-                    return Ok(addr);
-                }
-                if let Some(status) = self.process.try_wait()? {
-                    return Err(anyhow!(
-                        "nats-server exited with {status} before it became ready; log:\n{}",
-                        self.log()
-                    ));
-                }
-                if Instant::now() >= deadline {
-                    return Err(anyhow!(
-                        "nats-server did not report a bound port within {STARTUP_TIMEOUT:?}; log:\n{}",
-                        self.log()
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(10));
+                    .and_then(|content| parse_ports_file(&content));
+                addr.is_some() || exit_status.is_some()
+            });
+            match (addr, exit_status.transpose()?) {
+                (Some(addr), _) => Ok(addr),
+                (None, Some(status)) => bail!(
+                    "nats-server exited with {status} before it became ready; log:\n{}",
+                    self.log()
+                ),
+                (None, None) => bail!(
+                    "nats-server did not report a bound port; log:\n{}",
+                    self.log()
+                ),
             }
         }
 
         fn log(&self) -> String {
             fs::read_to_string(&self.log_path).unwrap_or_else(|e| format!("<unreadable: {e}>"))
-        }
-
-        /// Suspends the server with SIGSTOP. Its sockets stay open, so
-        /// requests time out instead of failing fast, as on a stalled cluster.
-        ///
-        /// On Linux the server's threads can run on for a moment after the
-        /// signal and answer one more request, so this waits until all of them
-        /// have stopped.
-        pub fn freeze(&self) -> AnyResult<()> {
-            self.signal("STOP")?;
-            let pid = Pid::from_raw(self.process.id().try_into()?);
-            match waitpid(pid, Some(WaitPidFlag::WUNTRACED))? {
-                WaitStatus::Stopped(..) => Ok(()),
-                status => Err(anyhow!("nats-server did not stop: {status:?}")),
-            }
-        }
-
-        /// Resumes a server suspended by [`Self::freeze`].
-        pub fn thaw(&self) -> AnyResult<()> {
-            self.signal("CONT")
-        }
-
-        fn signal(&self, signal: &str) -> AnyResult<()> {
-            let status = Command::new("kill")
-                .arg(format!("-{signal}"))
-                .arg(self.process.id().to_string())
-                .status()?;
-            if !status.success() {
-                return Err(anyhow!("kill -{signal} failed with {status}"));
-            }
-            Ok(())
         }
     }
 
@@ -208,135 +183,191 @@ pub mod util {
     }
 
     /// Like [`start_nats_and_get_address`], with extra `nats-server` command
-    /// line arguments (e.g. authorization flags).
+    /// line arguments (e.g. a configuration file).
     pub fn start_nats_with_args(extra_args: &[&str]) -> AnyResult<(ProcessKillGuard, String)> {
-        const MAX_ATTEMPTS: usize = 2;
         const RANDOM_PORT: &str = "-1";
+        spawn_nats_server(RANDOM_PORT, extra_args)
+    }
 
-        let mut last_error: Option<anyhow::Error> = None;
-        for attempt in 1..=MAX_ATTEMPTS {
-            match spawn_nats_server(RANDOM_PORT, extra_args) {
-                Ok(result) => return Ok(result),
-                Err(error) => {
-                    last_error = Some(error);
-                    if attempt < MAX_ATTEMPTS {
-                        std::thread::sleep(Duration::from_millis(250));
-                    }
-                }
-            }
+    /// Connects to the server at `nats_url`. No request of the returned context
+    /// fails because the machine is slow.
+    async fn connect(nats_url: &str) -> AnyResult<jetstream::Context> {
+        let client = ConnectOptions::new()
+            .connection_timeout(patient_timeout())
+            .request_timeout(Some(patient_timeout()))
+            .connect(nats_url)
+            .await?;
+        let mut js = jetstream::new(client);
+        js.set_timeout(patient_timeout());
+        Ok(js)
+    }
+
+    /// A running server and the test's own connection to it.
+    struct NatsServer {
+        _process: ProcessKillGuard,
+        url: String,
+        js: jetstream::Context,
+    }
+
+    impl NatsServer {
+        fn start(rt: &Runtime) -> AnyResult<Self> {
+            let (_process, url) = start_nats_and_get_address()?;
+            let js = rt.block_on(connect(&url))?;
+            Ok(Self { _process, url, js })
         }
 
-        Err(last_error.expect("at least one attempt should have failed"))
-    }
-
-    /// Start a server on a specific port, as tests do when restarting a killed
-    /// server at the address its connector is configured with.
-    ///
-    /// Fails if the port is no longer available. Nothing reserves the port while
-    /// the server is down, so an unrelated process may take it; failing here
-    /// reports that directly instead of letting a later action time out against
-    /// a foreign server.
-    pub fn start_nats_on_port(port: u16) -> AnyResult<(ProcessKillGuard, String)> {
-        let (guard, addr) = spawn_nats_server(&port.to_string(), &[])
-            .map_err(|e| e.context(format!("failed to restart nats-server on port {port}")))?;
-
-        if !addr.ends_with(&format!(":{port}")) {
-            return Err(anyhow!(
-                "nats-server was asked for port {port} but bound {addr}"
-            ));
-        }
-        Ok((guard, addr))
-    }
-
-    pub async fn wait_for_nats_ready(addr: &str, timeout: Duration) -> anyhow::Result<Client> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match async_nats::connect(addr).await {
-                Ok(client) => return Ok(client),
-                Err(_) if Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(100)).await
-                }
-                Err(e) => return Err(anyhow::anyhow!("Timeout waiting for NATS: {e}")),
-            }
-        }
-    }
-
-    pub async fn create_stream(nats_url: &str, stream: &str, subject: &str) -> AnyResult<()> {
-        let client = wait_for_nats_ready(nats_url, Duration::from_secs(5)).await?;
-        let js = jetstream::new(client);
-        js.create_stream(jetstream::stream::Config {
-            name: stream.to_string(),
-            subjects: vec![subject.to_string()],
-            storage: jetstream::stream::StorageType::Memory,
-            ..Default::default()
-        })
-        .await?;
-        Ok(())
-    }
-
-    pub async fn publish_json<T: Serialize>(
-        nats_url: &str,
-        subject: &str,
-        values: &[T],
-    ) -> AnyResult<()> {
-        let client = wait_for_nats_ready(nats_url, Duration::from_secs(5)).await?;
-        let js = jetstream::new(client);
-        let subject = subject.to_string();
-        for val in values {
-            let ack = js
-                .publish(subject.clone(), serde_json::to_string(val)?.into())
+        /// Creates the stream [`STREAM_NAME`] on [`SUBJECT_NAME`].
+        async fn create_stream(&self) -> AnyResult<()> {
+            self.js
+                .create_stream(jetstream::stream::Config {
+                    name: STREAM_NAME.to_string(),
+                    subjects: vec![SUBJECT_NAME.to_string()],
+                    storage: jetstream::stream::StorageType::Memory,
+                    ..Default::default()
+                })
                 .await?;
-            ack.await?;
+            Ok(())
         }
-        Ok(())
-    }
 
-    pub async fn purge_stream(nats_url: &str, stream: &str) -> AnyResult<()> {
-        let client = wait_for_nats_ready(nats_url, Duration::from_secs(5)).await?;
-        let js = jetstream::new(client);
-        let stream = js.get_stream(stream).await?;
-        stream.purge().await?;
-        Ok(())
-    }
-
-    pub async fn delete_stream(nats_url: &str, stream: &str) -> AnyResult<()> {
-        let client = wait_for_nats_ready(nats_url, Duration::from_secs(5)).await?;
-        let js = jetstream::new(client);
-        js.delete_stream(stream).await?;
-        Ok(())
-    }
-
-    /// Lists the consumers that currently exist on `stream`, as seen by the
-    /// server.
-    pub async fn list_consumers(
-        nats_url: &str,
-        stream: &str,
-    ) -> AnyResult<Vec<jetstream::consumer::Info>> {
-        use futures::TryStreamExt;
-
-        let client = wait_for_nats_ready(nats_url, Duration::from_secs(5)).await?;
-        let js = jetstream::new(client);
-        let stream = js.get_stream(stream).await?;
-        let consumers = stream.consumers().try_collect().await?;
-        Ok(consumers)
-    }
-
-    /// Deletes every consumer on `stream`, as an operator cleaning up
-    /// consumers by name prefix would.
-    pub async fn delete_consumers(nats_url: &str, stream: &str) -> AnyResult<usize> {
-        let consumers = list_consumers(nats_url, stream).await?;
-        let client = wait_for_nats_ready(nats_url, Duration::from_secs(5)).await?;
-        let js = jetstream::new(client);
-        for info in &consumers {
-            js.delete_consumer_from_stream(&info.name, stream).await?;
+        async fn publish(&self, records: &[JsonValue]) -> AnyResult<()> {
+            for record in records {
+                let ack = self.js.publish(SUBJECT_NAME, record.to_string().into());
+                ack.await?.await?;
+            }
+            Ok(())
         }
-        Ok(consumers.len())
+    }
+
+    /// A `nats-server` with a [`JetStreamProxy`] in front of it. Connectors
+    /// connect to the proxy, while the test's own requests go to the server.
+    pub struct NatsFixture {
+        pub proxy: JetStreamProxy,
+        /// The proxy forwards new connections to the last one.
+        servers: Vec<NatsServer>,
+        rt: Runtime,
+    }
+
+    impl NatsFixture {
+        pub fn start() -> AnyResult<Self> {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            let proxy = JetStreamProxy::start(&rt)?;
+            let server = NatsServer::start(&rt)?;
+            proxy.set_upstream(Some(&server.url));
+            Ok(Self {
+                proxy,
+                servers: vec![server],
+                rt,
+            })
+        }
+
+        fn server(&self) -> &NatsServer {
+            self.servers.last().expect("the server was killed")
+        }
+
+        /// The address of the server itself, without the proxy.
+        pub fn server_url(&self) -> &str {
+            &self.server().url
+        }
+
+        /// The test's own connection to the server.
+        pub fn js(&self) -> &jetstream::Context {
+            &self.server().js
+        }
+
+        pub fn block_on<F: Future>(&self, future: F) -> F::Output {
+            self.rt.block_on(future)
+        }
+
+        /// Kills the server. The proxy then closes each connection.
+        pub fn kill_server(&mut self) {
+            self.proxy.set_upstream(None);
+            self.servers.clear();
+        }
+
+        /// Puts a new server behind the proxy, with a new stream that already
+        /// holds `records`, so a connector never sees a part of them. The
+        /// previous server keeps running, to answer the requests that it has
+        /// already received.
+        pub fn replace_server(&mut self, records: &[JsonValue]) -> AnyResult<()> {
+            let server = NatsServer::start(&self.rt)?;
+            self.rt.block_on(server.create_stream())?;
+            self.rt.block_on(server.publish(records))?;
+            self.proxy.set_upstream(Some(&server.url));
+            self.servers.push(server);
+            Ok(())
+        }
+
+        /// Creates the stream [`STREAM_NAME`] on [`SUBJECT_NAME`].
+        pub fn create_stream(&self) -> AnyResult<()> {
+            self.block_on(self.server().create_stream())
+        }
+
+        pub fn delete_stream(&self) -> AnyResult<()> {
+            self.block_on(self.js().delete_stream(STREAM_NAME))?;
+            Ok(())
+        }
+
+        pub fn purge_stream(&self) -> AnyResult<()> {
+            self.block_on(async {
+                self.js().get_stream(STREAM_NAME).await?.purge().await?;
+                Ok(())
+            })
+        }
+
+        pub fn publish(&self, records: &[JsonValue]) -> AnyResult<()> {
+            self.block_on(self.server().publish(records))
+        }
+
+        /// The messages in the stream, oldest first.
+        pub fn messages(&self) -> AnyResult<Vec<jetstream::message::StreamMessage>> {
+            self.block_on(async {
+                let stream = self.js().get_stream(STREAM_NAME).await?;
+                let state = &stream.cached_info().state;
+                let mut messages = Vec::new();
+                for sequence in state.first_sequence..=state.last_sequence {
+                    messages.push(stream.get_raw_message(sequence).await?);
+                }
+                Ok(messages)
+            })
+        }
+
+        /// The consumers that exist on the stream, as seen by the server.
+        pub fn consumers(&self) -> AnyResult<Vec<jetstream::consumer::Info>> {
+            self.block_on(async {
+                let stream = self.js().get_stream(STREAM_NAME).await?;
+                Ok(stream.consumers().try_collect().await?)
+            })
+        }
+
+        /// Deletes every consumer on the stream, as an operator cleaning up
+        /// consumers by name prefix would.
+        pub fn delete_consumers(&self) -> AnyResult<()> {
+            for info in self.consumers()? {
+                self.block_on(
+                    self.js()
+                        .delete_consumer_from_stream(&info.name, STREAM_NAME),
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    /// The number of consumers that a connector created and neither deleted nor
+    /// gave up. `metric` reads the connector's metrics by name.
+    pub fn abandoned_consumers(metric: impl Fn(&str) -> f64) -> f64 {
+        metric("input_connector_nats_consumers_created_total")
+            - metric("input_connector_nats_consumers_deleted_total")
+            - metric("input_connector_nats_consumer_delete_failures_total")
     }
 
     /// Tests for the server-spawning helpers themselves. Every NATS test depends
     /// on them, so a silent failure here surfaces as an unrelated timeout in
     /// whichever test happened to run.
     #[cfg(test)]
+    #[deny(clippy::disallowed_methods)]
     mod tests {
         use super::*;
 
@@ -346,18 +377,14 @@ pub mod util {
         /// so returning the guard unchecked left tests talking to whichever
         /// process actually held the port.
         #[test]
-        fn start_nats_on_port_fails_when_port_is_taken() {
+        fn start_fails_when_port_is_taken() {
             let (_holder, addr) = start_nats_and_get_address().unwrap();
-            let port: u16 = addr.rsplit_once(':').unwrap().1.parse().unwrap();
+            let (_, port) = addr.rsplit_once(':').unwrap();
 
-            let error = start_nats_on_port(port)
+            let error = spawn_nats_server(port, &[])
                 .err()
                 .expect("starting a second server on a taken port must fail");
             let text = format!("{error:#}");
-            assert!(
-                text.contains(&format!("port {port}")),
-                "error should name the port, got: {text}"
-            );
             assert!(
                 text.contains("address already in use"),
                 "error should include the server log explaining the failure, got: {text}"

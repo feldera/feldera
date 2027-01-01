@@ -23,7 +23,7 @@ pub(crate) struct CompilerTest {
     pub(crate) rust_workdir: PathBuf,
     _compiler_tempdir: TempDir,
     #[cfg(feature = "postgresql_embedded")]
-    _db_tempdir: TempDir,
+    _db_server: crate::db::test::PgServer,
 }
 
 impl CompilerTest {
@@ -77,7 +77,7 @@ impl CompilerTest {
         };
 
         // Test in-memory database
-        let (db, _db_tempdir) = crate::db::test::setup_pg().await;
+        let (db, _db_server) = crate::db::test::setup_pg().await;
         let db = Arc::new(db);
 
         // Path of the SQL compiler working directory
@@ -98,7 +98,7 @@ impl CompilerTest {
             rust_workdir,
             _compiler_tempdir: compiler_tempdir,
             #[cfg(feature = "postgresql_embedded")]
-            _db_tempdir,
+            _db_server,
         }
     }
 

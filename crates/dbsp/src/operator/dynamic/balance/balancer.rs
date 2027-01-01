@@ -1431,6 +1431,7 @@ impl Balancer {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{BalancerInner, PartitioningPolicy};
     use crate::circuit::NodeId;

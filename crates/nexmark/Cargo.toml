@@ -62,3 +62,6 @@ harness = false
 [[example]]
 name = "generate"
 required-features = ["with-kafka"]
+
+[lints]
+workspace = true

@@ -7,16 +7,16 @@ use std::fs::{File, create_dir};
 use std::io::Write;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
 
 use dbsp_connectors::PipelineConfig;
+use feldera_adapterlib::test::recv;
 use feldera_types::error::DetailedError;
 use serde_json::json;
 use tempfile::TempDir;
 use tracing::info;
 
 use crate::test::pipeline::{PipelineTestEngine, TestCircuit};
-use crate::test::{StaticTestEngine, TestStruct, default_timeout_ms, init_test_logger, wait};
+use crate::test::{StaticTestEngine, TestStruct, init_test_logger, wait};
 
 /// A full disk must fail the pipeline with the storage error.
 ///
@@ -76,14 +76,11 @@ fn test_storage_full_reports_storage_error() {
 
     // The circuit notices dead workers only when it steps, so keep input
     // flowing, as a live source would.
-    wait(
-        || {
-            append_rows(100);
-            !errors.lock().unwrap().is_empty()
-        },
-        60_000,
-    )
-    .expect("filling storage did not fail the pipeline");
+    wait("filling storage to fail the pipeline", || {
+        append_rows(100);
+        !errors.lock().unwrap().is_empty()
+    })
+    .unwrap();
     let error = errors.lock().unwrap()[0].clone();
     assert_eq!(error.error_code(), "RuntimeError.WorkerPanic");
     assert!(
@@ -94,10 +91,9 @@ fn test_storage_full_reports_storage_error() {
     controller.stop().unwrap();
 }
 
-/// Runs `f` on a new thread and returns its result, or panics if `f` does not
-/// return in time, so that a deadlock fails the test instead of hanging the
-/// test binary.
-fn call_with_timeout<T, F>(name: &str, f: F) -> T
+/// Runs `f` on a new thread and returns its result, so that a deadlock fails the
+/// test instead of hanging the test binary.
+fn call_on_thread<T, F>(name: &str, f: F) -> T
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
@@ -109,9 +105,7 @@ where
             let _ = sender.send(f());
         })
         .unwrap();
-    receiver
-        .recv_timeout(Duration::from_secs(60))
-        .unwrap_or_else(|_| panic!("`{name}` must return instead of blocking forever"))
+    recv(name, &receiver)
 }
 
 /// A worker error must reach the caller rather than deadlock the circuit
@@ -183,10 +177,10 @@ fn worker_error_does_not_deadlock() {
             .unwrap(),
     );
     controller.start();
-    wait(|| !controller.is_replaying(), default_timeout_ms()).unwrap();
+    wait("the end of the replay", || !controller.is_replaying()).unwrap();
 
     let c = controller.clone();
-    let error = call_with_timeout("checkpoint", move || c.checkpoint())
+    let error = call_on_thread("checkpoint", move || c.checkpoint())
         .expect_err("`checkpoint()` must fail on a circuit with no persistent operator ids");
     assert!(
         error.to_string().contains("persistent id"),
@@ -195,7 +189,7 @@ fn worker_error_does_not_deadlock() {
     assert!(!controller.shutdown_token().is_cancelled());
 
     let c = controller.clone();
-    call_with_timeout("inject_fatal_error", move || c.inject_fatal_error())
+    call_on_thread("inject_fatal_error", move || c.inject_fatal_error())
         .expect_err("`inject_fatal_error()` must fail");
 
     // The kill is what put the pipeline in this state: this path never reaches

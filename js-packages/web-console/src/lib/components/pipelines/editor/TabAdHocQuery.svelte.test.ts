@@ -72,14 +72,14 @@ describe('TabAdHocQuery — runtime error propagation over WebSocket', () => {
       program_config: { profile: TEST_COMPILATION_PROFILE },
       runtime_config: {}
     })
-    await waitForCompilation(PIPELINE_NAME, 120_000)
-    await startPipelineAndWaitForRunning(PIPELINE_NAME, 60_000)
+    await waitForCompilation(PIPELINE_NAME)
+    await startPipelineAndWaitForRunning(PIPELINE_NAME)
     pipeline = await getExtendedPipeline(PIPELINE_NAME)
-  }, 180_000)
+  })
 
   afterAll(async () => {
     await cleanupPipeline(PIPELINE_NAME)
-  }, 60_000)
+  })
 
   // Render the tab against the running pipeline, type `sql`, and run it.
   const runQuery = async (sql: string) => {
@@ -102,12 +102,12 @@ describe('TabAdHocQuery — runtime error propagation over WebSocket', () => {
       .element(page.getByText('Tried to SELECT from a non-materialized source', { exact: false }))
       .toBeInTheDocument()
     unmount()
-  }, 60_000)
+  })
 
   it('renders the arrow runtime error for a divide-by-zero', async () => {
     const unmount = await runQuery('SELECT 100 / d AS v FROM (VALUES (5), (2), (0), (1)) AS t(d)')
     // e.g. "Arrow error: Divide by zero error"
     await expect.element(page.getByText('Divide by zero', { exact: false })).toBeInTheDocument()
     unmount()
-  }, 60_000)
+  })
 })

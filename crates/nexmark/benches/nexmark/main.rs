@@ -218,27 +218,21 @@ fn run_query(config: &NexmarkConfig, query: Query) -> NexmarkResult {
 
     let num_cores = config.cpu_cores;
     let expected_num_events = config.generator_options.max_events;
-    let circuit_config = CircuitConfig {
-        storage: if config.min_storage_bytes != usize::MAX {
-            Some(
-                CircuitStorageConfig::for_config(
-                    StorageConfig {
-                        path: tempdir_for_thread().to_string_lossy().into_owned(),
-                        cache: if config.feldera_cache {
-                            StorageCacheConfig::FelderaCache
-                        } else {
-                            StorageCacheConfig::PageCache
-                        },
-                    },
-                    StorageOptions::default(),
-                )
-                .unwrap(),
-            )
-        } else {
-            None
-        },
-        ..CircuitConfig::with_workers(num_cores)
-    };
+    let storage = (config.min_storage_bytes != usize::MAX).then(|| {
+        CircuitStorageConfig::for_config(
+            StorageConfig {
+                path: tempdir_for_thread().to_string_lossy().into_owned(),
+                cache: if config.feldera_cache {
+                    StorageCacheConfig::FelderaCache
+                } else {
+                    StorageCacheConfig::PageCache
+                },
+            },
+            StorageOptions::default(),
+        )
+        .unwrap()
+    });
+    let circuit_config = CircuitConfig::with_workers(num_cores).with_storage(storage);
     let (dbsp, input_handle) =
         Runtime::init_circuit(circuit_config, move |circuit: &mut RootCircuit| {
             let (stream, input_handle) = circuit.add_input_zset::<Event>();

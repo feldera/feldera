@@ -325,6 +325,7 @@ pub fn malformed_input_reports_what_is_wrong(engine: &dyn ConnectorTestEngine) {
 /// Cases that call `expand_weights` directly. The module also builds with the `testing`
 /// feature, outside `cfg(test)`, where these cases do not exist.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod expand {
     use std::sync::Arc;
 

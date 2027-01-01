@@ -94,6 +94,7 @@ pub fn catch_with_summary<R>(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{catch_with_summary, panic_with_summary, summary_of};
     use std::panic::catch_unwind;

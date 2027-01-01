@@ -294,6 +294,7 @@ impl<Z: IndexedZSet> StreamingNaryOperator<Option<Spine<Z>>, Z> for AccumulateCo
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
 
     use proptest::{collection::vec, prelude::*};

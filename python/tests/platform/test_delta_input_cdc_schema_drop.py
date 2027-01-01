@@ -14,23 +14,19 @@ lives in `fixtures/cdc_delete_filter_drop.py`.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from feldera import PipelineBuilder
 from feldera.runtime_config import RuntimeConfig
 from feldera.testutils import FELDERA_TEST_NUM_HOSTS, FELDERA_TEST_NUM_WORKERS
 
 from tests import TEST_CLIENT
-from tests.utils import DeltaTestLocation, ensure_delta_spark_fixture
+from tests.delta_spark import DeltaSparkFixture
 
 from .helper import api_url, gen_pipeline_name, get
 
 TABLE = "t"
 CONNECTOR = "delta_in"
-# Bump to invalidate cached MinIO copies when the fixture definition changes.
-FIXTURE_VERSION = "v1"
-
-_FIXTURE_BUILDER = Path(__file__).parent / "fixtures" / "cdc_delete_filter_drop.py"
+FIXTURE = DeltaSparkFixture("cdc_delete_filter_drop_v1", "cdc_delete_filter_drop.py")
 
 # v0 is the already-consumed empty baseline, so the replay covers v1..v3: the
 # two inserts, the DROP COLUMN, and the delete marker.
@@ -44,14 +40,8 @@ _CONFIG = {
 
 @gen_pipeline_name
 def test_delta_input_cdc_delete_filter_after_drop(pipeline_name):
-    loc = DeltaTestLocation.create(
-        pipeline_name,
-        mode="cdc",
-        stable_subpath=f"cdc_delete_filter_drop_{FIXTURE_VERSION}",
-    )
+    loc = FIXTURE.location("cdc")
     try:
-        ensure_delta_spark_fixture(loc, _FIXTURE_BUILDER)
-
         config = dict(loc.connector_config)
         config.update(_CONFIG)
         connectors = json.dumps(
@@ -80,7 +70,7 @@ def test_delta_input_cdc_delete_filter_after_drop(pipeline_name):
 
         # The replay is bounded by end_version, so it always reaches
         # end-of-input.
-        pipeline.wait_for_completion(force_stop=False, timeout_s=300)
+        pipeline.wait_for_completion()
 
         # The v3 marker deletes id 1. A stale expression would read `s`
         # ("keep", never 'd'), turn the delete into an insert, and leave id 1

@@ -2799,6 +2799,7 @@ pub(crate) async fn get_support_bundle_data(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::fault_tolerance_differs;
     use serde_json::json;

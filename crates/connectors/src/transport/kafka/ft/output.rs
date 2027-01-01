@@ -365,6 +365,8 @@ pub struct KafkaOutputEndpoint {
     /// `transaction.timeout.ms`, named in the abort report when an attempt
     /// outlived it.
     transaction_timeout: Duration,
+    /// [`TRANSACTION_API_TIMEOUT`], which a test shortens.
+    transaction_api_timeout: Duration,
     metrics: Arc<KafkaFtOutputMetrics>,
 }
 
@@ -534,6 +536,7 @@ impl KafkaOutputEndpoint {
             refusals: RefusalStreak::default(),
             attempt_started: Instant::now(),
             transaction_timeout,
+            transaction_api_timeout: TRANSACTION_API_TIMEOUT,
             metrics,
         })
     }
@@ -654,7 +657,7 @@ impl KafkaOutputEndpoint {
                     }
                 }
             };
-            match new_producer.init_transactions(TRANSACTION_API_TIMEOUT) {
+            match new_producer.init_transactions(self.transaction_api_timeout) {
                 Ok(()) => {
                     self.kafka_producer = new_producer;
                     break;
@@ -785,11 +788,11 @@ impl KafkaOutputEndpoint {
             let next = match phase {
                 Phase::Commit => self
                     .kafka_producer
-                    .commit_transaction(TRANSACTION_API_TIMEOUT)
+                    .commit_transaction(self.transaction_api_timeout)
                     .map(|()| None),
                 Phase::Abort => self
                     .kafka_producer
-                    .abort_transaction(TRANSACTION_API_TIMEOUT)
+                    .abort_transaction(self.transaction_api_timeout)
                     .map(|()| {
                         Some(Phase::Begin {
                             replay: replay_after_abort,
@@ -1736,4 +1739,5 @@ where
 impl<F> ConsumerContext for DataConsumerContext<F> where F: Fn(AnyError) + Send + Sync {}
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests;

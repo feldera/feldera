@@ -14,9 +14,9 @@ import {
   CIRCUIT_REGION,
   mountDiagram,
   type Rgba,
-  settle,
   WITH_SOURCE
 } from '../test-support/mountDiagram.js'
+import { settle } from '../test-support/settle.js'
 
 const WHITE: Rgba = { r: 255, g: 255, b: 255, a: 1 }
 

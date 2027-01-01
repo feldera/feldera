@@ -456,6 +456,7 @@ impl Encoder for CsvEncoder {
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test {
     #[cfg(test)]
     use super::CsvSplitter;

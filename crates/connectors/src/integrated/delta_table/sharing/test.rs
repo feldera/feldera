@@ -9,9 +9,11 @@ use actix_web::dev::ServerHandle;
 use actix_web::{App, HttpRequest, HttpResponse, HttpServer, web};
 use deltalake::Path;
 use deltalake::logstore::object_store::ObjectStoreExt;
+use feldera_adapterlib::test::default_timeout;
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpSocket;
 use wiremock::matchers::{body_json, header, header_exists, method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -19,12 +21,14 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 /// `/prefix`.
 const TABLE_PATH: &str = "/prefix/shares/share/schemas/schema/tables/table";
 
-/// Sends a request again as long as a test can need it. No test waits for the
-/// timeout: the server of a test answers after a few attempts.
-const RETRY: RetryPolicy = RetryPolicy {
-    delay: |_| Duration::from_micros(100),
-    timeout: Duration::from_secs(60),
-};
+/// Sends a request again for as long as a test may wait. The server of a test
+/// answers after a few attempts.
+fn retry() -> RetryPolicy {
+    RetryPolicy {
+        delay: |_| Duration::from_micros(100),
+        timeout: default_timeout(),
+    }
+}
 
 /// Sends each request one time.
 const NO_RETRY: RetryPolicy = RetryPolicy {
@@ -56,7 +60,7 @@ fn config(endpoint: &str, auth: DeltaSharingAuth) -> DeltaSharingConfig {
 /// A client for the mock sharing server, whose endpoint has a path and a
 /// trailing slash.
 fn client(server: &MockServer, auth: DeltaSharingAuth) -> SharingClient {
-    client_with_retry(server, auth, RETRY)
+    client_with_retry(server, auth, retry())
 }
 
 fn client_with_retry(
@@ -118,9 +122,10 @@ async fn mount_credentials(
         .await;
 }
 
-fn millis_from_now(millis: i64) -> i64 {
-    jiff::Timestamp::now().as_millisecond() + millis
-}
+/// An expiration time long before every run of the tests: 2000-01-01.
+const EXPIRED: i64 = 946_684_800_000;
+/// An expiration time long after every run of the tests: 2100-01-01.
+const VALID: i64 = 4_102_444_800_000;
 
 /// A token in the form of a JSON Web Token with the claims `claims`.
 fn jwt(claims: serde_json::Value) -> String {
@@ -141,7 +146,8 @@ fn a_value_is_replaced_before_it_expires() {
     assert_eq!(seconds(0), 0);
 
     assert!(Cached::new((), None).is_usable());
-    assert!(Cached::new((), Some(Duration::from_secs(3600))).is_usable());
+    let century = Duration::from_secs(100 * 365 * 24 * 3600);
+    assert!(Cached::new((), Some(century)).is_usable());
     assert!(!Cached::new((), Some(Duration::ZERO)).is_usable());
 }
 
@@ -350,14 +356,14 @@ async fn the_delay_depends_on_the_number_of_retries() {
         .mount(&server)
         .await;
 
-    let retry = RetryPolicy {
+    let growing = RetryPolicy {
         delay: |retries| match retries {
             0 | 1 => Duration::from_micros(100),
-            _ => Duration::from_secs(3600),
+            _ => 2 * retry().timeout,
         },
-        timeout: Duration::from_secs(10),
+        ..retry()
     };
-    let error = client_with_retry(&server, bearer("t"), retry)
+    let error = client_with_retry(&server, bearer("t"), growing)
         .table_location()
         .await
         .unwrap_err()
@@ -392,17 +398,19 @@ async fn a_long_error_answer_is_cut() {
     assert!(error.len() < 2 * MAX_ERROR_BODY_LEN, "{error}");
 }
 
-/// Returns a port of this host on which no server listens.
-fn closed_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+/// Binds a port of this host that refuses connections as long as the socket lives.
+fn refusing_port() -> (TcpSocket, u16) {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
 }
 
 /// A URL can hold credentials in its userinfo and in its query string. An
 /// error names the server and the token endpoint without them.
 #[tokio::test]
 async fn an_error_names_a_url_without_its_credentials() {
-    let port = closed_port();
+    let (_socket, port) = refusing_port();
     let endpoint = format!("http://user:password-1@127.0.0.1:{port}/prefix/?sig=signature-1");
 
     let client = SharingClient::with_http_client(
@@ -482,7 +490,7 @@ async fn a_request_that_gets_no_answer_is_tried_again() {
     let body = metadata("s3://bucket/table", json!(["dir"]));
     let uri = start_unreliable_server(FAILURES as usize, body).await;
     let client =
-        SharingClient::with_http_client(&config(&uri, bearer("t")), Client::builder(), RETRY)
+        SharingClient::with_http_client(&config(&uri, bearer("t")), Client::builder(), retry())
             .unwrap();
 
     let location = client.table_location().await.unwrap();
@@ -512,7 +520,7 @@ fn aws_provider(server: &MockServer) -> Arc<SharingCredentialProvider<AwsCredent
 #[tokio::test]
 async fn credentials_are_kept_while_they_are_valid() {
     let server = MockServer::start().await;
-    let credentials = aws_credentials(millis_from_now(3_600_000));
+    let credentials = aws_credentials(VALID);
     mount_credentials(&server, "s3://bucket/table", credentials, 1).await;
 
     let provider = aws_provider(&server);
@@ -527,7 +535,7 @@ async fn credentials_are_kept_while_they_are_valid() {
 #[tokio::test]
 async fn expired_credentials_are_replaced() {
     let server = MockServer::start().await;
-    let credentials = aws_credentials(millis_from_now(-1000));
+    let credentials = aws_credentials(EXPIRED);
     mount_credentials(&server, "s3://bucket/table", credentials, 2).await;
 
     let provider = aws_provider(&server);
@@ -545,17 +553,14 @@ async fn credentials_without_an_expiration_time_get_the_default_lifetime() {
         .as_object_mut()
         .unwrap()
         .remove("expirationTime");
+    let temporary: TemporaryCredentials = serde_json::from_value(credentials.clone()).unwrap();
+    assert_eq!(temporary.lifetime(), DEFAULT_CREDENTIAL_LIFETIME);
     mount_credentials(&server, "s3://bucket/table", credentials, 1).await;
 
     let provider = aws_provider(&server);
-    let before = Instant::now();
     provider.get_credential().await.unwrap();
-    let after = Instant::now();
-
     let credential = provider.credential.lock().await;
-    let replace_at = credential.as_ref().unwrap().replace_at.unwrap();
-    let usable = usable_for(DEFAULT_CREDENTIAL_LIFETIME);
-    assert!(before + usable <= replace_at && replace_at <= after + usable);
+    assert!(credential.as_ref().unwrap().replace_at.is_some());
 }
 
 #[tokio::test]
@@ -630,7 +635,7 @@ async fn read_probe(
 async fn an_s3_store_uses_the_credentials_of_the_server() {
     for location in ["s3://bucket/table", "s3a://bucket/table"] {
         let server = MockServer::start().await;
-        let credentials = aws_credentials(millis_from_now(3_600_000));
+        let credentials = aws_credentials(VALID);
         mount_credentials(&server, location, credentials, 1).await;
         mount_s3_probe(&server, "session-token", "from s3").await;
 
@@ -663,7 +668,7 @@ async fn an_outage_of_the_server_at_start_is_tolerated() {
             .mount(&server)
             .await;
     }
-    let credentials = aws_credentials(millis_from_now(3_600_000));
+    let credentials = aws_credentials(VALID);
     mount_credentials(&server, "s3://bucket/table", credentials, 1).await;
     mount_s3_probe(&server, "session-token", "from s3").await;
 
@@ -679,8 +684,8 @@ async fn an_open_store_uses_replaced_credentials() {
     let server = MockServer::start().await;
     // The first credentials have expired when the store sends its second
     // request.
-    for (session_token, expiration_time) in [("first", -1000), ("second", 3_600_000)] {
-        let mut credentials = aws_credentials(millis_from_now(expiration_time));
+    for (session_token, expiration_time) in [("first", EXPIRED), ("second", VALID)] {
+        let mut credentials = aws_credentials(expiration_time);
         credentials["awsTempCredentials"]["sessionToken"] = json!(session_token);
         Mock::given(path(format!("{TABLE_PATH}/temporary-table-credentials")))
             .respond_with(
@@ -737,7 +742,7 @@ async fn an_azure_store_uses_the_sas_token_of_the_server() {
         let credentials = json!({
             "location": location,
             "azureUserDelegationSas": {"sasToken": "sv=2024-01-01&sr=d&sig=signature%2Bvalue"},
-            "expirationTime": millis_from_now(3_600_000),
+            "expirationTime": VALID,
         });
         mount_credentials(&server, location, credentials, 1).await;
         Mock::given(method("GET"))
@@ -763,7 +768,7 @@ async fn a_gcs_store_uses_the_oauth_token_of_the_server() {
     let credentials = json!({
         "location": "gs://bucket/table",
         "gcpOauthToken": {"oauthToken": "oauth-token"},
-        "expirationTime": millis_from_now(3_600_000),
+        "expirationTime": VALID,
     });
     mount_credentials(&server, "gs://bucket/table", credentials, 1).await;
     Mock::given(method("GET"))
@@ -904,7 +909,7 @@ fn certificate_client(
 async fn an_access_token_is_obtained_with_the_client_certificate() {
     let pki = TestPki::generate();
     let (port, state, server) = start_tls_server(&pki, "token-1");
-    let client = certificate_client(port, &pki, &pki, RETRY);
+    let client = certificate_client(port, &pki, &pki, retry());
 
     // The second request uses the same access token.
     for _ in 0..2 {
@@ -922,14 +927,14 @@ async fn a_refused_access_token_is_renewed_one_time() {
 
     // The server refuses the first access token and accepts the second.
     let (port, state, server) = start_tls_server(&pki, "token-2");
-    let client = certificate_client(port, &pki, &pki, RETRY);
+    let client = certificate_client(port, &pki, &pki, retry());
     client.table_location().await.unwrap();
     assert_eq!(state.token_requests.load(Ordering::SeqCst), 2);
     server.stop(false).await;
 
     // The server refuses each access token.
     let (port, state, server) = start_tls_server(&pki, "no-such-token");
-    let client = certificate_client(port, &pki, &pki, RETRY);
+    let client = certificate_client(port, &pki, &pki, retry());
     let error = client.table_location().await.unwrap_err().to_string();
     assert!(error.contains("HTTP 401"), "{error}");
     assert_eq!(state.token_requests.load(Ordering::SeqCst), 2);

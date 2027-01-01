@@ -5,7 +5,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
     ops::RangeInclusive,
     sync::Arc,
-    time::Duration,
 };
 
 use super::rank::test::{
@@ -34,6 +33,7 @@ use crate::{
 };
 use anyhow::Result as AnyResult;
 use feldera_storage::tokio::TOKIO;
+use feldera_test::wait;
 use proptest::{collection::vec, prelude::*};
 
 fn input_trace(
@@ -1492,7 +1492,10 @@ fn retained_lag_state(
 /// The number of records in the traces of the circuit.
 fn compact_traces(dbsp: &mut DBSPHandle) -> usize {
     dbsp.start_compaction().unwrap();
-    dbsp.wait_for_compaction(Duration::from_secs(60)).unwrap();
+    wait("the compaction to complete", || {
+        dbsp.is_compaction_complete().unwrap()
+    })
+    .unwrap();
 
     // The root node sums the records of the operators, so it is left out.
     let root = GlobalNodeId::root();

@@ -18,11 +18,12 @@ from __future__ import annotations
 
 import json
 import subprocess
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import requests
+
+from tests.wait import WAIT_LIMIT_S, wait_for_condition
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DUMMY_OIDC = REPO_ROOT / "scripts" / "dummy_oidc.py"
@@ -68,7 +69,7 @@ class Issuer:
         r = requests.get(
             f"{self.url}/token",
             params=params,
-            timeout=10,
+            timeout=WAIT_LIMIT_S,
             verify=str(self.cert) if self.cert else True,
         )
         r.raise_for_status()
@@ -105,8 +106,8 @@ def start_issuer(
         stdout=log,
         stderr=subprocess.STDOUT,
     )
-    deadline = time.time() + 60
-    while time.time() < deadline:
+
+    def answers() -> bool:
         if process.poll() is not None:
             raise RuntimeError(
                 f"{name} exited early:\n{log_path.read_text(errors='replace')}"
@@ -114,15 +115,17 @@ def start_issuer(
         try:
             r = requests.get(
                 f"{url}/.well-known/openid-configuration",
-                timeout=2,
+                timeout=30,
                 verify=str(cert) if cert else True,
             )
-            if r.status_code == 200:
-                return Issuer(url=url, process=process, log_path=log_path, cert=cert)
         except requests.RequestException:
-            pass
-        time.sleep(0.5)
-    process.kill()
-    raise RuntimeError(
-        f"{name} did not come up:\n{log_path.read_text(errors='replace')}"
-    )
+            return False
+        return r.status_code == 200
+
+    try:
+        # `uv run` can download the packages of the script first.
+        wait_for_condition(f"{name} answers", answers)
+    except BaseException:
+        process.kill()
+        raise
+    return Issuer(url=url, process=process, log_path=log_path, cert=cert)

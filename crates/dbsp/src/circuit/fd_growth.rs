@@ -169,17 +169,19 @@ pub(crate) fn max_fds() -> Option<u64> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::{FdGrowth, FdLine, RAISE_FD_LIMIT, USE_FEWER_FDS};
+    use crate::utils::test::start_instant;
 
     const LIMIT: Option<u64> = Some(1_000_000);
 
     /// Feeds `counts`, one each 10 s from startup, and returns the counts
     /// that were logged.
     fn logged(counts: &[u64], limit: Option<u64>) -> Vec<u64> {
-        let start = Instant::now();
+        let start = start_instant();
         let mut growth = FdGrowth::new(start);
         counts
             .iter()
@@ -238,7 +240,7 @@ mod tests {
     #[test]
     fn lower_limit_is_not_a_new_high() {
         // Less headroom only because the limit went down: no line.
-        let start = Instant::now();
+        let start = start_instant();
         let mut growth = FdGrowth::new(start);
         let t = |secs| start + Duration::from_secs(secs);
         assert!(growth.observe(t(30), 10_000, 0, LIMIT).is_some());

@@ -812,6 +812,7 @@ fn try_float_bytes(s: &[u8]) -> Option<f64> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::collections::HashMap;
 

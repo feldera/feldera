@@ -885,6 +885,7 @@ impl<'a> RowsIter<'a> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::ops::Range;
 

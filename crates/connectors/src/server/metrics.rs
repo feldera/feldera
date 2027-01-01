@@ -856,6 +856,7 @@ impl Histogram for ExponentialHistogramSnapshot {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use crate::server::metrics::{
         Bucket, Histogram, JsonFormatter, LabelStack, MetricsFormatter, MetricsWriter,

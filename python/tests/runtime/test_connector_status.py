@@ -8,6 +8,7 @@ from tests import KAFKA_BOOTSTRAP, TEST_CLIENT
 from tests.kafka import (
     create_topic,
     delete_topic_best_effort,
+    flush,
     kafka_admin,
     kafka_producer,
     random_topic,
@@ -19,9 +20,7 @@ def _produce_records(topic: str, values: list[str]) -> None:
     producer = kafka_producer()
     for value in values:
         producer.produce(topic, value=value.encode("utf-8"))
-    remaining = producer.flush(timeout=30)
-    if remaining != 0:
-        raise RuntimeError(f"Failed to flush all Kafka messages, remaining={remaining}")
+    flush(producer)
 
 
 def _assert_connector_error_list(errors: Any) -> None:
@@ -210,8 +209,6 @@ def test_connector_status(pipeline_name):
                 output_connector_status().metrics.num_encode_errors == 500
                 and len(output_connector_status().encode_errors) == 100
             ),
-            timeout_s=100.0,
-            poll_interval_s=1.0,
         )
         input_status = input_connector_status()
         output_status = output_connector_status()
@@ -239,8 +236,6 @@ def test_connector_status(pipeline_name):
                 input_connector_status().metrics.num_parse_errors == 500
                 and len(input_connector_status().parse_errors) == 100
             ),
-            timeout_s=100.0,
-            poll_interval_s=1.0,
         )
         input_status = input_connector_status()
         output_status = output_connector_status()

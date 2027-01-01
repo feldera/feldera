@@ -2,15 +2,12 @@
 //! side on one server.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
 
-use anyhow::{Result as AnyResult, ensure};
+use anyhow::{Result as AnyResult, anyhow};
+use feldera_adapterlib::test::wait;
 use postgres::{Client, NoTls};
 use url::Url;
 use uuid::Uuid;
-
-/// How long [`drop_database`] waits for the replication slots of a database to become inactive.
-const SLOT_RELEASE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Selects the `pid` of each session of this database that waits for a lock of the current session.
 ///
@@ -89,26 +86,16 @@ pub(crate) fn drop_database(admin: &mut Client, name: &str) -> AnyResult<()> {
         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1",
         &[&name],
     )?;
-    let deadline = Instant::now() + SLOT_RELEASE_TIMEOUT;
-    loop {
-        let active_slots: Vec<String> = admin
-            .query(
-                "SELECT slot_name::text FROM pg_replication_slots WHERE database = $1 AND active",
-                &[&name],
-            )?
-            .iter()
-            .map(|row| row.get(0))
-            .collect();
-        if active_slots.is_empty() {
-            break;
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "replication slots of database {name} are still active after {} s: {active_slots:?}",
-            SLOT_RELEASE_TIMEOUT.as_secs(),
+    let mut active_slots = Ok(Vec::new());
+    let released = wait("the release of the replication slots", || {
+        active_slots = admin.query(
+            "SELECT slot_name::text FROM pg_replication_slots WHERE database = $1 AND active",
+            &[&name],
         );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+        active_slots.as_ref().map_or(true, |slots| slots.is_empty())
+    });
+    let active_slots: Vec<String> = active_slots?.iter().map(|row| row.get(0)).collect();
+    released.map_err(|timeout| anyhow!("{timeout} of database {name}: {active_slots:?}"))?;
     admin.query(
         "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE database = $1",
         &[&name],

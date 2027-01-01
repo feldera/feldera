@@ -718,6 +718,7 @@ fn deserialize_program_error_with_default(s: &str) -> ProgramError {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::WithoutLargeProgramInfoFields;
     use super::deserialize_diagnostic_json;

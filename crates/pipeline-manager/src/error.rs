@@ -194,6 +194,7 @@ impl From<ManagerError> for ErrorResponse {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::*;
     use crate::runner::error::RunnerError;

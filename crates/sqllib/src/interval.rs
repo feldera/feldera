@@ -1282,6 +1282,7 @@ crate::hash_repr::hash_repr_struct! {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{
         LongInterval, ShortInterval, abs_LongInterval, abs_ShortInterval, div_null_LongInterval_d,

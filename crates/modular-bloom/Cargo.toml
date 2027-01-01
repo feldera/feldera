@@ -24,3 +24,6 @@ proptest = { workspace = true }
 [[bench]]
 name = "modular_bloom"
 harness = false
+
+[lints]
+workspace = true

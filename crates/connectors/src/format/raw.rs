@@ -176,6 +176,7 @@ impl Parser for RawParser {
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test {
     use crate::test::{engine_test, parser};
     use feldera_adapterlib::{

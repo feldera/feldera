@@ -26,7 +26,7 @@ pub(crate) struct OidcDiscoveryDocument {
 }
 
 /// Timeout for OIDC discovery / JWKS HTTP requests.
-const OIDC_FETCH_TIMEOUT_SECONDS: u64 = 10;
+pub(crate) const OIDC_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long the API server repeats a failed fetch from the login provider at
 /// startup. An attempt that starts in the window can end one fetch timeout
@@ -77,13 +77,14 @@ impl reqwest::dns::Resolve for PublicAddrsOnly {
     }
 }
 
-/// HTTP client for OIDC discovery / JWKS fetches: a short timeout and no
+/// HTTP client for OIDC discovery / JWKS fetches: a `fetch_timeout` and no
 /// redirect following, to bound the blast radius of a slow or redirecting
 /// issuer endpoint. A tenant-registered issuer additionally resolves through
 /// [`PublicAddrsOnly`], so it cannot name an internal service.
 pub(crate) fn oidc_http_client(
     destination: OidcDestination,
     extra_roots: &[reqwest::Certificate],
+    fetch_timeout: Duration,
 ) -> Result<reqwest::Client, reqwest::Error> {
     let mut builder = reqwest::Client::builder()
         // rustls with the platform's roots, so which certificates an issuer may
@@ -91,7 +92,7 @@ pub(crate) fn oidc_http_client(
         // backend is whatever the target ships, and on macOS that store cannot
         // be pointed elsewhere.
         .use_rustls_tls()
-        .timeout(Duration::from_secs(OIDC_FETCH_TIMEOUT_SECONDS))
+        .timeout(fetch_timeout)
         .redirect(reqwest::redirect::Policy::none());
     // An issuer may sit behind the deployment's own CA, which the web PKI does
     // not know. These add to the platform's roots rather than replacing them,
@@ -125,14 +126,28 @@ pub(crate) struct OidcClients {
 }
 
 impl OidcClients {
-    pub(crate) fn new(extra_roots: &[reqwest::Certificate]) -> Result<Self, reqwest::Error> {
+    pub(crate) fn new(
+        extra_roots: &[reqwest::Certificate],
+        fetch_timeout: Duration,
+    ) -> Result<Self, reqwest::Error> {
         Ok(Self {
-            unrestricted: oidc_http_client(OidcDestination::OperatorConfigured, extra_roots)?,
+            unrestricted: oidc_http_client(
+                OidcDestination::OperatorConfigured,
+                extra_roots,
+                fetch_timeout,
+            )?,
             public_addrs_only: oidc_http_client(
                 OidcDestination::TenantRegistered(TenantIssuerPolicy::PublicHttpsOnly),
                 extra_roots,
+                fetch_timeout,
             )?,
         })
+    }
+
+    /// Clients that wait for a slow test server.
+    #[cfg(test)]
+    pub(crate) fn test_clients() -> Self {
+        Self::new(&[], crate::test_server::test_timeout()).unwrap()
     }
 
     pub(crate) fn for_destination(&self, destination: OidcDestination) -> &reqwest::Client {
@@ -255,9 +270,11 @@ pub(crate) async fn fetch_issuer_jwks(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::*;
     use crate::oidc::destination::TenantIssuerPolicy;
+    use feldera_test::{completes, paused_now};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -269,7 +286,7 @@ mod test {
         transient: bool,
     ) -> (Result<(), &'static str>, usize, Duration) {
         let calls = AtomicUsize::new(0);
-        let started = tokio::time::Instant::now();
+        let started = paused_now();
         let retries = retry_until(
             "test fetch",
             started + STARTUP_RETRY_WINDOW,
@@ -281,10 +298,8 @@ mod test {
         );
         // The time is paused, so this bound makes retries that do not stop a
         // failure and not a hang.
-        let result = tokio::time::timeout(10 * STARTUP_RETRY_WINDOW, retries)
-            .await
-            .expect("retry_until did not stop");
-        (result, calls.into_inner(), started.elapsed())
+        let result = completes("the last call", retries).await;
+        (result, calls.into_inner(), paused_now() - started)
     }
 
     #[tokio::test(start_paused = true)]
@@ -316,7 +331,7 @@ mod test {
     #[tokio::test]
     async fn only_an_issuer_outage_is_transient() {
         crate::ensure_default_crypto_provider();
-        let clients = OidcClients::new(&[]).unwrap();
+        let clients = OidcClients::test_clients();
         let discovery_error = async |issuer: &str| {
             fetch_discovery_document(issuer, OidcDestination::OperatorConfigured, &clients)
                 .await
@@ -348,10 +363,7 @@ mod test {
         }
 
         // A port with no listener refuses the connection.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
-        assert_eq!(Some(true), discovery_error(&closed).await);
+        assert_eq!(Some(true), discovery_error("http://127.0.0.1:1").await);
     }
 
     /// Holding the clients must not lose the destination policy: the one a
@@ -369,7 +381,7 @@ mod test {
         // The mock server binds an address; ask for it by name so the resolver,
         // not the URL validator, is what decides.
         let url = format!("http://localhost:{}/probe", server.address().port());
-        let clients = OidcClients::new(&[]).unwrap();
+        let clients = OidcClients::test_clients();
 
         assert!(
             clients

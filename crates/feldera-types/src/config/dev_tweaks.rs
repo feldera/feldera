@@ -693,6 +693,7 @@ pub enum MergerType {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use serde_json::json;
 

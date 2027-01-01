@@ -4,6 +4,7 @@
 //! cover cases a data-driven test cannot reach: a module too large to address,
 //! a hash count of zero, and sizing rounding that only shows at small key
 //! counts.
+#![deny(clippy::disallowed_methods)]
 
 mod bloom_common;
 

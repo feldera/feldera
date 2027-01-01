@@ -22,6 +22,7 @@ impl ClientHooks<RetryPolicy> for Client {
         retry::execute_with_retry(
             self.client(),
             self.inner(),
+            retry::HEALTH_PROBE_TIMEOUT,
             self.baseurl(),
             request,
             info.operation_id,
@@ -31,6 +32,7 @@ impl ClientHooks<RetryPolicy> for Client {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::types::CheckpointMetadata;
 

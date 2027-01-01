@@ -329,6 +329,7 @@ fn resolve_secret_reference(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use crate::config::{ConnectorConfig, TransportConfig};
     use crate::secret_redaction::{SecretRedactor, secret_redactor};

@@ -33,6 +33,7 @@ pub(crate) mod config_utils;
 mod metrics;
 mod retry;
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test;
 
 use super::display_server_url;
@@ -93,11 +94,12 @@ struct StreamContext {
     consumer_name_prefix: String,
     redactor: Arc<SecretRedactor>,
     metrics: Arc<NatsInputMetrics>,
+    /// See [`NatsInputEndpoint::cleanup_timeout`].
+    cleanup_timeout: Duration,
 }
 
-/// Upper bound on how long teardown waits for the server to acknowledge a
-/// consumer delete before giving up and leaving it to `inactive_threshold`.
-const CONSUMER_DELETE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The [`NatsInputEndpoint::cleanup_timeout`] of a pipeline.
+const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Shared mutable state for the reader task.
 #[derive(Clone)]
@@ -177,6 +179,10 @@ impl Metadata {
 pub struct NatsInputEndpoint {
     config: Arc<NatsInputConfig>,
     redactor: Arc<SecretRedactor>,
+    /// Upper bound on how long teardown waits for the server to list the
+    /// connector's consumers, and to acknowledge a consumer delete, before
+    /// giving up and leaving the consumer to `inactive_threshold`.
+    cleanup_timeout: Duration,
 }
 
 impl NatsInputEndpoint {
@@ -186,7 +192,14 @@ impl NatsInputEndpoint {
         Ok(Self {
             config: Arc::new(config),
             redactor,
+            cleanup_timeout: DEFAULT_CLEANUP_TIMEOUT,
         })
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn with_cleanup_timeout(mut self, cleanup_timeout: Duration) -> Self {
+        self.cleanup_timeout = cleanup_timeout;
+        self
     }
 
     fn validate(config: &NatsInputConfig) -> AnyResult<()> {
@@ -470,6 +483,7 @@ impl NatsReader {
             consumer_name_prefix,
             metrics: metrics.clone(),
             redactor: endpoint.redactor.clone(),
+            cleanup_timeout: endpoint.cleanup_timeout,
         };
         let live_state = ReaderState {
             next_sequence: next_sequence.clone(),
@@ -1099,7 +1113,7 @@ async fn delete_nats_consumer(
 ) {
     let stream_name = stream_ctx.stream_name.as_str();
     match tokio::time::timeout(
-        CONSUMER_DELETE_TIMEOUT,
+        stream_ctx.cleanup_timeout,
         jetstream.delete_consumer_from_stream(consumer_name, stream_name),
     )
     .await
@@ -1124,7 +1138,8 @@ async fn delete_nats_consumer(
         Err(_) => {
             stream_ctx.metrics.consumer_delete_failed();
             warn!(
-                "Timed out after {CONSUMER_DELETE_TIMEOUT:?} deleting consumer '{}' on stream '{}', it will expire on its own",
+                "Timed out after {:?} deleting consumer '{}' on stream '{}', it will expire on its own",
+                stream_ctx.cleanup_timeout,
                 stream_ctx.redactor.redact(consumer_name),
                 stream_ctx.redactor.redact(stream_name)
             );
@@ -1167,7 +1182,7 @@ async fn delete_consumer_family(
 ) {
     let stream_name = stream_ctx.stream_name.as_str();
     match tokio::time::timeout(
-        CONSUMER_DELETE_TIMEOUT,
+        stream_ctx.cleanup_timeout,
         list_consumer_family(jetstream, stream_name, consumer_name),
     )
     .await
@@ -1195,7 +1210,8 @@ async fn delete_consumer_family(
         }
         Err(_) => {
             warn!(
-                "Timed out after {CONSUMER_DELETE_TIMEOUT:?} listing the consumers of stream '{}', deleting only '{}'",
+                "Timed out after {:?} listing the consumers of stream '{}', deleting only '{}'",
+                stream_ctx.cleanup_timeout,
                 stream_ctx.redactor.redact(stream_name),
                 stream_ctx.redactor.redact(consumer_name)
             );
@@ -1691,7 +1707,7 @@ impl Canceller {
     }
 
     /// Like [Self::cancel_and_join], but also waits for the consumer delete,
-    /// which is bounded by `CONSUMER_DELETE_TIMEOUT`. Used when the worker
+    /// which is bounded by `cleanup_timeout`. Used when the worker
     /// exits, so that no consumer stays on the server after a disconnect.
     async fn cancel_join_and_delete(self) {
         self.cancel_and_join_reader().await.await;
@@ -1749,6 +1765,7 @@ impl InputReader for NatsReader {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod naming_tests {
     use super::{consumer_name_prefix, sanitize_consumer_name};
     use feldera_types::transport::nats as cfg;
@@ -1824,6 +1841,7 @@ mod naming_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod create_error_tests {
     use super::create_may_have_succeeded;
     use async_nats::jetstream::stream::ConsumerCreateStrictErrorKind as Kind;

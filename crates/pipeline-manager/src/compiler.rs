@@ -6,6 +6,7 @@ mod rust_compiler;
 mod rustc_diagnostics;
 mod sql_compiler;
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test;
 mod util;
 

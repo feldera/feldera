@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
-use feldera_adapterlib::test::wait_for_rows_within;
+use feldera_adapterlib::test::wait_for_rows;
 use feldera_sqllib::{SqlDecimal, SqlVariant};
 use feldera_types::program_schema::{ColumnType, Field, Relation};
 use feldera_types::{deserialize_table_record, serialize_table_record};
@@ -151,7 +151,7 @@ fn parquet_input_variant_test() {
     )
     .unwrap();
     pipeline.reader.extend();
-    wait_for_rows_within(pipeline.collection.as_ref(), 2, 10_000, || {
+    wait_for_rows(pipeline.collection.as_ref(), 2, || {
         pipeline.reader.queue(false);
         // Fail on the first parse error rather than spinning until the
         // timeout: a VARIANT the parser cannot read shows up here.

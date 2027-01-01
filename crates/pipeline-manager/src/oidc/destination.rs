@@ -160,6 +160,7 @@ pub fn validate_credential_destination(url: &str) -> Result<(), OidcUrlError> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::*;
     use std::str::FromStr;

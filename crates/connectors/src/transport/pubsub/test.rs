@@ -1,9 +1,10 @@
 use crate::test::{
     engine_test, init_test_logger, input_pipeline, published_schema, relations, render, rows,
 };
+use crate::transport::url::test::queue_and_wait;
 use arrow::array::AsArray;
 use feldera_adapterlib::test::{
-    ConnectorTestEngine, InputOptions, TestCollection, Updates, wait_for_rows,
+    ConnectorTestEngine, InputOptions, TestCollection, Updates, wait, wait_for_rows,
 };
 use feldera_storage::tokio::TOKIO;
 use feldera_types::program_schema::Relation;
@@ -17,13 +18,7 @@ use google_cloud_pubsub::{
 };
 use proptest::prelude::*;
 use serde_json::{Map, json};
-use std::{
-    collections::HashMap,
-    io,
-    net::{TcpStream, ToSocketAddrs},
-    thread::sleep,
-    time::Duration,
-};
+use std::collections::HashMap;
 use tracing::info;
 
 pub(super) static EMULATOR_PROJECT_ID: &str = "feldera-test";
@@ -87,29 +82,6 @@ fn emulator() -> String {
     std::env::var("PUBSUB_EMULATOR_HOST").unwrap_or_else(|_| "127.0.0.1:8685".to_string())
 }
 
-fn probe_port(address: &str) -> bool {
-    // The emulator address may be a hostname, e.g. a docker service name in
-    // CI, so resolve rather than parse an IP literal.
-    let resolved = address
-        .to_socket_addrs()
-        .unwrap_or_else(|e| panic!("cannot resolve emulator address {address}: {e}"))
-        .next()
-        .unwrap_or_else(|| panic!("emulator address {address} resolved to nothing"));
-    let connection_result = TcpStream::connect_timeout(&resolved, Duration::from_secs(1));
-
-    match connection_result {
-        Ok(_) => true, // Port is open
-        Err(e) => {
-            match e.kind() {
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut => false, // Port is closed or unreachable
-                _ => {
-                    panic!("Error probing port {}: {:?}", address, e);
-                }
-            }
-        }
-    }
-}
-
 #[cfg(feature = "pubsub-gcp-test")]
 async fn credentials_json_from_file() -> Result<Vec<u8>, anyhow::Error> {
     use anyhow::bail;
@@ -153,7 +125,11 @@ impl TestPublisher {
                 environment: Environment::Emulator(emulator.to_string()),
                 ..Default::default()
             };
-            let client = Client::new(config).await.unwrap();
+            let client = Client::new(config).await.unwrap_or_else(|e| {
+                panic!(
+                    "no Pub/Sub emulator at '{emulator}' ({e}); start one with 'gcloud beta emulators pubsub start --project={EMULATOR_PROJECT_ID} --host-port={emulator}'"
+                )
+            });
 
             // Create topic.
             let topic = client.topic(topic);
@@ -261,7 +237,7 @@ impl Drop for TestPublisher {
 }
 
 /// Publishes `data` to `topic` and reads it through a subscription, then checks that a paused
-/// endpoint reads nothing until it resumes, and a disconnected one reads nothing.
+/// endpoint reads nothing until it resumes, and that a disconnected one closes.
 pub(super) fn check_input(
     engine: &dyn ConnectorTestEngine,
     data: Vec<Updates>,
@@ -272,41 +248,39 @@ pub(super) fn check_input(
     init_test_logger();
 
     let publisher = if let Some(emulator) = emulator {
-        if !probe_port(emulator) {
-            panic!(
-                "Pub/Sub emulator not found on port '{emulator}', start the emulator before running the tests: 'gcloud beta emulators pubsub start --project=feldera-test --host-port={emulator}'"
-            )
-        }
-
         TestPublisher::with_emulator(topic, emulator)
     } else {
         TestPublisher::with_auth(topic)
     };
 
-    let subscription = publisher.create_subscription(topic, "");
-
-    let mut transport_config = Map::new();
-    transport_config.insert("enable_message_ordering".into(), true.into());
-    transport_config.insert("subscription".into(), subscription.into());
-    for (k, v) in config {
-        transport_config.insert((*k).into(), (*v).into());
-    }
-
-    let config = serde_json::from_value(json!({
-      "stream": "test_input",
-      "transport": {
-        "name": "pub_sub_input",
-        "config": transport_config
-      },
-      "format": {
-        "name": "csv"
-      }
-    }))
-    .unwrap();
+    // Opens an endpoint that reads a subscription of its own.
+    let open = || {
+        let mut transport_config = Map::new();
+        transport_config.insert("enable_message_ordering".into(), true.into());
+        transport_config.insert(
+            "subscription".into(),
+            publisher.create_subscription(topic, "").into(),
+        );
+        for (k, v) in config {
+            transport_config.insert((*k).into(), (*v).into());
+        }
+        let config = serde_json::from_value(json!({
+          "stream": "test_input",
+          "transport": {
+            "name": "pub_sub_input",
+            "config": transport_config
+          },
+          "format": {
+            "name": "csv"
+          }
+        }))
+        .unwrap();
+        input_pipeline(engine, &relation(), &InputOptions::default(), config).unwrap()
+    };
 
     info!("test_pubsub_input: Building input pipeline");
 
-    let pipeline = input_pipeline(engine, &relation(), &InputOptions::default(), config).unwrap();
+    let pipeline = open();
     let endpoint = &pipeline.reader;
     let collection = pipeline.collection.as_ref();
 
@@ -318,37 +292,34 @@ pub(super) fn check_input(
     publisher.send(&data, false);
 
     let expected = concat(&data);
-    check_unordered(collection, &expected, || endpoint.queue(false));
+    check_unordered(collection, &expected, || queue_and_wait(&pipeline));
     collection.reset();
 
     info!("test_pubsub_input: Test: pause/resume");
 
-    // Paused endpoint shouldn't receive any data.
+    // Paused endpoint shouldn't receive any data, while another subscriber does.
     endpoint.pause();
-    sleep(Duration::from_millis(1000));
-
+    queue_and_wait(&pipeline);
+    let witness = open();
+    witness.reader.extend();
     publisher.send(&data, true);
-
-    sleep(Duration::from_millis(1000));
+    check_unordered(witness.collection.as_ref(), &expected, || {
+        queue_and_wait(&witness)
+    });
     // Only a flush moves what the endpoint read into the collection.
-    endpoint.queue(false);
-    sleep(Duration::from_millis(1000));
+    queue_and_wait(&pipeline);
     assert_eq!(collection.len(), 0);
 
     // Receive everything after unpause.
     endpoint.extend();
-    let updates = wait_for_rows(collection, expected.len(), || endpoint.queue(false));
+    let updates = wait_for_rows(collection, expected.len(), || queue_and_wait(&pipeline));
     assert_eq!(updates, expected);
     collection.reset();
 
     info!("test_pubsub_input: Test: Disconnect");
-    // Disconnected endpoint should not receive any data.
+    // The endpoint closes once its reader ended, so it receives no more data.
     endpoint.disconnect();
-    sleep(Duration::from_millis(1000));
-
-    publisher.send(&data, true);
-    sleep(Duration::from_millis(1000));
-    assert_eq!(collection.len(), 0);
+    wait("the endpoint to close", || endpoint.is_closed()).unwrap();
 }
 
 /// Returns the rows of the batches of `data` whose attribute `flag` is `value`.
@@ -444,12 +415,6 @@ fn check_multiple_subscribers(engine: &dyn ConnectorTestEngine, data: Vec<Update
 #[engine_test(cfg(feature = "pubsub-emulator-test"), services(PubSubEmulator))]
 pub fn input_errors(engine: &dyn ConnectorTestEngine) {
     let emulator = emulator();
-
-    if !probe_port(&emulator) {
-        panic!(
-            "Pub/Sub emulator not found on port {emulator}', start the emulator before running the tests: 'gcloud beta emulators pubsub start --project=feldera-test --host-port={emulator}'"
-        )
-    }
 
     info!("test_pubsub_input: Test: Specify invalid service address");
 

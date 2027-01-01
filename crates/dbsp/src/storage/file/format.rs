@@ -982,6 +982,7 @@ pub struct RoaringBitmapFilterBlockRef<'a> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{
         BLOOM_FILTER_BLOCK_MAGIC, BlockHeader, BloomFilterBlockRef,

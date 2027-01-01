@@ -33,3 +33,6 @@ tracing = { workspace = true }
 mach2 = { workspace = true }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

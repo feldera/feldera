@@ -1016,6 +1016,7 @@ impl<T: Default> Checkpoint for EmptyCheckpoint<T> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::sync::Arc;
 
@@ -1036,11 +1037,12 @@ mod test {
     /// fast commit logs nothing.
     #[test]
     fn commit_progress_log() {
-        use std::time::{Duration, Instant};
+        use crate::utils::test::start_instant;
+        use std::time::Duration;
 
         let uuid = uuid!("01234567-89ab-cdef-0123-456789abcdef");
         let interval = Duration::from_secs(10);
-        let start = Instant::now();
+        let start = start_instant();
         let at = |secs| start + Duration::from_secs(secs);
 
         // Fast commit.

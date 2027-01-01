@@ -251,7 +251,7 @@ def _ingest(
         # A connector that cannot read a file retries it forever rather than
         # failing, so a stall arrives here as the timeout rather than as an
         # error on the endpoint.
-        pipeline.wait_for_completion(force_stop=False, timeout_s=1800)
+        pipeline.wait_for_completion()
         rows = list(pipeline.query(f"SELECT * FROM {SUMMARY_VIEW}"))
         # Read before stopping: the metrics are only live while the pipeline runs.
         counters = _delta_counters(pipeline)

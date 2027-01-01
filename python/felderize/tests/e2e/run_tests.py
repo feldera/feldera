@@ -306,13 +306,13 @@ def _feldera_imports():
     try:
         from feldera.rest.feldera_client import FelderaClient
         from feldera.pipeline_builder import PipelineBuilder
-        from feldera.enums import CompilationProfile, PipelineStatus
+        from feldera.enums import CompilationProfile
     except ModuleNotFoundError:
         sys.path.insert(0, str(_MONOREPO_PYTHON))
         from feldera.rest.feldera_client import FelderaClient
         from feldera.pipeline_builder import PipelineBuilder
-        from feldera.enums import CompilationProfile, PipelineStatus
-    return FelderaClient, PipelineBuilder, CompilationProfile, PipelineStatus
+        from feldera.enums import CompilationProfile
+    return FelderaClient, PipelineBuilder, CompilationProfile
 
 
 def _to_feldera_dml(stmt: str) -> str:
@@ -346,9 +346,7 @@ def run_on_feldera(
     """
     import sqlparse
 
-    FelderaClient, PipelineBuilder, CompilationProfile, PipelineStatus = (
-        _feldera_imports()
-    )
+    FelderaClient, PipelineBuilder, CompilationProfile = _feldera_imports()
     pipeline_name = _PIPELINE_PREFIX + test_id.replace("_", "-")
     client = FelderaClient(url)
 
@@ -361,13 +359,13 @@ def run_on_feldera(
             compilation_profile=CompilationProfile(profile),
         ).create_or_replace(wait=True)
         pipeline.start()
-        pipeline.wait_for_status(PipelineStatus.RUNNING, timeout=120)
         for stmt in sqlparse.split(data_sql):
             stmt = stmt.strip().rstrip(";")
             if not stmt:
                 continue
             try:
-                pipeline.execute(_to_feldera_dml(stmt))
+                # The view reflects the rows once the pipeline has processed them.
+                pipeline.execute(_to_feldera_dml(stmt), wait=True)
             except Exception as e:  # noqa: BLE001
                 # Tolerate inserts into tables trimmed from the schema (they are
                 # not referenced by the query, so their data is irrelevant).
@@ -375,8 +373,6 @@ def run_on_feldera(
                     f"    insert skipped: {str(e).splitlines()[0][:90]}",
                     file=sys.stderr,
                 )
-        pipeline.pause()
-        pipeline.wait_for_status(PipelineStatus.PAUSED, timeout=60)
         return list(pipeline.query(f'SELECT * FROM "{view_name}"'))
     finally:
         # Always remove the pipeline so they do not accumulate across tests —

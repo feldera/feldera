@@ -104,7 +104,7 @@ def test_delta_sharing_input(pipeline_name):
     ).create_or_replace()
     pipeline.start()
     try:
-        pipeline.wait_for_completion(force_stop=False, timeout_s=600)
+        pipeline.wait_for_completion()
         rows = list(pipeline.query(f"SELECT id, b, i, s FROM {TABLE}"))
     finally:
         pipeline.stop(force=True)

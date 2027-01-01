@@ -9,6 +9,7 @@ import { statusToneColors } from 'common-ui/statusTone'
 import { describe, expect, it, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
+import { nextTask } from '#lib/functions/vitest/eventLoop.ts'
 
 const at = (hour: number) => new Date(Date.UTC(2026, 4, 1, hour))
 
@@ -127,8 +128,7 @@ describe('HealthEventList', () => {
     await rerender({ eventParts: otherBucket })
     await expect.poll(() => loadEventDetail).toHaveBeenCalledWith('o1', otherBucket)
     settle(late)
-    await late.promise.catch(() => {})
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    await nextTask()
     expect(document.body.textContent).not.toContain('details of e2')
     expect(document.body.textContent).not.toContain('could not be loaded')
   })

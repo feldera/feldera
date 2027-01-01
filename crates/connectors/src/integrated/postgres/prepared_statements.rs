@@ -221,6 +221,7 @@ impl PreparedStatements {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use feldera_types::program_schema::{ColumnType, Field};

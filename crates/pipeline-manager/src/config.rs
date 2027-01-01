@@ -961,6 +961,19 @@ impl ClientCertificateFiles {
             loaded: std::sync::Mutex::new((std::time::Instant::now(), certified_key)),
         })
     }
+
+    /// The certificate that a client presents at the time `now`.
+    fn certified_key_at(&self, now: std::time::Instant) -> Arc<CertifiedKey> {
+        let mut loaded = self.loaded.lock().unwrap();
+        if now.duration_since(loaded.0) >= CLIENT_CERTIFICATE_RELOAD_INTERVAL {
+            loaded.0 = now;
+            match read_certified_key(&self.cert_path, &self.key_path) {
+                Ok(certified_key) => loaded.1 = certified_key,
+                Err(error) => warn!("Keeping the previous HTTPS client certificate: {error:#}"),
+            }
+        }
+        loaded.1.clone()
+    }
 }
 
 impl ResolvesClientCert for ClientCertificateFiles {
@@ -969,15 +982,7 @@ impl ResolvesClientCert for ClientCertificateFiles {
         _root_hint_subjects: &[&[u8]],
         _sigschemes: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
-        let mut loaded = self.loaded.lock().unwrap();
-        if loaded.0.elapsed() >= CLIENT_CERTIFICATE_RELOAD_INTERVAL {
-            loaded.0 = std::time::Instant::now();
-            match read_certified_key(&self.cert_path, &self.key_path) {
-                Ok(certified_key) => loaded.1 = certified_key,
-                Err(error) => warn!("Keeping the previous HTTPS client certificate: {error:#}"),
-            }
-        }
-        Some(loaded.1.clone())
+        Some(self.certified_key_at(std::time::Instant::now()))
     }
 
     fn has_certs(&self) -> bool {
@@ -2233,6 +2238,7 @@ impl LocalRunnerConfig {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use std::path::Path;
@@ -2409,21 +2415,21 @@ mod tests {
             write(&key_path, key.serialize_pem()).unwrap();
             cert.der().clone()
         };
-        let presented =
-            |files: &ClientCertificateFiles| files.resolve(&[], &[]).unwrap().cert[0].clone();
-        let expire = |files: &ClientCertificateFiles| {
-            files.loaded.lock().unwrap().0 -= CLIENT_CERTIFICATE_RELOAD_INTERVAL;
-        };
 
         let original = write_certificate();
         let files = ClientCertificateFiles::load(&cert_path, &key_path).unwrap();
+        let loaded_at = files.loaded.lock().unwrap().0;
+        let presented_after =
+            |age: std::time::Duration| files.certified_key_at(loaded_at + age).cert[0].clone();
+        let interval = CLIENT_CERTIFICATE_RELOAD_INTERVAL;
         let renewed = write_certificate();
-        assert_eq!(presented(&files), original);
-        expire(&files);
-        assert_eq!(presented(&files), renewed);
+        assert_eq!(
+            presented_after(interval - std::time::Duration::from_nanos(1)),
+            original
+        );
+        assert_eq!(presented_after(interval), renewed);
         write(&cert_path, "").unwrap();
-        expire(&files);
-        assert_eq!(presented(&files), renewed);
+        assert_eq!(presented_after(2 * interval), renewed);
     }
 
     /// HTTPS clients built from the same files share their client certificate, so a client

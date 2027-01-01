@@ -259,6 +259,7 @@ pub fn read_demos_from_directories(demos_dir: &Vec<String>) -> Vec<Demo> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{
         Demo, DemoError, demos_without_rust_udfs, parse_demo, read_demos_from_directories,

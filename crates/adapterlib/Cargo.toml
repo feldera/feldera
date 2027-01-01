@@ -17,9 +17,10 @@ publish = true
 with-avro = ["apache-avro"]
 with-dynamodb = ["aws-sdk-dynamodb"]
 # Test fixtures that the connector suites of every engine share.
-testing = ["tokio/time"]
+testing = ["dep:feldera-test", "tokio/time"]
 
 [dependencies]
+feldera-test = { workspace = true, optional = true }
 feldera-types = { workspace = true }
 feldera-storage = { workspace = true }
 feldera-fxp = { workspace = true, features = ["serde"] }
@@ -54,4 +55,8 @@ ignored = ["num-traits"]
 
 [dev-dependencies]
 proptest = { workspace = true }
+feldera-test = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
+
+[lints]
+workspace = true

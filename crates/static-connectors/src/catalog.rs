@@ -1454,6 +1454,7 @@ impl feldera_adapterlib::catalog::EnableCount for StaticEnableCount {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::{io::Write, ops::Deref, sync::Arc};
 

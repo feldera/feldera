@@ -32,6 +32,7 @@ from feldera.pipeline_builder import PipelineBuilder
 from feldera.runtime_config import RuntimeConfig, Storage
 from feldera.testutils import (
     FELDERA_TEST_NUM_HOSTS,
+    PROVISIONING_TIMEOUT_S,
     FELDERA_TEST_NUM_WORKERS,
     log,
 )
@@ -120,7 +121,7 @@ def runtime_config(rate: float) -> RuntimeConfig:
         workers=FELDERA_TEST_NUM_WORKERS,
         hosts=FELDERA_TEST_NUM_HOSTS,
         # Older spelling: the runtime integration platform may predate the rename.
-        provisioning_timeout_secs=300,
+        provisioning_timeout_secs=PROVISIONING_TIMEOUT_S,
         storage=storage_config(rate),
         # Make sure roaring bitmaps don't kick in instead of Bloom filters.
         dev_tweaks={"enable_roaring": False},
@@ -167,7 +168,7 @@ def test_bloom_filter_eviction_follows_the_rate(pipeline_name: str) -> None:
     try:
         log(f"ingesting {ROW_LIMIT} records at the default rate {DEFAULT_RATE:g}")
         pipeline.start()
-        pipeline.wait_for_completion(timeout_s=3600)
+        pipeline.wait_for_completion()
         # Checkpoints before stopping, which is the checkpoint every step below
         # reopens.
         pipeline.stop(force=False)

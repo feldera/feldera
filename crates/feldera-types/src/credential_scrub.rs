@@ -288,6 +288,7 @@ pub fn redact_connection_credentials_in_json(value: &mut Value) {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use serde_json::json;

@@ -194,6 +194,7 @@ impl core::fmt::Debug for Tup0 {
 impl Copy for Tup0 {}
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

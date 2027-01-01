@@ -1,6 +1,6 @@
 """Build a column-mapped, schema-evolved Delta table fixture with PySpark.
 
-``tests.utils.ensure_delta_spark_fixture`` runs this as a subprocess
+``tests.delta_spark`` runs this as a subprocess
 (``uv run --with "delta-spark>=4.2,<5" python column_mapping.py <output_dir>
 <mode>``). ``<mode>`` is a ``delta.columnMapping.mode`` value: ``name``
 (physical Parquet columns are renamed to ``col-<uuid>``) or ``id`` (columns are

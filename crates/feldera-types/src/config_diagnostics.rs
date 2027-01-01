@@ -77,6 +77,7 @@ fn option_name(token: &str) -> Option<&str> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::deserialization_error;
     use crate::format::avro::{AvroEncoderConfig, AvroUpdateFormat};

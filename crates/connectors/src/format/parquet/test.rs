@@ -11,7 +11,7 @@ use arrow::{
 use bytes::Bytes;
 use feldera_adapterlib::{
     test::{
-        Capability, ConnectorTestEngine, InputOptions, MockOutputConsumer, Updates, ZSet,
+        Capability, ConnectorTestEngine, InputOptions, MockOutputConsumer, Updates, ZSet, wait,
         wait_for_rows,
     },
     transport::OutputBatchType,
@@ -32,8 +32,6 @@ use std::{
     borrow::Cow,
     collections::BTreeMap,
     sync::{Arc, Mutex},
-    thread::sleep,
-    time::Duration,
 };
 use tempfile::NamedTempFile;
 
@@ -113,11 +111,8 @@ fn file_input(path: &std::path::Path, buffer_size_bytes: Option<usize>) -> Input
     .unwrap()
 }
 
-/// Writes the rows of [`rows`] to a Parquet file with `compression`, reads the file through a
-/// file endpoint with a 5-byte buffer, and checks that the rows arrive only after the
-/// endpoint starts, unchanged and in order.
-fn check_input(engine: &dyn ConnectorTestEngine, compression: Compression) {
-    let rows = rows();
+/// Writes `rows` to a Parquet file with `compression`.
+fn write_file(rows: &Updates, compression: Compression) -> NamedTempFile {
     let file = NamedTempFile::new().unwrap();
     let properties = WriterProperties::builder()
         .set_compression(compression)
@@ -125,7 +120,38 @@ fn check_input(engine: &dyn ConnectorTestEngine, compression: Compression) {
     let mut writer = ArrowWriter::try_new(&file, rows.rows().schema(), Some(properties)).unwrap();
     writer.write(rows.rows()).unwrap();
     writer.close().unwrap();
+    file
+}
 
+/// An endpoint that has not started reads no rows.
+#[engine_test]
+pub fn input_waits_for_the_start(engine: &dyn ConnectorTestEngine) {
+    let file = write_file(&rows(), Compression::UNCOMPRESSED);
+    let pipeline = input_pipeline(
+        engine,
+        &relation(),
+        &InputOptions::default(),
+        file_input(file.path(), Some(1 << 20)),
+    )
+    .unwrap();
+    // An endpoint that runs reads the file after the first answer at the latest, finds its end
+    // after the second one, and has the rows in the third one.
+    for answers in 1..=3 {
+        pipeline.reader.queue(false);
+        wait("an answer", || {
+            pipeline.consumer.state().n_extended == answers
+        })
+        .unwrap();
+    }
+    assert!(pipeline.collection.is_empty());
+    assert!(!pipeline.consumer.state().eoi);
+}
+
+/// Reads the rows of [`rows`] from a Parquet file with `compression` through a file endpoint
+/// with a 5-byte buffer, and checks that they arrive unchanged and in order.
+fn check_input(engine: &dyn ConnectorTestEngine, compression: Compression) {
+    let rows = rows();
+    let file = write_file(&rows, compression);
     let pipeline = input_pipeline(
         engine,
         &relation(),
@@ -133,9 +159,6 @@ fn check_input(engine: &dyn ConnectorTestEngine, compression: Compression) {
         file_input(file.path(), Some(5)),
     )
     .unwrap();
-    sleep(Duration::from_millis(10));
-    assert!(pipeline.parser.state().data.is_empty());
-    assert!(!pipeline.consumer.state().eoi);
     pipeline.reader.extend();
     let updates = wait_for_rows(pipeline.collection.as_ref(), rows.len(), || {
         pipeline.reader.queue(false)

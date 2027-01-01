@@ -374,6 +374,7 @@ fn check_type(column_type: &ColumnType, data_type: &DataType, path: &str) -> Res
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::sync::Arc;
 

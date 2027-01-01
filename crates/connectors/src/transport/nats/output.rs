@@ -45,6 +45,7 @@ use crate::transport::nats::input::config_utils::translate_connect_options;
 use crate::{OutputEndpoint, OutputEndpointCallbacks};
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test;
 
 /// Longest `Nats-Msg-Id` value [`MessageIdGenerator`] produces:

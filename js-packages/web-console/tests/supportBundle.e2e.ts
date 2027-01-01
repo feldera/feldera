@@ -2,12 +2,14 @@ import { type BrowserContext, expect, type Page, type Request, test } from '@pla
 import { putPipeline } from '#lib/services/pipelineManager.ts'
 import {
   cleanupPipeline,
+  PIPELINE_WAIT_TIMEOUT_MS,
   startPipelineAndWaitForRunning,
   TEST_COMPILATION_PROFILE,
+  uniquePipelineName,
   waitForCompilation
 } from '#lib/services/testPipelineHelpers.ts'
 
-const PIPELINE_NAME = `test-support-bundle-${Date.now()}`
+const PIPELINE_NAME = uniquePipelineName('test-support-bundle')
 
 /**
  * Exercises the profile viewer end to end against a single running pipeline.
@@ -26,21 +28,19 @@ const PIPELINE_NAME = `test-support-bundle-${Date.now()}`
  */
 test.describe('Profile viewer', () => {
   test.describe.configure({ mode: 'serial' })
-  test.setTimeout(360_000)
 
   // Path of the support bundle downloaded in `beforeAll`; consumed by the upload test.
   let bundlePath: string
 
   test.beforeAll(async ({ browser }, testInfo) => {
-    testInfo.setTimeout(300_000)
     await putPipeline(PIPELINE_NAME, {
       name: PIPELINE_NAME,
       description: 'E2E test pipeline for the profile viewer',
       program_code: 'create view v as (select 1)',
       program_config: { profile: TEST_COMPILATION_PROFILE }
     })
-    await waitForCompilation(PIPELINE_NAME, 240_000)
-    await startPipelineAndWaitForRunning(PIPELINE_NAME, 60_000)
+    await waitForCompilation(PIPELINE_NAME)
+    await startPipelineAndWaitForRunning(PIPELINE_NAME)
 
     // Download the support bundle once, so the upload-path test has a real archive
     // to feed back in without repeating the (slow) remote fetch.
@@ -51,7 +51,7 @@ test.describe('Profile viewer', () => {
 
       const downloadConfirm = page.getByRole('button', { name: 'Download', exact: true })
       await expect(downloadConfirm).toBeVisible()
-      const downloadPromise = page.waitForEvent('download')
+      const downloadPromise = page.waitForEvent('download', { timeout: PIPELINE_WAIT_TIMEOUT_MS })
       await downloadConfirm.click()
       const download = await downloadPromise
       bundlePath = testInfo.outputPath('support-bundle.zip')
@@ -68,7 +68,7 @@ test.describe('Profile viewer', () => {
   test('remote profile download opens a working viewer', async ({ page, context }) => {
     await page.goto(`/pipelines/${PIPELINE_NAME}`)
     await page.getByRole('tab', { name: 'Runtime' }).click()
-    await expect(page.getByTestId('btn-view-profile')).toBeVisible({ timeout: 30_000 })
+    await expect(page.getByTestId('btn-view-profile')).toBeVisible()
 
     await withProfileViewer(context, () => page.getByTestId('btn-view-profile').click())
   })
@@ -88,7 +88,7 @@ test.describe('Profile viewer', () => {
 
     // The dropdown transitions to the confirmation view with the picked file.
     const confirmViewProfile = page.getByTestId('btn-confirm-view-profile')
-    await expect(confirmViewProfile).toBeVisible({ timeout: 10_000 })
+    await expect(confirmViewProfile).toBeVisible()
 
     await withProfileViewer(
       context,
@@ -115,7 +115,7 @@ test.describe('Profile viewer', () => {
     try {
       // The bare route is the viewer with nothing to load, offering the upload.
       await viewer.goto('/profile-viewer')
-      await expect(viewer.getByText('Open a support bundle')).toBeVisible({ timeout: 30_000 })
+      await expect(viewer.getByText('Open a support bundle')).toBeVisible()
       await viewer.locator('input[type="file"]').setInputFiles(bundlePath)
       await assertLogsPanelPopulates(viewer)
       // Error toasts carry role=status.
@@ -136,7 +136,7 @@ test.describe('Profile viewer', () => {
 async function openSupportBundleControls(page: Page) {
   await page.goto(`/pipelines/${PIPELINE_NAME}`)
   await page.getByRole('tab', { name: 'Runtime' }).click()
-  await expect(page.getByTestId('btn-view-profile')).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByTestId('btn-view-profile')).toBeVisible()
   await page.getByLabel('Support bundle options').click()
 }
 
@@ -159,7 +159,7 @@ async function withProfileViewer(
   const requests = recordManagerRequests(viewer)
   try {
     await viewer.waitForLoadState('domcontentloaded')
-    await expect(viewer.getByTestId('box-profile-viewer-page')).toBeVisible({ timeout: 30_000 })
+    await expect(viewer.getByTestId('box-profile-viewer-page')).toBeVisible()
 
     await assertLogsPanelPopulates(viewer)
     await assertNodeMetricsShowPersistentId(viewer)
@@ -203,9 +203,9 @@ async function assertLogsPanelPopulates(viewer: Page) {
   // The Logs tab label appears once the bundle finishes loading and the
   // SupportBundleViewerLayout mounts — wait for it before clicking.
   const logsTab = viewer.getByText('Logs', { exact: true }).first()
-  await expect(logsTab).toBeVisible({ timeout: 60_000 })
+  await expect(logsTab).toBeVisible({ timeout: PIPELINE_WAIT_TIMEOUT_MS })
   await logsTab.click()
-  await expect(viewer.locator('.logline').first()).toBeVisible({ timeout: 15_000 })
+  await expect(viewer.locator('.logline').first()).toBeVisible()
 }
 
 /**
@@ -219,26 +219,23 @@ async function assertNodeMetricsShowPersistentId(viewer: Page) {
   await viewer.getByText('Metrics', { exact: true }).first().click()
 
   const diagram = viewer.getByTestId('visualizer-diagram')
-  await expect(diagram).toBeVisible({ timeout: 30_000 })
+  await expect(diagram).toBeVisible()
 
-  await viewer.waitForFunction(
-    () => {
-      const container = document.querySelector<HTMLElement>('.visualizer-graph')
-      // biome-ignore lint/suspicious/noExplicitAny: cytoscape attaches `_cyreg` as a private field
-      const cy = (container as any)?._cyreg?.cy
-      if (!cy) {
-        return false
-      }
-      return (
-        cy
-          .nodes()
-          // biome-ignore lint/suspicious/noExplicitAny: cytoscape collection element type
-          .filter((n: any) => !n.data('has_children') && !n.data('invisible')).length > 0
-      )
-    },
-    undefined,
-    { timeout: 60_000 }
-  )
+  await expect
+    .poll(() =>
+      viewer.evaluate(() => {
+        const container = document.querySelector<HTMLElement>('.visualizer-graph')
+        // biome-ignore lint/suspicious/noExplicitAny: cytoscape attaches `_cyreg` as a private field
+        const cy = (container as any)?._cyreg?.cy
+        return (
+          cy
+            ?.nodes()
+            // biome-ignore lint/suspicious/noExplicitAny: cytoscape collection element type
+            .filter((n: any) => !n.data('has_children') && !n.data('invisible')).length
+        )
+      })
+    )
+    .toBeGreaterThan(0)
 
   await viewer.evaluate(() => {
     const container = document.querySelector<HTMLElement>('.visualizer-graph')
@@ -254,5 +251,5 @@ async function assertNodeMetricsShowPersistentId(viewer: Page) {
 
   // The persistent ID is shown only with the advanced metrics.
   await viewer.getByText('Show advanced', { exact: true }).click()
-  await expect(viewer.getByText(/persistent ID:/i)).toBeVisible({ timeout: 10_000 })
+  await expect(viewer.getByText(/persistent ID:/i)).toBeVisible()
 }

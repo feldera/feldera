@@ -8,18 +8,24 @@
 //! that fails right after a successful consumer create, a create whose reply
 //! is lost, or a create that the server applies after a later delete (as a
 //! JetStream meta-leader change can do). The proxy makes them deterministic.
+//! It also counts the requests, so a test can wait for one instead of sleeping,
+//! and it keeps its address while the server behind it is replaced.
 
-use anyhow::{Result as AnyResult, anyhow};
+use anyhow::Result as AnyResult;
+use feldera_adapterlib::test::wait;
 use std::{
     collections::{HashMap, HashSet},
     io,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::Arc,
 };
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream, tcp::OwnedWriteHalf},
+    net::{
+        TcpListener, TcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
     runtime::Runtime,
+    sync::{Mutex, watch},
     task::JoinHandle,
 };
 
@@ -27,6 +33,14 @@ use tokio::{
 /// connections, because the connector opens a new connection on every retry.
 #[derive(Clone, Debug, Default)]
 pub struct ProxyFaults {
+    /// Accepts connections but says nothing on them. The proxy closes them
+    /// when the fault ends.
+    pub silent: bool,
+    /// Holds stream info requests until the fault ends.
+    pub hold_stream_infos: bool,
+    /// Answers the next stream info requests, up to this number, with `503 No
+    /// Responders`, as a cluster without a JetStream leader does.
+    pub reject_stream_infos: usize,
     /// Answers every pull request with a `400 Bad Request` status, so every
     /// reader fails right after its consumer was created.
     pub fail_pulls: bool,
@@ -36,71 +50,61 @@ pub struct ProxyFaults {
     /// Answers the first pull request with a `409 Consumer Deleted` status,
     /// so the client library recreates the consumer.
     pub consumer_deleted_on_first_pull: bool,
-    /// Drops the server's reply to the nth consumer create. The server still
-    /// creates the consumer.
-    pub drop_create_reply: Option<usize>,
+    /// Answers the nth consumer create with `503 No Responders`, although the
+    /// server gets the create.
+    pub lose_create_reply: Option<usize>,
     /// Holds the nth consumer create until a delete of the same consumer, or
     /// a listing of the stream's consumers, has reached the server, then
     /// forwards the create.
     pub hold_create_until_delete: Option<usize>,
-    /// Holds every consumer delete for this long before forwarding it.
-    pub delay_deletes: Option<Duration>,
-    /// Holds consumer deletes until the test calls `release_deletes()`.
+    /// Holds consumer deletes until the fault ends.
     pub hold_deletes: bool,
+}
+
+/// What the proxy has received since it started.
+#[derive(Clone, Copy, Debug, Default)]
+struct ProxyCounts {
+    connections: usize,
+    stream_infos: usize,
+    creates: usize,
+    pulls: usize,
 }
 
 /// State shared by all connections of one proxy.
 #[derive(Default)]
 struct ProxyState {
+    /// The address of the server, or `None` to close each new connection.
+    upstream: Option<String>,
     faults: ProxyFaults,
-    creates: usize,
-    pulls: usize,
-    deletes: usize,
-    delete_gate: Option<Arc<tokio::sync::Semaphore>>,
-    stream_info_gate: Option<Arc<tokio::sync::Semaphore>>,
+    counts: ProxyCounts,
     /// Reply subjects whose server message must not reach the client.
     dropped_replies: HashSet<String>,
     /// The held create: consumer name and raw frame.
     held_create: Option<(String, Vec<u8>)>,
-    /// Number of stream info replies still to drop. Set at run time with
-    /// [`JetStreamProxy::drop_stream_info_replies`].
-    stream_info_replies_to_drop: usize,
+    /// Number of requests that `hold_stream_infos` and `hold_deletes` hold now.
+    held_requests: usize,
 }
+
+type SharedState = Arc<watch::Sender<ProxyState>>;
 
 pub struct JetStreamProxy {
     url: String,
-    state: Arc<Mutex<ProxyState>>,
+    state: SharedState,
     accept_task: JoinHandle<()>,
 }
 
 impl JetStreamProxy {
-    /// Starts a proxy on a random local port that forwards to `upstream_url`.
-    pub fn start(rt: &Runtime, upstream_url: &str, faults: ProxyFaults) -> AnyResult<Self> {
-        let upstream = upstream_url
-            .strip_prefix("nats://")
-            .unwrap_or(upstream_url)
-            .to_string();
+    /// Starts a proxy on a random local port. It closes each connection until
+    /// [`Self::set_upstream`] names a server.
+    pub fn start(rt: &Runtime) -> AnyResult<Self> {
         let listener = rt.block_on(TcpListener::bind("127.0.0.1:0"))?;
         let url = format!("nats://{}", listener.local_addr()?);
-        let delete_gate = faults
-            .hold_deletes
-            .then(|| Arc::new(tokio::sync::Semaphore::new(0)));
-        let state = Arc::new(Mutex::new(ProxyState {
-            faults,
-            delete_gate,
-            ..Default::default()
-        }));
+        let state = SharedState::default();
         let accept_state = state.clone();
         let accept_task = rt.spawn(async move {
-            let state = accept_state;
             while let Ok((client, _)) = listener.accept().await {
-                let upstream = upstream.clone();
-                let state = state.clone();
-                tokio::spawn(async move {
-                    if let Ok(server) = TcpStream::connect(&upstream).await {
-                        let _ = proxy_connection(client, server, state).await;
-                    }
-                });
+                accept_state.send_modify(|state| state.counts.connections += 1);
+                tokio::spawn(proxy_connection(client, accept_state.clone()));
             }
         });
         Ok(Self {
@@ -114,46 +118,50 @@ impl JetStreamProxy {
         &self.url
     }
 
-    /// Drops the server's replies to the next `n` stream info requests, so
-    /// those requests time out. The server still answers them.
-    pub fn drop_stream_info_replies(&self, n: usize) {
-        self.state.lock().unwrap().stream_info_replies_to_drop = n;
+    /// Forwards new connections to the server at `upstream_url`, or closes
+    /// them if it is `None`.
+    pub fn set_upstream(&self, upstream_url: Option<&str>) {
+        let upstream =
+            upstream_url.map(|url| url.strip_prefix("nats://").unwrap_or(url).to_string());
+        self.state.send_modify(|state| state.upstream = upstream);
     }
 
-    /// Waits until cleanup has actually reached the proxy, not merely until
-    /// the test sent a Pause or Disconnect command.
-    pub fn wait_for_delete_requests(&self, n: usize, timeout: Duration) -> AnyResult<()> {
-        crate::test::wait(
-            || self.state.lock().unwrap().deletes >= n,
-            timeout.as_millis() as u64,
-        )
-        .map(|_| ())
-        .map_err(|()| anyhow!("proxy did not receive {n} consumer deletes within {timeout:?}"))
+    /// Replaces the faults, which releases what the previous ones held.
+    pub fn set_faults(&self, faults: ProxyFaults) {
+        self.state.send_modify(|state| state.faults = faults);
     }
 
-    /// Keep replay validation from observing a partially repopulated stream.
-    pub fn hold_stream_info(&self) {
-        self.state.lock().unwrap().stream_info_gate =
-            Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    /// Waits until a client has connected.
+    pub fn wait_for_connection(&self) -> AnyResult<()> {
+        self.wait_until("a connection", |state| state.counts.connections > 0)
     }
 
-    pub fn release_stream_info(&self) {
-        if let Some(gate) = self.state.lock().unwrap().stream_info_gate.take() {
-            gate.close();
-        }
+    /// Waits until `count` more stream info requests have arrived.
+    pub fn wait_for_stream_infos(&self, count: usize) -> AnyResult<()> {
+        let expected = self.state.borrow().counts.stream_infos + count;
+        self.wait_until("stream info requests", |state| {
+            state.counts.stream_infos >= expected
+        })
     }
 
-    pub fn release_deletes(&self) {
-        if let Some(gate) = &self.state.lock().unwrap().delete_gate {
-            gate.close();
-        }
+    /// Waits until the proxy holds a request.
+    pub fn wait_for_held_request(&self) -> AnyResult<()> {
+        self.wait_until("a request to hold", |state| {
+            state.held_requests > 0 || state.held_create.is_some()
+        })
+    }
+
+    fn wait_until(&self, what: &str, condition: impl Fn(&ProxyState) -> bool) -> AnyResult<()> {
+        wait(&format!("{what} at the proxy"), || {
+            condition(&self.state.borrow())
+        })
+        .map_err(Into::into)
     }
 }
 
 impl Drop for JetStreamProxy {
     fn drop(&mut self) {
-        self.release_deletes();
-        self.release_stream_info();
+        self.set_faults(ProxyFaults::default());
         self.accept_task.abort();
     }
 }
@@ -211,16 +219,130 @@ async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Optio
     Ok(Some(frame))
 }
 
-/// Returns the consumer name of a `$JS.API.CONSUMER.<verb>.<stream>.<name>...`
-/// request subject, when the subject is that verb.
-fn consumer_name<'a>(subject: &'a str, verb: &str) -> Option<&'a str> {
-    let tokens: Vec<&str> = subject.split('.').collect();
-    let verb_tokens: Vec<&str> = verb.split('.').collect();
-    let name_index = 3 + verb_tokens.len() + 1;
-    (tokens.len() > name_index
-        && tokens[..3] == ["$JS", "API", "CONSUMER"]
-        && tokens[3..3 + verb_tokens.len()] == verb_tokens[..])
-        .then(|| tokens[name_index])
+/// A JetStream API request, as far as the faults tell them apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApiRequest<'a> {
+    StreamInfo,
+    /// Lists the names of a stream's consumers.
+    ConsumerNames,
+    /// Creates the named consumer.
+    Create(&'a str),
+    /// Deletes the named consumer.
+    Delete(&'a str),
+    /// Asks a consumer for messages.
+    Pull,
+    Other,
+}
+
+impl<'a> ApiRequest<'a> {
+    fn parse(subject: &'a str) -> Self {
+        let tokens: Vec<&str> = subject.split('.').collect();
+        match tokens[..] {
+            ["$JS", "API", "STREAM", "INFO", _, ..] => Self::StreamInfo,
+            ["$JS", "API", "CONSUMER", "NAMES", _, ..] => Self::ConsumerNames,
+            ["$JS", "API", "CONSUMER", "CREATE", _, name, ..] => Self::Create(name),
+            ["$JS", "API", "CONSUMER", "DELETE", _, name, ..] => Self::Delete(name),
+            ["$JS", "API", "CONSUMER", "MSG", "NEXT", _, _, ..] => Self::Pull,
+            _ => Self::Other,
+        }
+    }
+
+    fn count(self, counts: &mut ProxyCounts) {
+        match self {
+            Self::StreamInfo => counts.stream_infos += 1,
+            Self::Create(_) => counts.creates += 1,
+            Self::Pull => counts.pulls += 1,
+            Self::ConsumerNames | Self::Delete(_) | Self::Other => (),
+        }
+    }
+
+    fn is_held(self, faults: &ProxyFaults) -> bool {
+        match self {
+            Self::StreamInfo => faults.hold_stream_infos,
+            Self::Delete(_) => faults.hold_deletes,
+            _ => false,
+        }
+    }
+}
+
+/// What the proxy does with one request.
+#[derive(Default)]
+struct Outcome {
+    /// Frames for the server.
+    to_server: Vec<Vec<u8>>,
+    /// The status that answers the client in place of the server.
+    status: Option<&'static str>,
+}
+
+impl ProxyState {
+    /// Applies the faults to `request`, whose raw frame is `frame`. `number`
+    /// is its 1-based number among the requests of its kind.
+    fn handle(
+        &mut self,
+        request: ApiRequest,
+        number: ProxyCounts,
+        frame: Vec<u8>,
+        reply: Option<&str>,
+    ) -> Outcome {
+        let faults = &mut self.faults;
+        match request {
+            ApiRequest::StreamInfo if faults.reject_stream_infos > 0 => {
+                faults.reject_stream_infos -= 1;
+                Outcome {
+                    status: Some("503 No Responders"),
+                    ..Default::default()
+                }
+            }
+            ApiRequest::Pull if faults.fail_pulls || faults.fail_pull == Some(number.pulls) => {
+                Outcome {
+                    status: Some("400 Bad Request"),
+                    ..Default::default()
+                }
+            }
+            ApiRequest::Pull if faults.consumer_deleted_on_first_pull && number.pulls == 1 => {
+                Outcome {
+                    status: Some("409 Consumer Deleted"),
+                    ..Default::default()
+                }
+            }
+            ApiRequest::Create(name) => {
+                let is_reply_lost = faults.lose_create_reply == Some(number.creates);
+                if is_reply_lost {
+                    self.dropped_replies.extend(reply.map(str::to_string));
+                }
+                let is_held = faults.hold_create_until_delete == Some(number.creates);
+                let to_server = if is_held {
+                    self.held_create = Some((name.to_string(), frame));
+                    Vec::new()
+                } else {
+                    vec![frame]
+                };
+                Outcome {
+                    to_server,
+                    status: is_reply_lost.then_some("503 No Responders"),
+                }
+            }
+            // The connector lists the stream's consumers before it deletes
+            // them; a held create landing right after that listing is the
+            // reordering the hold stands for.
+            ApiRequest::Delete(_) | ApiRequest::ConsumerNames => {
+                let released = self.held_create.take_if(|(held, _)| match request {
+                    ApiRequest::Delete(name) => held == name,
+                    _ => true,
+                });
+                Outcome {
+                    to_server: std::iter::once(frame)
+                        .chain(released.map(|(_, create)| create))
+                        .collect(),
+                    status: None,
+                }
+            }
+            _ => Outcome {
+                to_server: vec![frame],
+                status: None,
+            },
+        }
+    }
 }
 
 /// A status-only message for subscription `sid` on `subject`.
@@ -234,183 +356,153 @@ fn status_message(subject: &str, sid: &str, status: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-async fn proxy_connection(
-    client: TcpStream,
-    server: TcpStream,
-    state: Arc<Mutex<ProxyState>>,
-) -> AnyResult<()> {
-    let (client_read, client_write) = client.into_split();
-    let (server_read, mut server_write) = server.into_split();
-    let client_write = Arc::new(tokio::sync::Mutex::new(client_write));
-
-    // Server to client: forward everything except dropped replies.
-    let to_client = {
-        let state = state.clone();
-        let client_write = client_write.clone();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(server_read);
-            while let Ok(Some(frame)) = read_frame(&mut reader).await {
-                if matches!(frame.op().as_str(), "MSG" | "HMSG") {
-                    let subject = frame.args()[1].to_string();
-                    if state.lock().unwrap().dropped_replies.remove(&subject) {
-                        continue;
-                    }
-                }
-                if write_all(&client_write, &frame.bytes()).await.is_err() {
-                    break;
-                }
-            }
-        })
+/// The id of the subscription that receives messages on `subject`: one on the
+/// subject itself, or one on all subjects next to it.
+fn subscription_id<'a>(sids: &'a HashMap<String, String>, subject: &str) -> Option<&'a str> {
+    let wildcard = || {
+        let (prefix, _) = subject.rsplit_once('.')?;
+        sids.get(&format!("{prefix}.*"))
     };
-
-    // Client to server: apply the faults to JetStream API requests.
-    let mut reader = BufReader::new(client_read);
-    let mut inbox_sids: HashMap<String, String> = HashMap::new();
-    let result: AnyResult<()> = async {
-        while let Some(frame) = read_frame(&mut reader).await? {
-            let op = frame.op();
-            let args = frame.args();
-            if op == "SUB" {
-                inbox_sids.insert(args[1].to_string(), args.last().unwrap().to_string());
-            }
-            if op != "PUB" && op != "HPUB" {
-                server_write.write_all(&frame.bytes()).await?;
-                continue;
-            }
-
-            let subject = args[1];
-            let has_reply = (op == "PUB" && args.len() == 4) || (op == "HPUB" && args.len() == 5);
-            let reply = has_reply.then(|| args[2]);
-            let mut to_server = Vec::new();
-            let mut to_client = Vec::new();
-            let mut delay = None;
-            let mut request_gate = None;
-            {
-                let mut state = state.lock().unwrap();
-                if consumer_name(subject, "MSG.NEXT").is_some() {
-                    state.pulls += 1;
-                    let status =
-                        if state.faults.fail_pulls || state.faults.fail_pull == Some(state.pulls) {
-                            Some("400 Bad Request")
-                        } else if state.faults.consumer_deleted_on_first_pull && state.pulls == 1 {
-                            Some("409 Consumer Deleted")
-                        } else {
-                            None
-                        };
-                    match (status, reply.and_then(|reply| inbox_sids.get(reply))) {
-                        (Some(status), Some(sid)) => {
-                            to_client.push(status_message(reply.unwrap(), sid, status))
-                        }
-                        _ => to_server.push(frame.bytes()),
-                    }
-                } else if let Some(name) = consumer_name(subject, "CREATE") {
-                    state.creates += 1;
-                    let n = state.creates;
-                    if state.faults.drop_create_reply == Some(n)
-                        && let Some(reply) = reply
-                    {
-                        state.dropped_replies.insert(reply.to_string());
-                    }
-                    if state.faults.hold_create_until_delete == Some(n) {
-                        state.held_create = Some((name.to_string(), frame.bytes()));
-                    } else {
-                        to_server.push(frame.bytes());
-                    }
-                } else if let Some(name) = consumer_name(subject, "DELETE") {
-                    state.deletes += 1;
-                    request_gate = state.delete_gate.clone();
-                    delay = state.faults.delay_deletes;
-                    to_server.push(frame.bytes());
-                    if state
-                        .held_create
-                        .as_ref()
-                        .is_some_and(|(held, _)| held == name)
-                    {
-                        let (_, create) = state.held_create.take().unwrap();
-                        to_server.push(create);
-                    }
-                } else {
-                    if subject.starts_with("$JS.API.STREAM.INFO.") {
-                        request_gate = state.stream_info_gate.clone();
-                    }
-                    if subject.starts_with("$JS.API.STREAM.INFO.")
-                        && state.stream_info_replies_to_drop > 0
-                        && let Some(reply) = reply
-                    {
-                        state.stream_info_replies_to_drop -= 1;
-                        state.dropped_replies.insert(reply.to_string());
-                    }
-                    to_server.push(frame.bytes());
-                    // The connector lists the stream's consumers before
-                    // deleting; a held create landing right after that
-                    // listing is the reordering the hold stands for.
-                    if subject.starts_with("$JS.API.CONSUMER.NAMES.")
-                        && let Some((_, create)) = state.held_create.take()
-                    {
-                        to_server.push(create);
-                    }
-                }
-            }
-            if let Some(gate) = request_gate {
-                // Closing the semaphore releases all held deletes. Never
-                // hold the synchronous state lock across this await.
-                let _ = gate.acquire().await;
-            }
-            if let Some(delay) = delay {
-                tokio::time::sleep(delay).await;
-            }
-            for bytes in to_server {
-                server_write.write_all(&bytes).await?;
-                // Keep the delete and the released create in separate
-                // requests on the server side.
-                server_write.flush().await?;
-            }
-            for bytes in to_client {
-                write_all(&client_write, &bytes)
-                    .await
-                    .map_err(|e| anyhow!("write to client: {e}"))?;
-            }
-        }
-        Ok(())
-    }
-    .await;
-    to_client.abort();
-    result
+    sids.get(subject).or_else(wildcard).map(String::as_str)
 }
 
-async fn write_all(
-    writer: &Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
-    bytes: &[u8],
+/// Serves one client until the client or the server closes the connection.
+async fn proxy_connection(client: TcpStream, state: SharedState) {
+    if state.borrow().faults.silent {
+        let _ = state
+            .subscribe()
+            .wait_for(|state| !state.faults.silent)
+            .await;
+        return;
+    }
+    let Some(upstream) = state.borrow().upstream.clone() else {
+        return;
+    };
+    let Ok(server) = TcpStream::connect(upstream).await else {
+        return;
+    };
+    let (client_read, client_write) = client.into_split();
+    let (server_read, mut server_write) = server.into_split();
+    let client_write = Mutex::new(client_write);
+    let requests = async {
+        let _ = forward_requests(client_read, &mut server_write, &client_write, &state).await;
+        // The server answers what it has received, and then closes the
+        // connection, which ends the replies.
+        let _ = server_write.shutdown().await;
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        _ = requests => (),
+        _ = forward_replies(server_read, &client_write, &state) => (),
+    }
+}
+
+/// Forwards everything the server sends except dropped replies.
+async fn forward_replies(
+    server_read: OwnedReadHalf,
+    client_write: &Mutex<OwnedWriteHalf>,
+    state: &SharedState,
 ) -> io::Result<()> {
-    writer.lock().await.write_all(bytes).await
+    let mut reader = BufReader::new(server_read);
+    while let Some(frame) = read_frame(&mut reader).await? {
+        let is_dropped = matches!(frame.op().as_str(), "MSG" | "HMSG") && {
+            let subject = frame.args()[1];
+            state.send_if_modified(|state| state.dropped_replies.remove(subject))
+        };
+        if !is_dropped {
+            client_write.lock().await.write_all(&frame.bytes()).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Forwards what the client sends, with the faults applied to its JetStream
+/// API requests.
+async fn forward_requests(
+    client_read: OwnedReadHalf,
+    server_write: &mut OwnedWriteHalf,
+    client_write: &Mutex<OwnedWriteHalf>,
+    state: &SharedState,
+) -> io::Result<()> {
+    let mut reader = BufReader::new(client_read);
+    let mut sids: HashMap<String, String> = HashMap::new();
+    while let Some(frame) = read_frame(&mut reader).await? {
+        let op = frame.op();
+        let args = frame.args();
+        if op == "SUB" {
+            sids.insert(args[1].to_string(), args[args.len() - 1].to_string());
+        }
+        if op != "PUB" && op != "HPUB" {
+            server_write.write_all(&frame.bytes()).await?;
+            continue;
+        }
+
+        let request = ApiRequest::parse(args[1]);
+        let has_reply = (op == "PUB" && args.len() == 4) || (op == "HPUB" && args.len() == 5);
+        let reply = has_reply.then(|| args[2]);
+        let mut number = ProxyCounts::default();
+        state.send_modify(|state| {
+            request.count(&mut state.counts);
+            number = state.counts;
+        });
+        if request.is_held(&state.borrow().faults) {
+            state.send_modify(|state| state.held_requests += 1);
+            let _ = state
+                .subscribe()
+                .wait_for(|state| !request.is_held(&state.faults))
+                .await;
+            state.send_modify(|state| state.held_requests -= 1);
+        }
+        let mut outcome = Outcome::default();
+        state.send_modify(|state| outcome = state.handle(request, number, frame.bytes(), reply));
+
+        for bytes in outcome.to_server {
+            server_write.write_all(&bytes).await?;
+        }
+        if let Some(status) = outcome.status {
+            let reply = reply.ok_or_else(|| io::Error::other("a request without a reply"))?;
+            let sid = subscription_id(&sids, reply)
+                .ok_or_else(|| io::Error::other(format!("no subscription for {reply}")))?;
+            let message = status_message(reply, sid, status);
+            client_write.lock().await.write_all(&message).await?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
-    use super::consumer_name;
+    use super::{ApiRequest, subscription_id};
+    use std::collections::HashMap;
 
     #[test]
-    fn consumer_name_parses_jetstream_api_subjects() {
-        assert_eq!(
-            consumer_name("$JS.API.CONSUMER.CREATE.str.c1.sub", "CREATE"),
-            Some("c1")
-        );
-        assert_eq!(
-            consumer_name("$JS.API.CONSUMER.CREATE.str.c1", "CREATE"),
-            Some("c1")
-        );
-        assert_eq!(
-            consumer_name("$JS.API.CONSUMER.DELETE.str.c1", "DELETE"),
-            Some("c1")
-        );
-        assert_eq!(
-            consumer_name("$JS.API.CONSUMER.MSG.NEXT.str.c1", "MSG.NEXT"),
-            Some("c1")
-        );
-        assert_eq!(consumer_name("$JS.API.STREAM.INFO.str", "CREATE"), None);
-        assert_eq!(
-            consumer_name("$JS.API.CONSUMER.DELETE.str.c1", "CREATE"),
-            None
-        );
+    fn api_requests_parse_from_subjects() {
+        for (subject, request) in [
+            ("$JS.API.STREAM.INFO.str", ApiRequest::StreamInfo),
+            ("$JS.API.CONSUMER.NAMES.str", ApiRequest::ConsumerNames),
+            (
+                "$JS.API.CONSUMER.CREATE.str.c1.sub",
+                ApiRequest::Create("c1"),
+            ),
+            ("$JS.API.CONSUMER.CREATE.str.c1", ApiRequest::Create("c1")),
+            ("$JS.API.CONSUMER.DELETE.str.c1", ApiRequest::Delete("c1")),
+            ("$JS.API.CONSUMER.MSG.NEXT.str.c1", ApiRequest::Pull),
+            ("$JS.API.CONSUMER.INFO.str.c1", ApiRequest::Other),
+            ("sub", ApiRequest::Other),
+        ] {
+            assert_eq!(ApiRequest::parse(subject), request, "{subject}");
+        }
+    }
+
+    #[test]
+    fn replies_find_exact_and_wildcard_subscriptions() {
+        let sids = HashMap::from([
+            ("_INBOX.a".to_string(), "1".to_string()),
+            ("_INBOX.b.*".to_string(), "0".to_string()),
+        ]);
+        assert_eq!(subscription_id(&sids, "_INBOX.a"), Some("1"));
+        assert_eq!(subscription_id(&sids, "_INBOX.b.x"), Some("0"));
+        assert_eq!(subscription_id(&sids, "_INBOX.c.x"), None);
     }
 }

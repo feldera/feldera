@@ -1341,13 +1341,15 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::{
+        cell::Cell,
         cmp::max,
         collections::{BTreeMap, BTreeSet},
-        thread,
-        time::{Duration, Instant},
     };
+
+    use feldera_test::wait;
 
     use crate::{
         OrdIndexedZSet, Runtime, Stream, TypedBox, ZWeight,
@@ -1356,11 +1358,11 @@ mod test {
             metadata::{MetaItem, SPINE_BATCHES_COUNT},
         },
         dynamic::DynData,
-        typed_batch::{self, IndexedZSetReader, Spine},
+        trace::{BatchReader as _, test::fully_merged},
+        typed_batch::{self, BatchReader as _, IndexedZSetReader, Spine},
         utils::Tup2,
     };
     use proptest::{collection::vec, prelude::*};
-    use size_of::SizeOf;
 
     fn quasi_monotone_batches(
         key_window_size: i32,
@@ -1388,11 +1390,28 @@ mod test {
             .collect::<Vec<_>>()
     }
 
+    /// Returns an operator that checks that a trace has discarded most of `all`
+    /// records, once those are many.  It checks only some steps, because a check
+    /// merges both traces.
+    fn assert_discards_records()
+    -> impl Fn(&Spine<OrdIndexedZSet<i32, i32>>, &Spine<OrdIndexedZSet<i32, i32>>) + 'static {
+        let n_steps = Cell::new(0);
+        move |all, retained| {
+            n_steps.set(n_steps.get() + 1);
+            if n_steps.get() % 100 != 0 {
+                return;
+            }
+            let n_all = fully_merged(all.inner()).len_upper_bound();
+            let n_retained = fully_merged(retained.inner()).len_upper_bound();
+            assert!(
+                n_all < 100 || n_retained * 2 < n_all,
+                "{n_retained} of {n_all} records retained"
+            );
+        }
+    }
+
     /// Test that `integrate_trace_retain_XXX` functions don't discard more than
-    /// they are supposed to.
-    //
-    // TODO: this test used to also check that the memory footprint of the collection
-    // is bounded, but this check was flaky, since GC is lazy.
+    /// they are supposed to, and that the first two of them discard records.
     fn test_integrate_trace_retain(
         batches: Vec<Vec<((i32, i32), ZWeight)>>,
         key_lateness: i32,
@@ -1414,15 +1433,12 @@ mod test {
 
             // Test integrate_trace_retain_keys.
             let stream1 = stream.map_index(|(k, v)| (*k, *v)).shard();
-            let trace1 = stream.integrate_trace();
+            let trace1 = stream1.integrate_trace();
             stream1.integrate_trace_retain_keys(&watermark, move |key, ts| {
                 *key >= ts.0.saturating_sub(key_lateness)
             });
 
-            trace1.apply(|trace| {
-                // println!("retain_keys: {}bytes", trace.size_of().total_bytes());
-                assert!(trace.size_of().total_bytes() < 100_000);
-            });
+            trace.apply2(&trace1, assert_discards_records());
 
             // Test `integrate_trace_retain_values`.
             let stream2 = stream.map_index(|(k, v)| (*k, *v)).shard();
@@ -1432,10 +1448,7 @@ mod test {
                 *val >= ts.1.saturating_sub(val_lateness)
             });
 
-            trace2.apply(|trace| {
-                // println!("retain_vals: {}bytes", trace.size_of().total_bytes());
-                assert!(trace.size_of().total_bytes() < 100_000);
-            });
+            trace.apply2(&trace2, assert_discards_records());
 
             // Test `integrate_trace_retain_values_last_n(1)`.
             let stream3 = stream.map_index(|(k, v)| (*k, *v)).shard();
@@ -1813,34 +1826,21 @@ mod test {
                 "profile should contain at least one SPINE_BATCHES_COUNT metric"
             );
 
-            dbsp.start_compaction().unwrap();
-            thread::sleep(Duration::from_millis(100));
             // Starting compaction again while the previous request is still making progress
             // should be idempotent.
             dbsp.start_compaction().unwrap();
+            dbsp.start_compaction().unwrap();
 
-            let deadline = Instant::now() + Duration::from_secs(60);
-            loop {
-                let profile = dbsp.retrieve_profile().unwrap();
-                let counts = spine_batches_count_values(&profile);
-                println!(
-                    "SPINE_BATCHES_COUNT values after compaction request iteration {iteration}: {counts:?}"
-                );
+            let mut counts = Vec::new();
+            wait("every spine to hold at most one batch", || {
+                counts = spine_batches_count_values(&dbsp.retrieve_profile().unwrap());
                 assert!(
                     !counts.is_empty(),
                     "profile should contain at least one SPINE_BATCHES_COUNT metric"
                 );
-
-                if counts.iter().all(|(_, count)| *count <= 1) {
-                    break;
-                }
-
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for all SPINE_BATCHES_COUNT values to be <= 1: {counts:?}"
-                );
-                thread::sleep(Duration::from_secs(5));
-            }
+                counts.iter().all(|(_, count)| *count <= 1)
+            })
+            .unwrap_or_else(|timeout| panic!("{timeout}; got {counts:?}"));
 
             // After all spines report at most one batch, run one more logical step to
             // materialize the trace outputs and verify compaction preserved every record.

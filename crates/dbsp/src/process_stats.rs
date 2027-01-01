@@ -60,6 +60,7 @@ fn maxrss_to_bytes(maxrss: libc::c_long) -> u64 {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{ProcessStats, timeval_to_ms};
     use std::hint::black_box;

@@ -185,10 +185,9 @@ class TestTransactions(PipelineTestCase):
             },
         ]
 
-        # No wait here: out3 is asserted to stay empty, and the waits above give
-        # it every chance to receive the records its siblings already saw.
-        output = out3.to_dict()
-        assert output == []
+        # A later change follows all that out3 could have received of the transaction.
+        out3.wait_for_token(pipeline.input_json("t1", {"id": 16}))
+        assert out3.to_dict() == [{"id": 16, "insert_delete": 1}]
 
         pipeline.stop(force=True)
 

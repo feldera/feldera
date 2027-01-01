@@ -117,6 +117,7 @@ fn get_base_url<R: Rng>(rng: &mut R) -> String {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub mod tests {
     use super::super::tests::make_test_generator;
     use super::*;

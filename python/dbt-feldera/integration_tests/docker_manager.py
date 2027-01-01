@@ -1,9 +1,10 @@
 import enum
 import logging
 import subprocess
-import time
 from pathlib import Path
 from typing import List, Optional
+
+from wait import wait_for_condition
 
 logger = logging.getLogger(__name__)
 
@@ -133,28 +134,14 @@ class DockerManager:
         )
         return "healthy" in result.stdout.lower()
 
-    def wait_for_healthy(
-        self,
-        service: str = Service.PIPELINE_MANAGER,
-        timeout: int = 300,
-        interval: int = 5,
-    ) -> None:
+    def wait_for_healthy(self, service: str = Service.PIPELINE_MANAGER) -> None:
         """
         Poll until a service is healthy.
 
         :param service: The service name to check.
-        :param timeout: Maximum wait time in seconds.
-        :param interval: Polling interval in seconds.
         :raises TimeoutError: If the service does not become healthy in time.
         """
-        start = time.time()
-        while time.time() - start < timeout:
-            if self.is_healthy(service):
-                logger.info("Service '%s' is healthy", service)
-                return
-            logger.debug("Waiting for '%s' to become healthy...", service)
-            time.sleep(interval)
-        raise TimeoutError(f"Service '{service}' did not become healthy within {timeout}s")
+        wait_for_condition(f"service '{service}' is healthy", lambda: self.is_healthy(service))
 
     def logs(self, service: Optional[str] = None, tail: int = 100) -> str:
         """

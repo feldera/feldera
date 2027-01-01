@@ -3,7 +3,10 @@ use super::{MAX_MESSAGE_ID_LEN, MessageIdGenerator, header_block_bytes};
 #[cfg(test)]
 use crate::{
     test::init_test_logger,
-    transport::nats::{NatsOutputEndpoint, input::test::util as input_util},
+    transport::nats::{
+        NatsOutputEndpoint,
+        input::test::util::{NatsFixture, STREAM_NAME, SUBJECT_NAME},
+    },
 };
 use crate::{
     test::{engine_test, pipeline::PipelineTestEngine},
@@ -16,13 +19,14 @@ use feldera_adapterlib::test::MockOutputCallbacks;
 #[cfg(test)]
 use feldera_adapterlib::transport::{OutputBatchType, OutputEndpoint, Step};
 #[cfg(test)]
-use feldera_types::transport::{nats as cfg, nats::NatsOutputConfig};
-#[cfg(test)]
-use futures::StreamExt as _;
+use feldera_types::{
+    duration::ConfigDuration,
+    transport::{nats as cfg, nats::NatsOutputConfig},
+};
 #[cfg(test)]
 use serde_json::json;
 #[cfg(test)]
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc};
 #[cfg(test)]
 use tokio_util::sync::CancellationToken;
 #[cfg(test)]
@@ -254,32 +258,33 @@ fn message_id_none_disables_ids() {
     assert!(endpoint.message_ids.is_none());
 }
 
-/// Publishes each record in `records` through a `nats_output` endpoint built
-/// from `config` against a private `nats-server` with a stream bound to the
-/// configured subject, and returns the JetStream context for verification.
+/// The configuration of an endpoint that publishes to [`SUBJECT_NAME`] on `nats`.
+#[cfg(test)]
+fn output_config(nats: &NatsFixture) -> NatsOutputConfig {
+    config_from_value(json!({
+        "connection_config": {
+            "server_url": nats.server_url(),
+        },
+        "subject": SUBJECT_NAME,
+    }))
+}
+
+/// Publishes each record in `records` through a `nats_output` endpoint to a
+/// private `nats-server` with a stream, and returns the server.
 ///
 /// Each record is pushed with its own `push_buffer` call inside a batch for
 /// the given step, as the `json` format's `insert_delete` update format
-/// produces with `buffer_size_records: 1`. The server URL in `config` is
-/// replaced with the private server's address.
+/// produces with `buffer_size_records: 1`.
 #[cfg(test)]
-fn publish_records(
-    rt: &tokio::runtime::Runtime,
-    config: &NatsOutputConfig,
-    records: &[(Step, &str)],
-) -> anyhow::Result<(input_util::ProcessKillGuard, async_nats::jetstream::Context)> {
-    let (guard, addr) = input_util::start_nats_and_get_address()?;
-    rt.block_on(input_util::create_stream(&addr, "str", &config.subject))?;
+fn publish_records(records: &[(Step, &str)]) -> anyhow::Result<NatsFixture> {
+    let nats = NatsFixture::start()?;
+    nats.create_stream()?;
 
-    let config = NatsOutputConfig {
-        connection_config: cfg::ConnectOptions {
-            server_url: addr.clone(),
-            ..config.connection_config.clone()
-        },
-        ..config.clone()
-    };
-
-    let mut endpoint = NatsOutputEndpoint::new(config, CancellationToken::new(), Arc::default())?;
+    let mut endpoint = NatsOutputEndpoint::new(
+        output_config(&nats),
+        CancellationToken::new(),
+        Arc::default(),
+    )?;
     endpoint.connect(Arc::new(MockOutputCallbacks))?;
 
     for (step, record) in records {
@@ -287,10 +292,7 @@ fn publish_records(
         endpoint.push_buffer(record.as_bytes())?;
         endpoint.batch_end()?;
     }
-
-    let client = rt.block_on(async { async_nats::connect(&addr).await })?;
-    let js = rt.block_on(async { async_nats::jetstream::new(client) });
-    Ok((guard, js))
+    Ok(nats)
 }
 
 /// The full publish path: records pushed through the endpoint are stored by
@@ -299,53 +301,17 @@ fn publish_records(
 fn test_nats_output_publish() -> anyhow::Result<()> {
     init_test_logger();
 
-    let rt = tokio::runtime::Runtime::new()?;
-
-    let config = config_from_value(json!({
-        "connection_config": {
-            "server_url": "nats://replaced-by-the-test",
-        },
-        "subject": "sub",
-    }));
-
     let records = [
         r#"{"insert":{"id":1,"b":true,"s":"first"}}"#,
         r#"{"insert":{"id":2,"b":false,"s":"second"}}"#,
     ];
 
-    let (_server, js) = publish_records(&rt, &config, &[(0, records[0]), (1, records[1])])?;
+    let nats = publish_records(&[(0, records[0]), (1, records[1])])?;
 
-    rt.block_on(async {
-        let stream = js.get_stream("str").await?;
-        let consumer = stream
-            .create_consumer(async_nats::jetstream::consumer::pull::Config {
-                filter_subject: "sub".into(),
-                ..Default::default()
-            })
-            .await?;
-        let mut messages = Vec::with_capacity(records.len());
-        let mut stream_messages = consumer
-            .batch()
-            .max_messages(records.len())
-            .messages()
-            .await?;
-        while messages.len() < records.len() {
-            let message = tokio::time::timeout(Duration::from_secs(5), stream_messages.next())
-                .await
-                .map_err(|_| anyhow::anyhow!("timed out waiting for a published message"))?
-                .ok_or_else(|| anyhow::anyhow!("stream ended before all messages arrived"))?
-                .map_err(|e| anyhow::anyhow!("NATS receive failed: {e}"))?;
-            messages.push(message.payload.to_vec());
-        }
-        assert_eq!(
-            messages,
-            records
-                .iter()
-                .map(|r| r.as_bytes().to_vec())
-                .collect::<Vec<_>>()
-        );
-        Ok(())
-    })
+    let messages = nats.messages()?;
+    let payloads: Vec<&[u8]> = messages.iter().map(|message| &*message.payload).collect();
+    assert_eq!(payloads, records.map(str::as_bytes));
+    Ok(())
 }
 
 /// A subject bound to no stream is rejected at `connect`, not on the first
@@ -355,19 +321,14 @@ fn test_nats_output_publish() -> anyhow::Result<()> {
 fn test_nats_output_unbound_subject_fails_at_connect() -> anyhow::Result<()> {
     init_test_logger();
 
-    let _rt = tokio::runtime::Runtime::new()?;
-    let (guard, addr) = input_util::start_nats_and_get_address()?;
-    let _guard = guard;
-    // No stream created: "sub" is bound to nothing.
+    // No stream created: the subject is bound to nothing.
+    let nats = NatsFixture::start()?;
 
-    let config = config_from_value(json!({
-        "connection_config": {
-            "server_url": addr,
-        },
-        "subject": "sub",
-    }));
-
-    let mut endpoint = NatsOutputEndpoint::new(config, CancellationToken::new(), Arc::default())?;
+    let mut endpoint = NatsOutputEndpoint::new(
+        output_config(&nats),
+        CancellationToken::new(),
+        Arc::default(),
+    )?;
     let error = endpoint.connect(Arc::new(MockOutputCallbacks)).unwrap_err();
     let text = format!("{error:#}");
     assert!(
@@ -385,15 +346,6 @@ fn test_nats_output_unbound_subject_fails_at_connect() -> anyhow::Result<()> {
 fn test_nats_output_message_id_dedup() -> anyhow::Result<()> {
     init_test_logger();
 
-    let rt = tokio::runtime::Runtime::new()?;
-
-    let config = config_from_value(json!({
-        "connection_config": {
-            "server_url": "nats://replaced-by-the-test",
-        },
-        "subject": "sub",
-    }));
-
     let record = r#"{"insert":{"id":1,"b":true,"s":"first"}}"#;
 
     // Transaction 1 publishes the record twice; a restart replays
@@ -401,27 +353,20 @@ fn test_nats_output_message_id_dedup() -> anyhow::Result<()> {
     // the transaction number); transaction 2 publishes the record again.
     // The helper's stream uses the server's default duplicate window
     // (2 minutes), which the immediate republish is well within.
-    let (_server, js) = publish_records(
-        &rt,
-        &config,
-        &[
-            (1, record),
-            (1, record),
-            (2, record),
-            (1, record),
-            (1, record),
-        ],
-    )?;
+    let nats = publish_records(&[
+        (1, record),
+        (1, record),
+        (2, record),
+        (1, record),
+        (1, record),
+    ])?;
 
-    rt.block_on(async {
-        let stream = js.get_stream("str").await?;
-        let info = stream.cached_info();
-        assert_eq!(
-            info.state.messages, 3,
-            "two copies in transaction 1 and one in transaction 2 are stored; the replay of transaction 1 is dropped"
-        );
-        Ok(())
-    })
+    assert_eq!(
+        nats.messages()?.len(),
+        3,
+        "two copies in transaction 1 and one in transaction 2 are stored; the replay of transaction 1 is dropped"
+    );
+    Ok(())
 }
 
 /// `max_message_size`: the connector discovers the bound stream's
@@ -433,15 +378,6 @@ fn test_nats_output_message_id_dedup() -> anyhow::Result<()> {
 fn test_nats_output_oversize_payload_rejected() -> anyhow::Result<()> {
     init_test_logger();
 
-    let rt = tokio::runtime::Runtime::new()?;
-
-    let config = config_from_value(json!({
-        "connection_config": {
-            "server_url": "nats://replaced-by-the-test",
-        },
-        "subject": "sub",
-    }));
-
     let record = r#"{"insert":{"id":1,"b":true,"s":"first"}}"#;
     let small = record.as_bytes().to_vec();
     // Larger than the stream's max_message_size of 256 bytes below.
@@ -451,31 +387,21 @@ fn test_nats_output_oversize_payload_rejected() -> anyhow::Result<()> {
     );
 
     // A stream with a small max_message_size, below the large payload the
-    // test pushes: the publish_records helper creates a stream without a
+    // test pushes: `NatsFixture::create_stream` creates a stream without a
     // limit, so this test creates its own.
-    let (guard, addr) = input_util::start_nats_and_get_address()?;
-    let _guard = guard;
-    rt.block_on(async {
-        let client = async_nats::connect(&addr).await?;
-        let js = async_nats::jetstream::new(client);
-        js.create_stream(async_nats::jetstream::stream::Config {
-            name: "str".to_string(),
-            subjects: vec!["sub".to_string()],
-            storage: async_nats::jetstream::stream::StorageType::Memory,
-            max_message_size: 256,
-            ..Default::default()
-        })
-        .await?;
-        Ok::<_, anyhow::Error>(())
-    })?;
+    let nats = NatsFixture::start()?;
+    nats.block_on(
+        nats.js()
+            .create_stream(async_nats::jetstream::stream::Config {
+                name: STREAM_NAME.to_string(),
+                subjects: vec![SUBJECT_NAME.to_string()],
+                storage: async_nats::jetstream::stream::StorageType::Memory,
+                max_message_size: 256,
+                ..Default::default()
+            }),
+    )?;
 
-    let config = NatsOutputConfig {
-        connection_config: cfg::ConnectOptions {
-            server_url: addr.clone(),
-            ..config.connection_config.clone()
-        },
-        ..config.clone()
-    };
+    let config = output_config(&nats);
 
     use feldera_adapterlib::transport::OutputEndpoint;
     let mut endpoint = NatsOutputEndpoint::new(config, CancellationToken::new(), Arc::default())?;
@@ -512,20 +438,15 @@ fn test_nats_output_oversize_payload_rejected() -> anyhow::Result<()> {
 fn test_nats_output_max_message_size_override() -> anyhow::Result<()> {
     init_test_logger();
 
-    let rt = tokio::runtime::Runtime::new()?;
-    let (guard, addr) = input_util::start_nats_and_get_address()?;
-    let _guard = guard;
-    rt.block_on(input_util::create_stream(&addr, "str", "sub"))?;
+    let nats = NatsFixture::start()?;
+    nats.create_stream()?;
 
     // The helper's stream sets no limit of its own, so discovery resolves
     // the server's 1 MiB default; the override pins a smaller bound.
-    let config = config_from_value(json!({
-        "connection_config": {
-            "server_url": addr,
-        },
-        "subject": "sub",
-        "max_message_size": 256,
-    }));
+    let config = NatsOutputConfig {
+        max_message_size: Some(256),
+        ..output_config(&nats)
+    };
 
     use feldera_adapterlib::transport::OutputEndpoint;
     let mut endpoint = NatsOutputEndpoint::new(config, CancellationToken::new(), Arc::default())?;
@@ -538,9 +459,8 @@ fn test_nats_output_max_message_size_override() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A publish that the server does not acknowledge makes the sink unhealthy
-/// while it retries, with no error, and healthy again once the server
-/// answers.
+/// A server that is down makes the sink unhealthy while it retries a publish,
+/// with no error, and the sink is healthy again once a server answers.
 #[test]
 fn test_nats_output_retry_reports_health() -> anyhow::Result<()> {
     use anyhow::Error as AnyError;
@@ -566,32 +486,31 @@ fn test_nats_output_retry_reports_health() -> anyhow::Result<()> {
         |health: &ConnectorHealth| matches!(health.status, ConnectorHealthStatus::Unhealthy);
 
     init_test_logger();
-    let rt = tokio::runtime::Runtime::new()?;
-    let (guard, addr) = input_util::start_nats_and_get_address()?;
-    rt.block_on(input_util::create_stream(&addr, "str", "sub"))?;
-    let config = config_from_value(json!({
-        "connection_config": {"server_url": addr},
-        "subject": "sub",
-        "publish_timeout": "1s",
-    }));
+    let mut nats = NatsFixture::start()?;
+    nats.create_stream()?;
+    let config = NatsOutputConfig {
+        connection_config: cfg::ConnectOptions {
+            server_url: nats.proxy.url().to_string(),
+            ..output_config(&nats).connection_config
+        },
+        publish_timeout: Some(ConfigDuration::from_secs(1)),
+        ..output_config(&nats)
+    };
     let mut endpoint = NatsOutputEndpoint::new(config, CancellationToken::new(), Arc::default())?;
     let recorder = Arc::new(Recorder::default());
     endpoint.connect(recorder.clone())?;
 
-    // The publish waits for an acknowledgment that a frozen server does not
-    // send.
-    guard.freeze()?;
+    nats.kill_server();
     let publisher = std::thread::spawn(move || {
         endpoint.batch_start(0, OutputBatchType::Delta)?;
         endpoint.push_buffer(br#"{"insert":{"id":1}}"#)?;
         endpoint.batch_end()
     });
     feldera_adapterlib::test::wait(
+        "the sink to report itself unhealthy while it retries",
         || recorder.health.lock().unwrap().iter().any(unhealthy),
-        30_000,
-    )
-    .map_err(|()| anyhow::anyhow!("the sink did not report unhealthy while it retried"))?;
-    guard.thaw()?;
+    )?;
+    nats.replace_server(&[])?;
     publisher.join().unwrap()?;
 
     let health = recorder.health.lock().unwrap().clone();

@@ -70,6 +70,7 @@ pub fn validate_pipeline_env(env: &BTreeMap<String, String>) -> Result<(), Strin
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::validate_pipeline_env;
     use std::collections::BTreeMap;

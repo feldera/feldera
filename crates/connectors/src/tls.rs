@@ -116,6 +116,7 @@ pub(crate) fn parse_private_key(pem: &Secret) -> AnyResult<PrivateKeyDer<'static
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

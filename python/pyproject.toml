@@ -54,6 +54,9 @@ dev = [
 
 [tool.pytest.ini_options]
 pythonpath = "feldera"
+# Ends a test that hangs. The waits in the tests have no limits of their own, or the one
+# in `tests/wait.py`, which is lower.
+timeout = 1500
 # Rerun tests that die on infra-shaped errors: the shared CI instances see
 # node replacement and pipeline pod rescheduling that no request-level retry
 # can fully absorb. The allowlist keeps reruns to transport failures and

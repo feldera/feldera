@@ -10,71 +10,18 @@ after each delete; a second table reads its topic and skips the tombstones.
 """
 
 import json
-import time
-import uuid
 
-from confluent_kafka import Consumer, KafkaError
 
 from feldera import Pipeline, PipelineBuilder
 from tests import KAFKA_BOOTSTRAP, TEST_CLIENT
 from tests.kafka import (
+    consume_all,
     create_topic,
     delete_topic_best_effort,
     kafka_admin,
     random_topic,
 )
-from tests.platform.helper import wait_for_condition
-
-
-def _consume_all(
-    topic: str, timeout_s: float = 60.0
-) -> list[tuple[bytes | None, bytes | None]]:
-    """Read every message that the single partition of a topic holds.
-
-    Args:
-        topic: Name of the topic to read from its first offset.
-        timeout_s: How long to wait for the consumer to reach the end of the
-            partition.
-
-    Returns:
-        The key and the value of each message, in the order of the partition.
-
-    Raises:
-        TimeoutError: If the consumer does not reach the end of the partition
-            within ``timeout_s``.
-    """
-    consumer = Consumer(
-        {
-            "bootstrap.servers": KAFKA_BOOTSTRAP,
-            "group.id": f"test-{uuid.uuid4().hex}",
-            "auto.offset.reset": "earliest",
-            # Reports the end of the partition, which ends the loop below.
-            "enable.partition.eof": True,
-            "enable.auto.commit": False,
-        }
-    )
-    consumer.subscribe([topic])
-    messages = []
-    deadline = time.monotonic() + timeout_s
-    try:
-        while True:
-            remaining_s = deadline - time.monotonic()
-            if remaining_s <= 0:
-                raise TimeoutError(
-                    f"consumer did not reach the end of topic '{topic}' within "
-                    f"{timeout_s:g}s; it read {len(messages)} messages"
-                )
-            message = consumer.poll(timeout=remaining_s)
-            if message is None:
-                continue
-            if message.error():
-                if message.error().code() == KafkaError._PARTITION_EOF:
-                    break
-                raise RuntimeError(f"Kafka consumer error: {message.error()}")
-            messages.append((message.key(), message.value()))
-    finally:
-        consumer.close()
-    return messages
+from tests.wait import wait_for_condition
 
 
 def _values_by_key(topic: str) -> dict[bytes | None, list]:
@@ -88,7 +35,7 @@ def _values_by_key(topic: str) -> dict[bytes | None, list]:
         partition.  The value of a tombstone is ``None``.
     """
     values: dict[bytes | None, list] = {}
-    for key, value in _consume_all(topic):
+    for key, value in consume_all(topic):
         values.setdefault(key, []).append(None if value is None else json.loads(value))
     return values
 
@@ -265,8 +212,6 @@ def test_kafka_insert_delete_index(pipeline_name):
                 wait_for_condition(
                     f"{replica} holds the rows of the view",
                     lambda: _rows(pipeline, replica) == expected_rows,
-                    timeout_s=60.0,
-                    poll_interval_s=1.0,
                 )
 
         # Each replica has read the last message of its topic, so the topics

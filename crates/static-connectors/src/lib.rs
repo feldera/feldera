@@ -21,6 +21,7 @@ pub mod server;
 pub(crate) mod storage;
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test;
 
 pub use catalog::Catalog;

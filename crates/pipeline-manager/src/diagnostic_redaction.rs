@@ -11,6 +11,7 @@ pub use feldera_types::credential_scrub::{
 /// The scrub against the driver's own grammar: what `tokio_postgres` reads
 /// as the password never survives.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use serde_json::json;

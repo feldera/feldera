@@ -2,6 +2,8 @@
  * Shared test helpers for support bundle tests.
  */
 
+import type { Observable } from './supportBundleStore.ts'
+
 /**
  * A fake `FileSystemFileHandle`, because a test cannot create a real one.
  *
@@ -24,3 +26,10 @@ export const fakeHandle = (name: string, contents = 'bundle contents') =>
       kind: { value: 'file', enumerable: true }
     }
   ) as FileSystemFileHandle
+
+/** Collects everything an observable hands over, until the test stops it. */
+export const watch = <T>(observable: Observable<T>) => {
+  const seen: T[] = []
+  const subscription = observable.subscribe((value) => seen.push(value))
+  return { seen, stop: () => subscription.unsubscribe() }
+}

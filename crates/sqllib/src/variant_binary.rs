@@ -431,6 +431,7 @@ pub(crate) fn legal_timestamp_tz(timestamp: DateTime<Utc>) -> Result<TimestampTz
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 #[expect(deprecated, reason = "parquet_variant has chrono types")]
 mod test {
     use super::*;
@@ -1062,6 +1063,7 @@ mod test {
 /// because the encoding has no unsigned types, so a JSON `1` legitimately
 /// returns as `BigInt` rather than the `UBigInt` it parsed as.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod json_round_trip {
     use super::*;
     use proptest::prelude::*;
@@ -1172,7 +1174,6 @@ mod json_round_trip {
             path.display()
         );
 
-        let started = std::time::Instant::now();
         let (mut records, mut bytes, mut rendered) = (0usize, 0usize, 0usize);
 
         for file in &files {
@@ -1215,15 +1216,11 @@ mod json_round_trip {
             }
         }
 
-        let elapsed = started.elapsed();
         eprintln!(
-            "{records} records from {} file(s): {:.1} MiB in, {:.1} MiB re-rendered, \
-             {:.1}s ({:.1} MiB/s)",
+            "{records} records from {} file(s): {:.1} MiB in, {:.1} MiB re-rendered",
             files.len(),
             bytes as f64 / (1 << 20) as f64,
             rendered as f64 / (1 << 20) as f64,
-            elapsed.as_secs_f64(),
-            bytes as f64 / (1 << 20) as f64 / elapsed.as_secs_f64().max(f64::EPSILON),
         );
         assert!(records > 0, "corpus produced no records");
     }

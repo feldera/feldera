@@ -22,6 +22,8 @@ from pathlib import Path
 import pytest
 import requests
 
+from tests.wait import WAIT_LIMIT_S
+
 from .idp import DEFAULT_AUDIENCE, Issuer, start_issuer
 from .manager import AuthConfig, Manager, free_port, generate_tls_cert
 
@@ -238,7 +240,7 @@ class Api:
             f"{self.manager.base_url}{path}",
             headers=hdrs,
             json=body,
-            timeout=30,
+            timeout=WAIT_LIMIT_S,
             verify=self.manager.verify,
         )
 
@@ -266,7 +268,7 @@ class Api:
             requests.Request(method, self.manager.base_url, headers=hdrs, json=body)
         )
         prepared.url = f"{self.manager.base_url}{raw_path}"
-        return session.send(prepared, timeout=30, verify=self.manager.verify)
+        return session.send(prepared, timeout=WAIT_LIMIT_S, verify=self.manager.verify)
 
     def v0(self, method: str, path: str, **kwargs) -> requests.Response:
         return self.request(method, f"/v0{path}", **kwargs)

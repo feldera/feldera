@@ -3,13 +3,15 @@ import { postPipelineAction, putPipeline } from '#lib/services/pipelineManager.t
 import {
   cleanupPipeline,
   killPipelineAndWaitForStopped,
+  PIPELINE_WAIT_TIMEOUT_MS,
   startPipelineAndWaitForRunning,
   TEST_COMPILATION_PROFILE,
+  uniquePipelineName,
   waitForCompilation,
   waitForPipeline
 } from '#lib/services/testPipelineHelpers.ts'
 
-const OLD_NAME = `test-rename-${Date.now()}`
+const OLD_NAME = uniquePipelineName('test-rename')
 const NEW_NAME = `${OLD_NAME}-renamed`
 const TABLE = 'transactions'
 const QUERY = 'SELECT 42 AS answer'
@@ -20,17 +22,14 @@ CREATE TABLE ${TABLE} (id BIGINT NOT NULL) WITH (
   'connectors' = '[{
     "transport": {
       "name": "datagen",
-      "config": { "plan": [{ "limit": 1000, "rate": 5, "fields": { "id": { "range": [0, 1000000] } } }] }
+      "config": { "plan": [{ "rate": 5, "fields": { "id": { "range": [0, 1000000] } } }] }
     }
   }]'
 );
 `
 
 test.describe('Pipeline rename', () => {
-  test.setTimeout(300_000)
-
-  test.beforeAll(async ({}, testInfo) => {
-    testInfo.setTimeout(600_000)
+  test.beforeAll(async () => {
     await putPipeline(OLD_NAME, {
       name: OLD_NAME,
       description: 'E2E test for the state of the pipeline page across a rename',
@@ -61,7 +60,7 @@ test.describe('Pipeline rename', () => {
     await expect(page.getByTestId('box-result-row').getByText('42')).toBeVisible()
     await page.getByRole('tab', { name: 'Change Stream' }).click()
     await followTable.check()
-    await expect(changeRows.first()).toBeVisible({ timeout: 30_000 })
+    await expect(changeRows.first()).toBeVisible()
     await killPipelineAndWaitForStopped(OLD_NAME)
     // The manager accepts a new name only after the storage is cleared
     await postPipelineAction(OLD_NAME, 'clear')
@@ -82,8 +81,9 @@ test.describe('Pipeline rename', () => {
     await expect(page.getByTestId('box-result-row').getByText('42')).toBeVisible()
 
     // A start from the page restarts the stream of the followed table
-    const egressRequest = page.waitForRequest((request) =>
-      request.url().includes(`/v0/pipelines/${NEW_NAME}/egress/${TABLE}`)
+    const egressRequest = page.waitForRequest(
+      (request) => request.url().includes(`/v0/pipelines/${NEW_NAME}/egress/${TABLE}`),
+      { timeout: PIPELINE_WAIT_TIMEOUT_MS }
     )
     await page
       .getByTestId('box-action-buttons')
@@ -91,6 +91,6 @@ test.describe('Pipeline rename', () => {
       .click()
     await egressRequest
     await page.getByRole('tab', { name: 'Change Stream' }).click()
-    await expect(changeRows.first()).toBeVisible({ timeout: 30_000 })
+    await expect(changeRows.first()).toBeVisible()
   })
 })

@@ -1589,6 +1589,7 @@ async fn clear_pipeline_dir(path: &Path) -> Result<(), ManagerError> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod clear_tests {
     use super::clear_pipeline_dir;
 
@@ -1638,6 +1639,7 @@ defaulting 'resources.memory_max' to {available}"
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod memory_limit_tests {
     use super::per_host_share;
 
@@ -1652,6 +1654,7 @@ mod memory_limit_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod multihost_tests {
     use super::{
         MAX_MULTIHOST_HOSTS, MULTIHOST_LOOPBACK_OCTET, multihost_coordinator_ip, multihost_host_ip,
@@ -1713,6 +1716,7 @@ mod multihost_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod gen2_binary_tests {
     use super::{check_gen2_engine_build_selectable, gen2_binary_from, resolve_executable};
     use crate::db::types::program::RuntimeSelector;
@@ -1833,6 +1837,7 @@ mod gen2_binary_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod runtime_config_tests {
     use super::config_json;
     use feldera_types::config::{LegacySpelling, PipelineConfig};

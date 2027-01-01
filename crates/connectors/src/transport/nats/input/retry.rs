@@ -76,6 +76,7 @@ impl RetryPolicy {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::RetryPolicy;
     use std::time::Duration;

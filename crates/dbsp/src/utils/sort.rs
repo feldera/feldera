@@ -703,6 +703,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::stable_sort;
     use proptest::{collection::vec, prelude::*};

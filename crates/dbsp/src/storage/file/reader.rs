@@ -48,6 +48,8 @@ use size_of::SizeOf;
 use snap::raw::{Decoder, decompress_len};
 use std::mem::replace;
 use std::ops::Index;
+#[cfg(test)]
+use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::{Duration, Instant};
 use std::{
     cmp::{
@@ -1516,10 +1518,16 @@ impl Column {
 /// rather than reading it a second time, and a synchronous read claims its
 /// block here first, so that a read-ahead issued a moment later skips it.
 /// Either way a block crosses the device once.
-#[derive(Default)]
 struct InFlight {
     offsets: Mutex<HashSet<u64>>,
     landed: Condvar,
+
+    /// How long to wait for a block before reading it a second time.
+    patience: Duration,
+
+    /// The number of threads that wait for a block.
+    #[cfg(test)]
+    n_waiting: std::sync::atomic::AtomicUsize,
 }
 
 /// What [`InFlight::wait_for`] found.
@@ -1535,6 +1543,16 @@ enum Waited {
 }
 
 impl InFlight {
+    fn new(patience: Duration) -> Self {
+        Self {
+            offsets: Mutex::default(),
+            landed: Condvar::new(),
+            patience,
+            #[cfg(test)]
+            n_waiting: Default::default(),
+        }
+    }
+
     /// Claims `offset` for the caller to read.
     ///
     /// # Arguments
@@ -1567,20 +1585,23 @@ impl InFlight {
     }
 
     fn wait_for(&self, offset: u64) -> Waited {
-        const PATIENCE: Duration = Duration::from_secs(5);
-
-        let mut offsets = self.offsets.lock().unwrap();
+        let offsets = self.offsets.lock().unwrap();
         if !offsets.contains(&offset) {
             return Waited::Nothing;
         }
-        let deadline = Instant::now() + PATIENCE;
-        while offsets.contains(&offset) {
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                return Waited::TimedOut;
-            };
-            offsets = self.landed.wait_timeout(offsets, left).unwrap().0;
+        #[cfg(test)]
+        self.n_waiting.fetch_add(1, AtomicOrdering::Relaxed);
+        let (_offsets, timeout) = self
+            .landed
+            .wait_timeout_while(offsets, self.patience, |offsets| offsets.contains(&offset))
+            .unwrap();
+        #[cfg(test)]
+        self.n_waiting.fetch_sub(1, AtomicOrdering::Relaxed);
+        if timeout.timed_out() {
+            Waited::TimedOut
+        } else {
+            Waited::Landed
         }
-        Waited::Landed
     }
 }
 
@@ -1639,7 +1660,7 @@ impl ImmutableFileRef {
             compression,
             stats,
             version,
-            in_flight: Arc::default(),
+            in_flight: Arc::new(InFlight::new(Duration::from_secs(5))),
         }
     }
 
@@ -2322,6 +2343,21 @@ where
     /// Returns the size of the underlying file in bytes.
     pub fn byte_size(&self) -> Result<u64, Error> {
         Ok(self.file.file_handle.get_size()?)
+    }
+
+    /// Makes the reader wait for a read-ahead as long as it takes.
+    #[cfg(test)]
+    pub fn with_endless_patience(mut self) -> Self {
+        self.file.in_flight = Arc::new(InFlight::new(Duration::MAX));
+        self
+    }
+
+    /// Returns a function that tells whether a cursor on this file waits for a
+    /// read-ahead.
+    #[cfg(test)]
+    pub fn waits_for_read_ahead(&self) -> impl Fn() -> bool + Send + Sync + use<T> {
+        let in_flight = self.file.in_flight.clone();
+        move || in_flight.n_waiting.load(AtomicOrdering::Relaxed) > 0
     }
 
     /// Evict this file from the cache.

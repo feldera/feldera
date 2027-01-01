@@ -28,7 +28,6 @@ from feldera.pipeline import Pipeline
 from feldera.runtime_config import RuntimeConfig
 from tests import TEST_CLIENT, env_truthy
 from tests.platform.helper import gen_pipeline_name, wait_for_program_success
-from tests.utils import wait_for_records
 
 pytestmark = pytest.mark.skipif(
     not env_truthy("FELDERA_TEST_GEN2"),
@@ -101,9 +100,7 @@ def test_gen2_pipeline_runs_end_to_end(pipeline_name):
     out = pipeline.listen("v")
     pipeline.resume()
 
-    pipeline.input_json("t", {"id": 1, "s": "hello"})
-
-    wait_for_records(out, 1)
+    out.wait_for_token(pipeline.input_json("t", {"id": 1, "s": "hello"}))
     rows = out.to_dict()
     assert rows == [{"id": 1, "s": "hello", "insert_delete": 1}], (
         f"ingested row did not round-trip through the view: {rows}"

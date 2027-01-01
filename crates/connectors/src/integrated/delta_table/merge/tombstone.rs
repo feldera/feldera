@@ -302,6 +302,7 @@ fn physical_rows(add: &Add) -> Option<u64> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::*;
 

@@ -11,15 +11,15 @@ use crate::{
     },
 };
 use crossbeam::channel::Receiver;
-use feldera_adapterlib::test::{ZSet, wait};
+use feldera_adapterlib::test::{ZSet, default_timeout, recv, wait};
 use feldera_datetime::{Date, DateTime, Time};
 use feldera_types::{
     adapter_stats::ConnectorHealthStatus,
-    config::PipelineConfig,
+    config::{PipelineConfig, TransportConfig},
     program_schema::{ColumnType, Field, Relation},
     transport::postgres::{PostgresTlsConfig, PostgresWriteMode},
 };
-use postgres::Row;
+use postgres::{GenericClient, Row, Transaction};
 use rand::Rng;
 use serde_json::{Map, Value, json};
 use std::{
@@ -30,7 +30,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -135,13 +135,13 @@ fn indexed_view() -> TestCircuit {
     }
 }
 
-/// Returns a random row of [`relation`] in the default JSON flavor: the time columns hold the
-/// current time, and the other columns values that Postgres stores exactly.
+/// Returns a random row of [`relation`] in the default JSON flavor, with values that Postgres
+/// stores exactly. The time columns hold one time before 2100.
 fn random_record(rng: &mut impl Rng) -> Value {
-    let now_micros = jiff::Timestamp::now().as_microsecond();
-    let now = DateTime::from_epoch_micros(now_micros).unwrap();
+    let micros = rng.gen_range(0..4_102_444_800_000_000);
+    let timestamp = DateTime::from_epoch_micros(micros).unwrap();
     // A TIME column whose last digit is zero.
-    let time = DateTime::from_epoch_micros(now_micros - now_micros % 10).unwrap();
+    let time = DateTime::from_epoch_micros(micros - micros % 10).unwrap();
     let mut map = Map::new();
     map.insert(rng.r#gen::<u32>().to_string(), random_basic_record(rng));
     json!({
@@ -155,8 +155,8 @@ fn random_record(rng: &mut impl Rng) -> Value {
         "double_": (rng.r#gen::<f64>() * 1000.0).trunc() / 1000.0,
         "varchar_": rng.r#gen::<u32>().to_string(),
         "time_": time.time().format("%H:%M:%S%.f").to_string(),
-        "date_": now.date().format("%Y-%m-%d").to_string(),
-        "timestamp_": now.format("%Y-%m-%d %H:%M:%S%.f").to_string(),
+        "date_": timestamp.date().format("%Y-%m-%d").to_string(),
+        "timestamp_": timestamp.format("%Y-%m-%d %H:%M:%S%.f").to_string(),
         "variant_": rng.r#gen::<u32>().to_string(),
         "uuid_": uuid::Uuid::new_v4().to_string(),
         "varbinary_": [rng.gen_range(0..127u8)],
@@ -269,6 +269,10 @@ fn rows_only(records: &[(Value, String)]) -> Vec<Value> {
 }
 
 /// Returns the wall-clock time in microseconds since the epoch, the unit of `__feldera_ts`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the connector stamps its rows with the wall clock"
+)]
 fn now_micros() -> i64 {
     jiff::Timestamp::now().as_microsecond()
 }
@@ -293,6 +297,80 @@ fn check_cdc_times(rows: Vec<Row>, run_of: impl Fn(&Value, &str) -> RangeInclusi
 /// same rows, as SQL compares them.
 fn same_rows(got: &[Value], expected: &[Value]) -> bool {
     rows_zset(&relation(), got) == rows_zset(&relation(), expected)
+}
+
+/// Waits until `is_done` returns true for `what`, and checks that the connector sent no error to
+/// `errors`.
+#[track_caller]
+fn wait_without_error(what: &str, errors: &Receiver<String>, mut is_done: impl FnMut() -> bool) {
+    let waited = wait(what, || is_done() || !errors.is_empty());
+    if let Ok(error) = errors.try_recv() {
+        panic!("the connector reported an error during the wait for {what}: {error}");
+    }
+    waited.unwrap();
+}
+
+/// Waits until `table` holds the rows `expected`, as a connector in `mode` inserts them.
+#[track_caller]
+fn wait_for_inserted_rows(
+    table: &mut TempPgTable,
+    mode: &PostgresWriteMode,
+    expected: &[Value],
+    errors: &Receiver<String>,
+) {
+    wait_without_error("the inserted rows", errors, || {
+        let rows = table.query();
+        match mode {
+            PostgresWriteMode::Materialized => same_rows(&records_of(rows), expected),
+            PostgresWriteMode::Cdc => {
+                let got = cdc_records_of(rows);
+                same_rows(&rows_only(&got), expected) && got.iter().all(|(_, op)| op == "i")
+            }
+        }
+    });
+}
+
+/// Waits until at least `count` sessions wait for a lock of the transaction `lock`, and returns
+/// the pids of all that wait.
+#[track_caller]
+pub(super) fn wait_for_blocked_writers(lock: &mut Transaction, count: usize) -> Vec<i32> {
+    let mut pids: Vec<i32> = Vec::new();
+    wait(&format!("{count} blocked writers"), || {
+        let rows = lock.query(SELECT_BLOCKED_PIDS, &[]).unwrap();
+        pids = rows.iter().map(|row| row.get(0)).collect();
+        pids.len() >= count
+    })
+    .unwrap_or_else(|timeout| panic!("{timeout}; got {pids:?}"));
+    pids
+}
+
+/// Ends the session `pid`, and waits until PostgreSQL has removed it.
+#[track_caller]
+pub(super) fn terminate_backend(client: &mut impl GenericClient, pid: i32) {
+    client
+        .execute("SELECT pg_terminate_backend($1)", &[&pid])
+        .unwrap();
+    wait(&format!("the session {pid} to end"), || {
+        // Without this, a transaction sees the sessions as they were at its first look.
+        client
+            .batch_execute("SELECT pg_stat_clear_snapshot()")
+            .unwrap();
+        client
+            .query("SELECT FROM pg_stat_activity WHERE pid = $1", &[&pid])
+            .unwrap()
+            .is_empty()
+    })
+    .unwrap();
+}
+
+/// Stops `controller`. Panics if the stop does not return, where a call would hang the run.
+#[track_caller]
+fn stop_or_panic(controller: Controller) {
+    let (done, stopped) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(controller.stop());
+    });
+    recv("the end of the pipeline", &stopped).expect("the pipeline failed to stop");
 }
 
 pub(super) fn unique_pg_name(prefix: &str) -> String {
@@ -359,7 +437,6 @@ fn test_pg_on_conflict(
     let table_name = unique_pg_name("test_pg_on_conflict");
     let url = postgres_url();
     let max_buffer_size_bytes = 1024;
-    let timeout_ms = 120_000;
 
     let data: Vec<Value> = random_records(10000);
     let mut insert_file = NamedTempFile::new().unwrap();
@@ -444,27 +521,7 @@ fn test_pg_on_conflict(
 
     controller.start();
 
-    wait(
-        || match mode {
-            PostgresWriteMode::Materialized => {
-                let rows = table.query();
-
-                let got = records_of(rows);
-
-                same_rows(&got, &data) || !err_receiver.is_empty()
-            }
-            PostgresWriteMode::Cdc => {
-                let rows = table.query();
-
-                let got = cdc_records_of(rows);
-
-                same_rows(&rows_only(&got), &data) && got.iter().all(|(_, op)| op == "i")
-                    || !err_receiver.is_empty()
-            }
-        },
-        timeout_ms,
-    )
-    .expect("timeout: failed to insert data into postgres");
+    wait_for_inserted_rows(&mut table, &mode, &data, &err_receiver);
 
     controller.stop().unwrap();
 
@@ -478,39 +535,20 @@ fn test_pg_on_conflict(
         upsert_data
     };
 
+    // With `on_conflict_do_nothing` the table does not change, so wait for the input to end.
+    wait_without_error("the end of the second input", &err_receiver, || {
+        pg_total_processed_input_records(&controller) >= expected.len() as u64
+    });
+    let rows = table.query();
     match mode {
-        PostgresWriteMode::Materialized => {
-            wait(
-                || {
-                    let rows = table.query();
-
-                    let got = records_of(rows);
-
-                    same_rows(&got, &expected) || !err_receiver.is_empty()
-                },
-                timeout_ms,
-            )
-            .expect("timeout: failed to update data into postgres");
-        }
+        PostgresWriteMode::Materialized => assert!(same_rows(&records_of(rows), &expected)),
         PostgresWriteMode::Cdc => {
-            wait(
-                || {
-                    let rows = table.query();
-
-                    let got = cdc_records_of(rows);
-
-                    let got: Vec<_> = got
-                        .iter()
-                        .filter(|(r, _)| r["varchar_"] == "updated")
-                        .cloned()
-                        .collect();
-
-                    same_rows(&rows_only(&got), &expected) && got.iter().all(|(_, op)| op == "i")
-                        || !err_receiver.is_empty()
-                },
-                timeout_ms,
-            )
-            .expect("timeout: failed to update data into postgres");
+            let updated: Vec<_> = cdc_records_of(rows)
+                .into_iter()
+                .filter(|(row, _)| row["varchar_"] == "updated")
+                .collect();
+            assert!(same_rows(&rows_only(&updated), &expected));
+            assert!(updated.iter().all(|(_, op)| op == "i"));
         }
     }
 
@@ -541,7 +579,6 @@ fn pg_insert0(engine: &dyn PipelineTestEngine, mode: PostgresWriteMode) {
     let table_name = unique_pg_name("test_pg_insert");
     let url = postgres_url();
     let max_buffer_size_bytes = 1024;
-    let timeout_ms = 120_000;
 
     // On average 1 record is about 590 bytes, so 2000 records produce a buffer
     // of over 1 MiB
@@ -611,27 +648,7 @@ fn pg_insert0(engine: &dyn PipelineTestEngine, mode: PostgresWriteMode) {
 
     controller.start();
 
-    wait(
-        || match mode {
-            PostgresWriteMode::Materialized => {
-                let rows = table.query();
-
-                let got = records_of(rows);
-
-                same_rows(&got, &data) || !err_receiver.is_empty()
-            }
-            PostgresWriteMode::Cdc => {
-                let rows = table.query();
-
-                let got = cdc_records_of(rows);
-
-                same_rows(&rows_only(&got), &data) && got.iter().all(|(_, op)| op == "i")
-                    || !err_receiver.is_empty()
-            }
-        },
-        timeout_ms,
-    )
-    .expect("timeout: failed to insert data into postgres");
+    wait_for_inserted_rows(&mut table, &mode, &data, &err_receiver);
 
     if matches!(mode, PostgresWriteMode::Cdc) {
         let rows = table.query();
@@ -732,79 +749,22 @@ impl Drop for RefusedConnections {
 /// branch, and the batch still has to arrive once they are let through.
 #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
 pub fn reconnect_waits_out_a_refusing_database(engine: &dyn PipelineTestEngine) {
-    const RECORDS: usize = 3000;
+    let (controller, mut table, _input) = locked_batch_pipeline(engine, "test_pg_refused", 1);
 
-    let table_name = unique_pg_name("test_pg_refused");
-    let url = postgres_url();
-    let verify_url = url.clone();
+    // Each connection that the test needs must exist before the database refuses new ones.
+    let mut verify = pg_connect(&postgres_url(), &None);
+    let mut refused = RefusedConnections::prepare(&postgres_url());
+    let lock = drop_the_connection_of_a_closed_database(&controller, &mut table, &mut refused);
 
-    let mut data: Vec<Value> = random_records(RECORDS);
-    for (i, datum) in data.iter_mut().enumerate() {
-        datum["bigint_"] = Value::from(i as i64);
-    }
-    let temp_file = write_records_to_temp_file(&data);
-    let config = pg_output_test_config(temp_file.path(), &url, &table_name, 1, Some(RECORDS));
-
-    let _table = TempPgTable::new(&table_name, url, true, &None);
-    let (controller, _err_receiver) = test_circuit(engine, config);
-
-    // Every connection the test needs has to exist before the database starts
-    // turning connections away.
-    let mut watcher = pg_connect(&verify_url, &None);
-    let mut refused = RefusedConnections::prepare(&verify_url);
-
-    // Close the database before the batch starts rather than once it is under
-    // way. The connector connected and prepared while the controller was built,
-    // and closing the database leaves an established connection alone, so this
-    // costs it nothing until it has to reconnect. What it buys is that the drop
-    // below no longer has to land in the stretch between the batch opening and
-    // `refuse()` returning, which is a matter of milliseconds.
-    refused.refuse();
-    controller.start();
-    assert!(
-        poll_and_terminate_batch_backends(&mut watcher, &table_name),
-        "never dropped the connector's connection while the database was refusing them, \
-         so this test proves nothing"
-    );
-
-    // Hold the refusal until the loop has failed twice, so that it outlasts the
-    // first backoff steps of one and two seconds instead of assuming they fit
-    // in a sleep.
-    wait(|| pg_conn_retry_failures(&controller) >= 2, 60_000)
-        .expect("the reconnect loop did not fail twice, so it was never exercised");
+    // The second failure comes after the first wait of the loop.
+    wait("the reconnect loop to fail twice", || {
+        pg_conn_retry_failures(&controller) >= 2
+    })
+    .unwrap();
     drop(refused);
+    lock.rollback().unwrap();
 
-    wait(
-        || pg_total_processed_input_records(&controller) >= RECORDS as u64,
-        180_000,
-    )
-    .expect("timeout: connector did not finish handling the input");
-
-    let (records, _bytes) = pg_transmitted_totals(&controller);
-    let fatal_error = {
-        let status = controller.status();
-        let outputs = status.output_status();
-        outputs
-            .values()
-            .next()
-            .expect("output endpoint")
-            .fatal_error()
-    };
-    let _ = controller.stop();
-
-    assert_eq!(
-        pg_row_count(&verify_url, &table_name),
-        RECORDS as u64,
-        "rows were lost while the database refused connections"
-    );
-    assert_eq!(
-        records, RECORDS as u64,
-        "reported {records} of {RECORDS} rows as transmitted"
-    );
-    assert_eq!(
-        fatal_error, None,
-        "the connector recovered, yet the endpoint is marked as fatally failed"
-    );
+    assert_batch_written(controller, &mut verify, &table.name, ROWS_PER_WRITER);
 }
 
 /// The pipeline must be able to stop while postgres is unreachable.
@@ -815,55 +775,40 @@ pub fn reconnect_waits_out_a_refusing_database(engine: &dyn PipelineTestEngine) 
 /// output.
 #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
 pub fn stops_while_the_database_is_unreachable(engine: &dyn PipelineTestEngine) {
-    const RECORDS: usize = 3000;
-    const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-    let table_name = unique_pg_name("test_pg_stop_unreachable");
-    let url = postgres_url();
-    let verify_url = url.clone();
-
-    let mut data: Vec<Value> = random_records(RECORDS);
-    for (i, datum) in data.iter_mut().enumerate() {
-        datum["bigint_"] = Value::from(i as i64);
-    }
-    let temp_file = write_records_to_temp_file(&data);
-    let config = pg_output_test_config(temp_file.path(), &url, &table_name, 1, Some(RECORDS));
-
-    let _table = TempPgTable::new(&table_name, url, true, &None);
-    let (controller, _err_receiver) = test_circuit(engine, config);
+    let (controller, mut table, _input) =
+        locked_batch_pipeline(engine, "test_pg_stop_unreachable", 1);
 
     // Both connections have to exist before the database starts turning them
     // away. `refused` lets connections through again when it drops, including
     // while this test unwinds, which releases the worker either way.
-    let mut watcher = pg_connect(&verify_url, &None);
-    let mut refused = RefusedConnections::prepare(&verify_url);
-
-    // Close the database before the batch starts, as
-    // `test_pg_reconnect_waits_out_a_refusing_database` explains.
-    refused.refuse();
-    controller.start();
-    assert!(
-        poll_and_terminate_batch_backends(&mut watcher, &table_name),
-        "never dropped the connector's connection"
-    );
+    let mut refused = RefusedConnections::prepare(&postgres_url());
+    let _lock = drop_the_connection_of_a_closed_database(&controller, &mut table, &mut refused);
 
     // The worker is in the backoff loop once a reconnect of its own has failed,
     // which is the state to ask for a stop from.
-    wait(|| pg_conn_retry_failures(&controller) >= 1, 60_000)
-        .expect("the worker never entered the reconnect backoff loop");
+    wait("the worker to enter the reconnect backoff loop", || {
+        pg_conn_retry_failures(&controller) >= 1
+    })
+    .unwrap();
+    stop_or_panic(controller);
+}
 
-    let (stopped_sender, stopped) = crossbeam::channel::bounded(1);
-    std::thread::spawn(move || {
-        let _ = controller.stop();
-        let _ = stopped_sender.send(());
-    });
-
-    // Wait with a deadline rather than blocking: a regression here would
-    // otherwise hang the whole test run instead of failing this one test.
-    assert!(
-        stopped.recv_timeout(STOP_TIMEOUT).is_ok(),
-        "the pipeline did not stop within {STOP_TIMEOUT:?} while postgres was unreachable"
-    );
+/// Closes the database to new connections, starts the pipeline of a [`locked_batch_pipeline`]
+/// with one writer, and ends the session of the writer inside its transaction. Returns the lock
+/// that the writer waited for.
+fn drop_the_connection_of_a_closed_database<'a>(
+    controller: &Controller,
+    table: &'a mut TempPgTable,
+    refused: &mut RefusedConnections,
+) -> Transaction<'a> {
+    // The connector connected while the controller was built, and keeps its connection.
+    refused.refuse();
+    let mut lock = lock_some_keys(table, ROWS_PER_WRITER);
+    controller.start();
+    for pid in wait_for_blocked_writers(&mut lock, 1) {
+        terminate_backend(&mut lock, pid);
+    }
+    lock
 }
 
 /// The `transmitted_records` counter still reports every row of a batch that commits.
@@ -882,16 +827,13 @@ pub fn transmitted_records_counts_committed_rows(engine: &dyn PipelineTestEngine
     let (controller, err_receiver) = test_circuit(engine, config);
     controller.start();
 
-    wait(
-        || pg_transmitted_totals(&controller).0 >= data.len() as u64 || !err_receiver.is_empty(),
-        60_000,
-    )
-    .expect("timeout: connector did not report the committed rows");
+    wait_without_error("the count of the committed rows", &err_receiver, || {
+        pg_transmitted_totals(&controller).0 >= data.len() as u64
+    });
 
     let (records, bytes) = pg_transmitted_totals(&controller);
     let _ = controller.stop();
 
-    assert!(err_receiver.is_empty(), "connector reported an error");
     assert_eq!(
         records,
         data.len() as u64,
@@ -970,17 +912,12 @@ pub fn insert(engine: &dyn PipelineTestEngine) {
 
     controller.start();
 
-    wait(
-        || {
-            let rows = table.query();
-
-            let got = records_of(rows);
-
-            same_rows(&got, &data) || !err_receiver.is_empty()
-        },
-        40_000,
-    )
-    .expect("timeout: failed to insert data into postgres");
+    wait_for_inserted_rows(
+        &mut table,
+        &PostgresWriteMode::Materialized,
+        &data,
+        &err_receiver,
+    );
 }
 
 // A NOT NULL DEFAULT column (served_at) omitted from the Feldera schema must be
@@ -990,7 +927,6 @@ pub fn insert_omitted_default_column(engine: &dyn PipelineTestEngine) {
     let table_name = unique_pg_name("test_pg_default");
     let url = postgres_url();
     let verify_url = url.clone();
-    let timeout_ms = 60_000;
 
     let data: Vec<Value> = random_records(100);
 
@@ -1033,16 +969,12 @@ pub fn insert_omitted_default_column(engine: &dyn PipelineTestEngine) {
     let (controller, err_receiver) = test_circuit(engine, config);
     controller.start();
 
-    wait(
-        || {
-            let got = records_of(table.query());
-            same_rows(&got, &data) || !err_receiver.is_empty()
-        },
-        timeout_ms,
-    )
-    .expect("timeout: failed to insert data into postgres");
-
-    assert!(err_receiver.is_empty(), "connector reported an error");
+    wait_for_inserted_rows(
+        &mut table,
+        &PostgresWriteMode::Materialized,
+        &data,
+        &err_receiver,
+    );
 
     // Every row's served_at was filled by the DEFAULT rather than left NULL.
     let mut client = pg_connect(&verify_url, &None);
@@ -1086,36 +1018,8 @@ pub fn error_message_is_bounded(engine: &dyn PipelineTestEngine) {
     // default 1 MiB buffer several times over.
     let data: Vec<Value> = random_records(10000);
 
-    let mut temp_file = NamedTempFile::new().unwrap();
-    for datum in data.iter() {
-        let row_bytes = serde_json::to_vec(&datum).unwrap();
-        temp_file.as_file_mut().write_all(&row_bytes).unwrap();
-        temp_file.write_all(b"\n").unwrap();
-    }
-
-    let config = serde_json::from_value(json!({
-      "name": "test",
-      "workers": 4,
-      // Step on large batches so that the connector fills its 1 MiB buffer,
-      // instead of flushing a handful of records at a time.
-      "min_batch_size_records": 5000,
-      "max_buffering_delay_usecs": 5000000,
-      "inputs": {
-        "ins": {
-          "stream": "test_input1",
-          "transport": { "name": "file_input", "config": { "path": temp_file.path(), "byte_size_buffer": 8388608 } },
-          "format": { "name": "json", "config": { "update_format": "raw", "array": false } }
-        }
-      },
-      "outputs": {
-        "test_output1": {
-          "stream": "test_output1",
-          "transport": { "name": "postgres_output", "config": { "uri": url, "table": &table_name } },
-          "index": "idx"
-        }
-      }
-    }))
-    .unwrap();
+    let temp_file = write_records_to_temp_file(&data);
+    let config = pg_output_test_config(temp_file.path(), &url, &table_name, 1, Some(data.len()));
 
     // `freshness_timestamp` is NOT NULL, has no DEFAULT, and is absent from the
     // Feldera view, so every INSERT the connector issues violates the
@@ -1131,23 +1035,20 @@ pub fn error_message_is_bounded(engine: &dyn PipelineTestEngine) {
     let (controller, _err_receiver) = test_circuit(engine, config);
     controller.start();
 
-    wait(
-        || {
-            controller
-                .status()
-                .output_status()
-                .values()
-                .any(|endpoint| {
-                    endpoint
-                        .metrics
-                        .num_transport_errors
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                        > 0
-                })
-        },
-        60_000,
-    )
-    .expect("timeout: connector reported no transport error");
+    wait("the connector to report a transport error", || {
+        controller
+            .status()
+            .output_status()
+            .values()
+            .any(|endpoint| {
+                endpoint
+                    .metrics
+                    .num_transport_errors
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    > 0
+            })
+    })
+    .unwrap();
 
     // Snapshot the errors and shut the pipeline down before asserting, so that a
     // failing assertion does not race the table teardown.
@@ -1236,14 +1137,15 @@ fn pg_file_input(path: &Path) -> Value {
 /// Pipeline that feeds the records in `path` to a postgres output connector
 /// writing to `table_name` through `threads` connections.
 ///
-/// `min_batch_size_records`, when set, makes the pipeline ingest that
-/// many records in one large batch.
+/// `records_in_one_step`, when set, is the number of records in `path`. The
+/// pipeline then takes its first step when it has all of them, so that they
+/// become one batch, and steps for fewer records only on request.
 fn pg_output_test_config(
     path: &Path,
     url: &str,
     table_name: &str,
     threads: usize,
-    min_batch_size_records: Option<usize>,
+    records_in_one_step: Option<usize>,
 ) -> PipelineConfig {
     let mut config = json!({
       "name": "test",
@@ -1260,13 +1162,30 @@ fn pg_output_test_config(
       }
     });
 
-    if let Some(records) = min_batch_size_records {
-        config["min_batch_size_records"] = json!(records);
-        config["max_buffering_delay_usecs"] = json!(5_000_000);
+    if let Some(records) = records_in_one_step {
+        // A step starts when more records than this wait for it.
+        config["min_batch_size_records"] = json!(records - 1);
+        config["max_buffering_delay_usecs"] = json!(3_600_000_000u64);
         config["inputs"]["ins"]["transport"]["config"]["byte_size_buffer"] = json!(8_388_608);
     }
 
     serde_json::from_value(config).unwrap()
+}
+
+/// Makes the Postgres output of `config` write a statement for each `records` rows.
+fn set_records_per_statement(config: &mut PipelineConfig, records: usize) {
+    let output = config.outputs.get_mut("test_output1").unwrap();
+    let TransportConfig::PostgresOutput(writer) = &mut output.connector_config.transport else {
+        unreachable!("the config writes to Postgres")
+    };
+    writer.max_records_in_buffer = Some(records);
+}
+
+/// The live count of the rows that the connector has written of its current batch.
+fn batch_records_written(controller: &Controller) -> Arc<AtomicU64> {
+    let outputs = controller.status().output_status();
+    let endpoint = outputs.values().next().expect("output endpoint");
+    endpoint.metrics.batch_records_written.clone().unwrap()
 }
 
 fn pg_transmitted_totals(controller: &Controller) -> (u64, u64) {
@@ -1311,8 +1230,7 @@ fn pg_total_processed_input_records(controller: &Controller) -> u64 {
 ///
 /// Only `retry_connecting_with_backoff` reports an attempt number, so a
 /// non-zero count means a worker lost its connection and is waiting out a
-/// database it cannot reach. That is a state the tests below can wait for,
-/// unlike the sleeps they used to spend guessing at it.
+/// database it cannot reach.
 fn pg_conn_retry_failures(controller: &Controller) -> usize {
     let status = controller.status();
     let outputs = status.output_status();
@@ -1370,11 +1288,10 @@ pub fn transmitted_records_excludes_rolled_back_rows(engine: &dyn PipelineTestEn
     // reports what the connector handled whether or not the write succeeded, so
     // it advances even though nothing reaches the table, which keeps the
     // assertions below from passing against counters that have yet to move.
-    wait(
-        || pg_total_processed_input_records(&controller) >= data.len() as u64,
-        60_000,
-    )
-    .expect("timeout: connector did not finish handling the input");
+    wait("the connector to finish handling the input", || {
+        pg_total_processed_input_records(&controller) >= data.len() as u64
+    })
+    .unwrap();
 
     let (records, bytes) = pg_transmitted_totals(&controller);
     let _ = controller.stop();
@@ -1408,26 +1325,11 @@ fn progress_counts_before_and_after_retry(
     let input = write_records_to_temp_file(&rows);
     let mut config = pg_output_test_config(input.path(), &url, &name, threads, Some(rows.len()));
     config.global.workers = 1;
-    let output = config.outputs.get_mut("test_output1").unwrap();
-    let feldera_types::config::TransportConfig::PostgresOutput(writer) =
-        &mut output.connector_config.transport
-    else {
-        unreachable!()
-    };
-    writer.max_records_in_buffer = Some(records_per_statement);
+    set_records_per_statement(&mut config, records_per_statement);
 
     let mut table = TempPgTable::new(&name, url.clone(), true, &None);
     let (controller, _errors) = test_circuit(engine, config);
-    let counter = controller
-        .status()
-        .output_status()
-        .values()
-        .next()
-        .unwrap()
-        .metrics
-        .batch_records_written
-        .clone()
-        .unwrap();
+    let counter = batch_records_written(&controller);
     let mut lock = table.client.transaction().unwrap();
     // Hold the last key so both attempts stop at the same statement.
     lock.execute(&format!("INSERT INTO {name} (bigint_) VALUES (99)"), &[])
@@ -1439,52 +1341,30 @@ fn progress_counts_before_and_after_retry(
         let mut observer = pg_connect(&url, &None);
         let count_rows = format!("SELECT count(*) FROM {name}");
         // Only the other writer can commit while the last key is locked.
-        wait(
-            || {
-                committed_rows = observer
-                    .query_one(&count_rows, &[])
-                    .unwrap()
-                    .get::<_, i64>(0) as u64;
-                committed_rows > 0
-            },
-            60_000,
-        )
-        .expect("the other writer did not commit its rows");
+        wait("the other writer to commit its rows", || {
+            committed_rows = observer
+                .query_one(&count_rows, &[])
+                .unwrap()
+                .get::<_, i64>(0) as u64;
+            committed_rows > 0
+        })
+        .unwrap();
     }
 
     let mut counts = [0; 2];
     for (attempt, count) in counts.iter_mut().enumerate() {
-        let mut writer_pid = None;
-        wait(
-            || {
-                writer_pid = lock
-                    .query_opt(SELECT_BLOCKED_PIDS, &[])
-                    .unwrap()
-                    .map(|row| row.get::<_, i32>(0));
-                writer_pid.is_some()
-            },
-            60_000,
-        )
-        .expect("writer did not reach the last key");
+        let writers = wait_for_blocked_writers(&mut lock, 1);
         *count = counter.load(Ordering::Relaxed);
         if attempt == 0 {
-            let terminated: bool = lock
-                .query_one(
-                    "SELECT pg_terminate_backend($1, 5000)",
-                    &[&writer_pid.unwrap()],
-                )
-                .unwrap()
-                .get(0);
-            assert!(terminated);
+            terminate_backend(&mut lock, writers[0]);
         }
     }
 
     lock.rollback().unwrap();
-    wait(
-        || pg_transmitted_totals(&controller).0 == rows.len() as u64,
-        60_000,
-    )
-    .expect("writer did not commit the batch");
+    wait("the writer to commit the batch", || {
+        pg_transmitted_totals(&controller).0 == rows.len() as u64
+    })
+    .unwrap();
     controller.stop().unwrap();
     assert!(
         counts[0] > committed_rows,
@@ -1547,28 +1427,8 @@ pub fn transmitted_records_excludes_rows_lost_to_a_later_failure(engine: &dyn Pi
 
     let temp_file = write_records_to_temp_file(&data);
 
-    let config = serde_json::from_value(json!({
-      "name": "test",
-      "workers": 4,
-      // Step once over the whole input, so it becomes a single transaction.
-      "min_batch_size_records": RECORDS,
-      "max_buffering_delay_usecs": 5000000,
-      "inputs": {
-        "ins": {
-          "stream": "test_input1",
-          "transport": { "name": "file_input", "config": { "path": temp_file.path(), "byte_size_buffer": 8388608 } },
-          "format": { "name": "json", "config": { "update_format": "raw", "array": false } }
-        }
-      },
-      "outputs": {
-        "test_output1": {
-          "stream": "test_output1",
-          "transport": { "name": "postgres_output", "config": { "uri": url, "table": &table_name } },
-          "index": "idx"
-        }
-      }
-    }))
-    .unwrap();
+    // One step over the whole input, so it becomes a single transaction.
+    let config = pg_output_test_config(temp_file.path(), &url, &table_name, 1, Some(RECORDS));
 
     let _table = TempPgTable::new_with_extra_columns(
         &table_name,
@@ -1581,11 +1441,10 @@ pub fn transmitted_records_excludes_rows_lost_to_a_later_failure(engine: &dyn Pi
     let (controller, _err_receiver) = test_circuit(engine, config);
     controller.start();
 
-    wait(
-        || pg_total_processed_input_records(&controller) >= RECORDS as u64,
-        60_000,
-    )
-    .expect("timeout: connector did not finish handling the input");
+    wait("the connector to finish handling the input", || {
+        pg_total_processed_input_records(&controller) >= RECORDS as u64
+    })
+    .unwrap();
 
     let (records, bytes) = pg_transmitted_totals(&controller);
     let errors = {
@@ -1631,108 +1490,109 @@ pub fn transmitted_records_excludes_rows_lost_to_a_later_failure(engine: &dyn Pi
     );
 }
 
-/// Selects the backends that the connector under test is writing a batch
-/// through, which is where the tests below inject their faults. Callers bind
-/// `$1` to the pattern from [`statements_on`].
-///
-/// Postgres serves each connection from a process of its own, a backend, lists
-/// one row per backend in `pg_stat_activity`, and terminates one on
-/// `pg_terminate_backend(pid)`. That is the whole mechanism: a thread of the
-/// test connects as an ordinary client and terminates the connector's backends,
-/// which the connector sees as its connection dropping, taking with it the
-/// transaction it was writing the batch into. The backends to terminate are the
-/// ones connected to this database (`datname`), inside a transaction
-/// (`xact_start`), whose latest statement is one of the connector's writes,
-/// which all call `jsonb_populate_recordset` on the table under test;
-/// `pg_backend_pid` excludes the injecting thread's own backend.
-///
-/// Matching the table keeps the fault inside the test that injects it. These
-/// tests share one database, so a predicate that named only the connector's
-/// statements would match another test's connector just as readily: that fails
-/// a test which asked for no fault, and counts here as a fault this test landed,
-/// which is worse, since the count is how these tests know their fault arrived.
-///
-/// `xact_start` narrows the match to a backend with a statement in flight or a
-/// transaction open. It does not tell writing a statement apart from preparing
-/// one: preparing puts the statement's text through the parser, which reports it
-/// in `query` under a transaction of its own.
-///
-/// The window in which terminating a backend lands mid-batch runs from the
-/// connector's first write statement until its transaction ends. It covers the
-/// whole batch rather than the instant a statement is running, because Postgres
-/// keeps reporting the last statement in `query` while the backend sits idle
-/// inside its transaction. Terminating a backend before the window opens costs
-/// the connector no more than an idle connection, or statements it prepares
-/// again; terminating one after the window closes finds the batch already
-/// committed. Neither exercises the reconnect path under test.
-///
-/// The window is measured in milliseconds, so every caller arms its terminate
-/// loop before the batch starts and lets that loop do the finding. Watching for
-/// the window and acting on what it saw takes a second round trip, which the
-/// batch can commit inside of.
-const BATCH_BACKENDS: &str = "SELECT pid FROM pg_stat_activity \
-     WHERE pid <> pg_backend_pid() AND datname = current_database() \
-       AND xact_start IS NOT NULL \
-       AND query ILIKE '%jsonb_populate_recordset%' \
-       AND query LIKE $1";
-
-/// The pattern that matches the statements the connector writes to `table`,
-/// whose name it quotes in every one of them.
-fn statements_on(table: &str) -> String {
-    format!("%\"{table}\"%")
+/// Ends the session of the one writer that waits, inside its transaction, for more rows to write
+/// to `table`.
+pub(super) fn terminate_idle_writer(client: &mut postgres::Client, table: &str) {
+    let mut pids: Vec<i32> = Vec::new();
+    wait("one writer in a transaction", || {
+        let rows = client
+            .query(
+                "SELECT pid FROM pg_stat_activity
+                 WHERE datname = current_database() AND state = 'idle in transaction'
+                 AND query LIKE '%jsonb_populate_recordset%' AND query LIKE $1",
+                &[&format!("%\"{table}\"%")],
+            )
+            .unwrap();
+        pids = rows.iter().map(|row| row.get(0)).collect();
+        pids.len() == 1
+    })
+    .unwrap_or_else(|timeout| panic!("{timeout}; got {pids:?}"));
+    terminate_backend(client, pids[0]);
 }
 
-/// Terminates every backend that the connector under test has inside a batch
-/// transaction, and reports whether it found one to terminate.
+/// The rows of a [`locked_batch_pipeline`] for each of its writers. The connector splits a batch
+/// at sampled keys, so a writer can get fewer.
+const ROWS_PER_WRITER: usize = 300;
+
+/// Builds a pipeline that writes one batch of `threads * ROWS_PER_WRITER` rows, with keys from 0,
+/// through `threads` writers in statements of 10 rows. Returns it with its table and its input.
 ///
-/// Finding and terminating are one statement on purpose. The window is a matter
-/// of milliseconds, so checking first and terminating in a second round trip
-/// leaves a gap the batch can commit in.
-pub(super) fn terminate_batch_backends(client: &mut postgres::Client, table: &str) -> bool {
-    let terminated: i64 = client
-        .query_one(
-            &format!(
-                "SELECT count(*) FROM \
-                 (SELECT pg_terminate_backend(pid) FROM ({BATCH_BACKENDS}) backends) terminated"
-            ),
-            &[&statements_on(table)],
-        )
-        .map(|row| row.get(0))
-        .unwrap_or(0);
-    terminated > 0
+/// [`lock_some_keys`] stops writers inside their transactions.
+fn locked_batch_pipeline(
+    engine: &dyn PipelineTestEngine,
+    name: &str,
+    threads: usize,
+) -> (Controller, TempPgTable, NamedTempFile) {
+    let url = postgres_url();
+    let table_name = unique_pg_name(name);
+    let rows: Vec<Value> = random_records(threads * ROWS_PER_WRITER)
+        .into_iter()
+        .enumerate()
+        .map(|(key, mut row)| {
+            row["bigint_"] = json!(key);
+            row
+        })
+        .collect();
+    let input = write_records_to_temp_file(&rows);
+    let mut config =
+        pg_output_test_config(input.path(), &url, &table_name, threads, Some(rows.len()));
+    set_records_per_statement(&mut config, 10);
+
+    let table = TempPgTable::new(&table_name, url, true, &None);
+    let (controller, _errors) = test_circuit(engine, config);
+    (controller, table, input)
 }
 
-/// Polls for up to eight seconds until it terminates a backend of the connector
-/// writing to `table` inside a batch transaction.
-fn poll_and_terminate_batch_backends(client: &mut postgres::Client, table: &str) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline {
-        if terminate_batch_backends(client, table) {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_micros(200));
-    }
-    false
+/// Locks every 100th of the `rows` keys of a [`locked_batch_pipeline`], until the returned
+/// transaction ends. A writer stops at the first of them in its part of the batch, and at least
+/// one writer has one.
+fn lock_some_keys(table: &mut TempPgTable, rows: usize) -> Transaction<'_> {
+    let insert = format!(
+        "INSERT INTO {} (bigint_) SELECT generate_series(99, {}, 100)",
+        table.name,
+        rows - 1
+    );
+    let mut lock = table.client.transaction().unwrap();
+    lock.execute(&insert, &[]).unwrap();
+    lock
 }
 
-/// Drops the connector's connections mid-batch, `rounds` times over, and reports
-/// how many rounds landed.
-///
-/// A round lands when it terminates a backend inside the window. A round that
-/// misses ends the loop; the caller asserts on the count, so a test whose fault
-/// never landed fails instead of passing.
-fn terminate_connector_backends(url: &str, table: &str, rounds: usize) -> usize {
-    let mut client = pg_connect(url, &None);
-    let mut landed = 0;
+/// Waits until the connector has handled its one batch of `rows` rows, stops the pipeline, and
+/// checks that `table` holds each row, that the connector counted each row, and that the endpoint
+/// did not fail.
+fn assert_batch_written(
+    controller: Controller,
+    client: &mut postgres::Client,
+    table: &str,
+    rows: usize,
+) {
+    // The endpoint reports the batch as processed whether or not it wrote it.
+    wait("the connector to finish handling the input", || {
+        pg_total_processed_input_records(&controller) >= rows as u64
+    })
+    .unwrap();
 
-    for _ in 0..rounds {
-        if !poll_and_terminate_batch_backends(&mut client, table) {
-            break;
-        }
-        landed += 1;
-    }
+    let (transmitted, _bytes) = pg_transmitted_totals(&controller);
+    let fatal_error = {
+        let outputs = controller.status().output_status();
+        let endpoint = outputs.values().next().expect("output endpoint");
+        endpoint.fatal_error()
+    };
+    let _ = controller.stop();
 
-    landed
+    let count: i64 = client
+        .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(count as usize, rows, "rows were lost with the connection");
+    assert_eq!(
+        transmitted, rows as u64,
+        "reported {transmitted} of {rows} rows as transmitted"
+    );
+    assert_eq!(
+        fatal_error, None,
+        "the connector recovered, yet the endpoint is marked as fatally failed"
+    );
 }
 
 /// Losing the connection in the middle of a batch must not lose the batch.
@@ -1743,86 +1603,29 @@ fn terminate_connector_backends(url: &str, table: &str, rounds: usize) -> usize 
 /// cursor the worker retained.
 ///
 /// `threads` is the number of connections the connector writes through, each
-/// with a transaction and a partition of the batch of its own. `kills` is how
-/// many connection drops to inject, one round after another: any drop past the
-/// first lands while the connector is writing the batch again.
-fn pg_reconnect_test(engine: &dyn PipelineTestEngine, name: &str, threads: usize, kills: usize) {
-    // Enough records per connection to fill the connector's 1 MiB buffer more
-    // than once, so that statements have already written rows into the
-    // transaction by the time the connection drops.
-    //
-    // Scale with `threads`, because the batch is split between them: sizing the
-    // whole batch instead left each connection with less than a bufferful, so it
-    // wrote its partition in a single statement and committed. That shrank the
-    // window from 79ms to 15ms, narrow enough to miss on CI.
-    let records = 3000 * threads;
-
-    let table_name = unique_pg_name(name);
-    let url = postgres_url();
-    let verify_url = url.clone();
-
-    let mut data: Vec<Value> = random_records(records);
-    for (i, datum) in data.iter_mut().enumerate() {
-        datum["bigint_"] = Value::from(i as i64);
-    }
-    let temp_file = write_records_to_temp_file(&data);
-
-    let config = pg_output_test_config(temp_file.path(), &url, &table_name, threads, Some(records));
-
-    let _table = TempPgTable::new(&table_name, url, true, &None);
-
-    // Build the pipeline before arming the killer: the connector connects and
-    // prepares its statements while the controller is being constructed.
-    let (controller, _err_receiver) = test_circuit(engine, config);
-
-    // The killer is the fault injector: a thread that terminates the connector's
-    // backends over SQL from a connection of its own, as `BATCH_BACKENDS` describes.
-    let killer_url = verify_url.clone();
-    let killer_table = table_name.clone();
-    let killer =
-        std::thread::spawn(move || terminate_connector_backends(&killer_url, &killer_table, kills));
-
+/// with a transaction and a partition of the batch of its own. `drops` is how
+/// many times the test ends the connections that write: with one connection, any
+/// drop past the first lands while the connector is writing the batch again.
+fn pg_reconnect_test(engine: &dyn PipelineTestEngine, name: &str, threads: usize, drops: usize) {
+    let rows = threads * ROWS_PER_WRITER;
+    let (controller, mut table, _input) = locked_batch_pipeline(engine, name, threads);
+    let written = batch_records_written(&controller);
+    let mut lock = lock_some_keys(&mut table, rows);
     controller.start();
-    let landed = killer.join().expect("killer thread panicked");
 
-    // The endpoint reports the batch as processed whether or not it wrote it, so
-    // this settles the test in both outcomes.
-    wait(
-        || pg_total_processed_input_records(&controller) >= records as u64,
-        120_000,
-    )
-    .expect("timeout: connector did not finish handling the input");
+    for _ in 0..drops {
+        wait("the writers to write rows to lose", || {
+            written.load(Ordering::Relaxed) > 0
+        })
+        .unwrap();
+        for pid in wait_for_blocked_writers(&mut lock, 1) {
+            terminate_backend(&mut lock, pid);
+        }
+    }
+    lock.rollback().unwrap();
 
-    let (transmitted, _bytes) = pg_transmitted_totals(&controller);
-    let fatal_error = {
-        let status = controller.status();
-        let outputs = status.output_status();
-        outputs
-            .values()
-            .next()
-            .expect("output endpoint")
-            .fatal_error()
-    };
-    let _ = controller.stop();
-
-    assert_eq!(
-        landed, kills,
-        "landed {landed} of {kills} connection drops, so this test proves less than it should"
-    );
-    assert_eq!(
-        pg_row_count(&verify_url, &table_name),
-        records as u64,
-        "rows were lost when the connection dropped"
-    );
-    assert_eq!(
-        transmitted, records as u64,
-        "reported {transmitted} of {records} rows as transmitted"
-    );
-
-    assert_eq!(
-        fatal_error, None,
-        "the connector recovered, yet the endpoint is marked as fatally failed"
-    );
+    let mut verify = pg_connect(&postgres_url(), &None);
+    assert_batch_written(controller, &mut verify, &table.name, rows);
 }
 
 /// What a [`FaultyPooler`] does to the sessions of the connector.
@@ -1859,9 +1662,8 @@ enum PoolerFault {
     /// each statement of that session and the session stays open. This fault
     /// selects one session and then clears itself, so a new session can write.
     ReadOnlySession,
-    /// Each session is on a read-only server, until the server has rejected
-    /// this number of statements.
-    ReadOnlyServer(usize),
+    /// Each session is on a read-only server, which rejects each statement.
+    ReadOnlyServer,
     /// A different transaction holds a lock on the table for a long time. The
     /// statement timeout of the server cancels each statement that writes to
     /// the table and each statement to prepare. The session stays open.
@@ -1894,15 +1696,19 @@ enum PoolerFault {
     /// The server connection is dead under a `COMMIT`: the pooler takes the
     /// `COMMIT` and sends no answer, as PgBouncer does while the kernel sends
     /// the statement again to a server that is gone. This fault holds one
-    /// session until the client closes it, for 90 seconds at most, and then
-    /// clears itself.
+    /// session until the client closes it, for [`default_timeout`] at most,
+    /// and then clears itself.
     UnansweredCommit,
     /// The pooler sends the simple query that has this text to the server and
-    /// holds the answer until a cancel request comes, for 90 seconds at most.
+    /// holds the answer until a cancel request comes.
     /// A server that waits for a synchronous standby answers a `COMMIT` in
     /// this way: a cancel request ends the wait, and the answer is a success.
     /// This fault holds one answer and then clears itself.
     AnsweredAfterCancel(&'static str),
+    /// Pass one `COPY` statement, then hold each later one, as `HoldCopies`.
+    HoldCopiesAfterFirst(Receiver<()>),
+    /// Hold each `COPY` statement until the test releases it.
+    HoldCopies(Receiver<()>),
 }
 
 /// The state of one session of a [`FaultyPooler`].
@@ -1951,8 +1757,20 @@ struct PoolerCounts {
     sessions: Mutex<(usize, HashSet<usize>)>,
 }
 
-/// A TCP proxy between the connector and postgres that fails in the way
-/// PgBouncer does when it loses the server.
+impl PoolerCounts {
+    /// Records a statement that a read-only server rejected.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test checks the least time between the attempts, which a slow machine only \
+                  makes longer"
+    )]
+    fn reject_write(&self) {
+        self.rejected_writes.lock().unwrap().push(Instant::now());
+    }
+}
+
+/// A TCP proxy between a connector and postgres that fails in the way
+/// PgBouncer does when it loses the server, or holds a message.
 ///
 /// PgBouncer reports each error of its own as a FATAL error with SQLSTATE 08P01
 /// and then closes the session. Postgres alone does not send that pair, and a
@@ -2014,7 +1832,7 @@ impl FaultyPooler {
     }
 
     /// Starts the pipeline, waits until the proxy holds a request, and checks
-    /// that the pipeline then stops within 20 seconds.
+    /// that the pipeline then stops while the request has no answer.
     fn assert_stops_with_unanswered_request(
         &self,
         controller: Controller,
@@ -2023,21 +1841,13 @@ impl FaultyPooler {
         let (release, held) = crossbeam::channel::bounded(0);
         self.set_fault(fault(held));
         controller.start();
-        wait(
-            || self.counts.unanswered_requests.load(Ordering::Relaxed) > 0,
-            20_000,
-        )
-        .expect("the proxy did not receive the request");
+        wait("the proxy to receive the request", || {
+            self.counts.unanswered_requests.load(Ordering::Relaxed) > 0
+        })
+        .unwrap();
 
-        let (done, stopped) = crossbeam::channel::bounded(1);
-        std::thread::spawn(move || {
-            let _ = done.send(controller.stop());
-        });
-        let result = stopped.recv_timeout(Duration::from_secs(20));
+        stop_or_panic(controller);
         drop(release);
-        result
-            .expect("the pipeline did not stop within 20 seconds")
-            .expect("the pipeline failed to stop");
     }
 
     /// Runs one session: copies the messages of the server to the client as
@@ -2150,6 +1960,22 @@ impl FaultyPooler {
         close
     }
 
+    /// Waits while the fault holds the `COPY` statement that a session sent.
+    fn hold_copy(fault: &Mutex<PoolerFault>) {
+        let release = {
+            let mut fault = fault.lock().unwrap();
+            match &*fault {
+                PoolerFault::HoldCopiesAfterFirst(release) => {
+                    *fault = PoolerFault::HoldCopies(release.clone());
+                    return;
+                }
+                PoolerFault::HoldCopies(release) => release.clone(),
+                _ => return,
+            }
+        };
+        let _ = release.recv();
+    }
+
     fn forward_client_messages(
         client: &mut TcpStream,
         server: &mut TcpStream,
@@ -2171,7 +1997,6 @@ impl FaultyPooler {
                 client.write_all(&Self::error_response(&fields))?;
                 counts.refused_logins.fetch_add(1, Ordering::Relaxed);
                 // Close only when the client has read the error, as below.
-                client.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
                 let _ = client.read(&mut [0u8; 1]);
                 return Ok(());
             }
@@ -2184,6 +2009,10 @@ impl FaultyPooler {
                 // tests that cancel a call have one session at a time, so the
                 // request is for the last session that logged in.
                 let session = counts.sessions.lock().unwrap().0;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a stall only hides a session that closed too early"
+                )]
                 std::thread::sleep(Duration::from_millis(100));
                 if !counts.sessions.lock().unwrap().1.contains(&session) {
                     return Ok(());
@@ -2224,6 +2053,9 @@ impl FaultyPooler {
 
             if header[0] == b'B' && Self::end_at_statement(fault, counts, relay_client) {
                 return Ok(());
+            }
+            if header[0] == b'Q' && body.starts_with(b"copy ") {
+                Self::hold_copy(fault);
             }
 
             let sets_local = header[0] == b'Q' && body.starts_with(b"SET LOCAL");
@@ -2284,7 +2116,6 @@ impl FaultyPooler {
                 // an answer. A client with such a request sends nothing when
                 // the connector drops it, and waits for the end of the stream.
                 client.write_all(&[b'Z', 0, 0, 0, 5, b'I'])?;
-                client.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
                 let _ = client.read(&mut [0u8; 1]);
                 return Ok(());
             }
@@ -2311,7 +2142,7 @@ impl FaultyPooler {
                 // transaction back when the client closes the session. The
                 // hold has a limit, so that a test that fails can drop its
                 // table, which the open transaction locks.
-                client.set_read_timeout(Some(Duration::from_secs(90)))?;
+                client.set_read_timeout(Some(default_timeout()))?;
                 while matches!(client.read(&mut [0u8; 64]), Ok(read) if read > 0) {}
                 return Ok(());
             }
@@ -2329,12 +2160,9 @@ impl FaultyPooler {
             server.write_all(&body)?;
             if let Some(socket) = held_answer {
                 counts.unanswered_requests.fetch_add(1, Ordering::Relaxed);
-                let end = Instant::now() + Duration::from_secs(90);
-                while counts.cancel_requests.load(Ordering::Relaxed) == cancel_requests
-                    && Instant::now() < end
-                {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                let _ = wait("a cancel request", || {
+                    counts.cancel_requests.load(Ordering::Relaxed) != cancel_requests
+                });
                 drop(socket);
             }
             if header[0] == b'Q' && matches!(body.as_slice(), b"COMMIT\0" | b"ROLLBACK\0") {
@@ -2426,18 +2254,14 @@ impl FaultyPooler {
                 *fault = PoolerFault::None;
                 session.read_only = true;
             }
-            (PoolerFault::ReadOnlyServer(left), b'B') => {
-                *left -= 1;
-                if *left == 0 {
-                    *fault = PoolerFault::None;
-                }
-                counts.rejected_writes.lock().unwrap().push(Instant::now());
+            (PoolerFault::ReadOnlyServer, b'B') => {
+                counts.reject_write();
                 return Some(READ_ONLY);
             }
             _ => (),
         }
         if session.read_only && message_type == b'B' {
-            counts.rejected_writes.lock().unwrap().push(Instant::now());
+            counts.reject_write();
             return Some(READ_ONLY);
         }
         None
@@ -2604,7 +2428,7 @@ struct PoolerTest {
     table: TempPgTable,
     records: usize,
     _input: NamedTempFile,
-    _errors: crossbeam::channel::Receiver<String>,
+    _errors: Receiver<String>,
 }
 
 impl PoolerTest {
@@ -2741,6 +2565,20 @@ impl PoolerTest {
         pg_total_processed_input_records(&self.controller) >= self.records as u64
     }
 
+    /// Sends `rows` through a second input, and waits until the endpoint has handled them.
+    fn write_more_rows(&self, rows: &[Value]) {
+        let input = write_records_to_temp_file(rows);
+        let config = serde_json::from_value(pg_file_input(input.path())).unwrap();
+        self.controller
+            .connect_input("second_batch", &config, None)
+            .unwrap();
+        wait("the second batch to finish", || {
+            self.controller.request_step();
+            pg_total_processed_input_records(&self.controller) >= (self.records + rows.len()) as u64
+        })
+        .unwrap();
+    }
+
     /// Whether the endpoint reports itself as unhealthy.
     fn unhealthy(&self) -> bool {
         self.unhealthy_because().is_some()
@@ -2804,8 +2642,10 @@ impl PoolerTest {
     /// `retried`, such as a SQLSTATE, only in its health, because it loses
     /// no data.
     fn assert_batch_arrived(self, retried: &str) {
-        wait(|| self.batch_processed(), 180_000)
-            .expect("timeout: connector did not finish handling the input");
+        wait("the connector to finish handling the input", || {
+            self.batch_processed()
+        })
+        .unwrap();
 
         let errors = {
             let status = self.controller.status();
@@ -2820,32 +2660,12 @@ impl PoolerTest {
         self.assert_committed_rows();
     }
 
-    fn assert_committed_rows(self) {
-        let (transmitted, _bytes) = pg_transmitted_totals(&self.controller);
-        let fatal_error = {
-            let status = self.controller.status();
-            let outputs = status.output_status();
-            outputs
-                .values()
-                .next()
-                .expect("output endpoint")
-                .fatal_error()
-        };
-        let _ = self.controller.stop();
-
-        let records = self.records as u64;
-        assert_eq!(
-            pg_row_count(&self.url, &self.table.name),
-            records,
-            "rows were lost when the pooler ended the session"
-        );
-        assert_eq!(
-            transmitted, records,
-            "reported {transmitted} of {records} rows as transmitted"
-        );
-        assert_eq!(
-            fatal_error, None,
-            "the connector recovered, yet the endpoint is marked as fatally failed"
+    fn assert_committed_rows(mut self) {
+        assert_batch_written(
+            self.controller,
+            &mut self.table.client,
+            &self.table.name,
+            self.records,
         );
     }
 }
@@ -2902,10 +2722,10 @@ pub fn rolls_back_a_batch_after_stop(engine: &dyn PipelineTestEngine) {
 
     pooler.assert_stops_with_unanswered_request(controller, PoolerFault::HoldStatement);
     wait(
+        "the worker session to end after the proxy released the statement",
         || pooler.counts.ended_sessions.load(Ordering::Relaxed) == 1,
-        20_000,
     )
-    .expect("the worker session did not end after the proxy released the statement");
+    .unwrap();
 
     assert_eq!(
         pg_row_count(&url, &name),
@@ -2949,11 +2769,10 @@ pub fn pooler_without_a_server_does_not_lose_the_batch(engine: &dyn PipelineTest
     // connector that drops the batch does not log in again: stop the wait
     // then, and let the checks below fail.
     let counts = &test.pooler.counts;
-    wait(
-        || counts.prepares.load(Ordering::Relaxed) >= 2 || test.batch_processed(),
-        60_000,
-    )
-    .expect("timeout: the connector did not log in again and did not end the batch");
+    wait("the connector to log in again or to end the batch", || {
+        counts.prepares.load(Ordering::Relaxed) >= 2 || test.batch_processed()
+    })
+    .unwrap();
     assert!(
         counts.transactions.load(Ordering::Relaxed) >= 1,
         "the pooler never failed the start of a transaction, so this test proves nothing"
@@ -2982,8 +2801,10 @@ pub fn pooler_server_crash_does_not_lose_the_batch(engine: &dyn PipelineTestEngi
     test.pooler.set_fault(PoolerFault::ServerCrash);
     test.controller.start();
 
-    wait(|| test.batch_processed(), 180_000)
-        .expect("timeout: connector did not finish handling the input");
+    wait("the connector to finish handling the input", || {
+        test.batch_processed()
+    })
+    .unwrap();
     assert_eq!(
         test.pooler.counts.statements.load(Ordering::Relaxed),
         1,
@@ -3006,8 +2827,10 @@ pub fn fatal_server_error_does_not_lose_the_batch(engine: &dyn PipelineTestEngin
     test.pooler.set_fault(PoolerFault::SessionTimeout);
     test.controller.start();
 
-    wait(|| test.batch_processed(), 180_000)
-        .expect("timeout: connector did not finish handling the input");
+    wait("the connector to finish handling the input", || {
+        test.batch_processed()
+    })
+    .unwrap();
     assert_eq!(
         test.pooler.counts.statements.load(Ordering::Relaxed),
         1,
@@ -3024,8 +2847,10 @@ pub fn idle_worker_opens_no_transaction(engine: &dyn PipelineTestEngine) {
     let test = PoolerTest::with_threads(engine, "test_pg_pooler_idle_worker", 1, 2);
     test.controller.start();
 
-    wait(|| test.batch_processed(), 60_000)
-        .expect("timeout: the thread with no rows holds the batch");
+    wait("the thread with no rows to release the batch", || {
+        test.batch_processed()
+    })
+    .unwrap();
     assert_eq!(
         test.pooler.counts.starts.load(Ordering::Relaxed),
         1,
@@ -3044,11 +2869,11 @@ pub fn two_workers_share_one_server_connection(engine: &dyn PipelineTestEngine) 
         .set_fault(PoolerFault::OneServerConnection(slot.clone()));
     test.controller.start();
 
-    let processed = wait(|| test.batch_processed(), 30_000);
+    let processed = wait("the batch to end", || test.batch_processed());
     slot.close();
     if processed.is_err() {
         test.controller.stop().unwrap();
-        panic!("the workers did not finish the batch on one server connection in 30 seconds");
+        panic!("the workers did not finish the batch on one server connection");
     }
 
     let writers: i64 = test
@@ -3079,8 +2904,10 @@ pub fn read_only_session_does_not_lose_the_batch(engine: &dyn PipelineTestEngine
     test.pooler.set_fault(PoolerFault::ReadOnlySession);
     test.controller.start();
 
-    wait(|| test.batch_processed(), 180_000)
-        .expect("timeout: connector did not finish handling the input");
+    wait("the connector to finish handling the input", || {
+        test.batch_processed()
+    })
+    .unwrap();
 
     // The read-only session rejects each statement that it gets, so more than
     // one rejected statement means that the connector used the session again.
@@ -3107,8 +2934,10 @@ pub fn reconnect_needs_no_second_connection_slot(engine: &dyn PipelineTestEngine
     test.pooler.set_fault(PoolerFault::ReadOnlySession);
     test.controller.start();
 
-    wait(|| test.batch_processed(), 60_000)
-        .expect("timeout: the connector did not get a new connection");
+    wait("the connector to get a new connection", || {
+        test.batch_processed()
+    })
+    .unwrap();
 
     test.assert_batch_arrived("E25006");
 }
@@ -3133,8 +2962,7 @@ pub fn read_only_server_is_waited_out_by_two_threads(engine: &dyn PipelineTestEn
 }
 
 fn read_only_server_is_waited_out_with_threads(engine: &dyn PipelineTestEngine, threads: usize) {
-    /// The first attempt and 10 new attempts: one more than the limit of
-    /// before.
+    /// More attempts than 10, the limit before `max_retries`.
     const REJECTED_ATTEMPTS: usize = 11;
 
     let test = PoolerTest::with_threads(
@@ -3144,23 +2972,23 @@ fn read_only_server_is_waited_out_with_threads(engine: &dyn PipelineTestEngine, 
         threads,
     );
 
-    test.pooler
-        .set_fault(PoolerFault::ReadOnlyServer(REJECTED_ATTEMPTS));
+    test.pooler.set_fault(PoolerFault::ReadOnlyServer);
     test.controller.start();
 
-    let mut was_unhealthy = false;
-    wait(
-        || {
-            was_unhealthy |= test.unhealthy();
-            test.batch_processed()
-        },
-        180_000,
-    )
-    .expect("timeout: connector did not finish handling the input");
+    let rejected_writes = &test.pooler.counts.rejected_writes;
+    wait("the connector to try again", || {
+        rejected_writes.lock().unwrap().len() >= REJECTED_ATTEMPTS || test.batch_processed()
+    })
+    .unwrap();
     assert!(
-        was_unhealthy,
+        test.unhealthy() && !test.batch_processed(),
         "the connector did not report itself as unhealthy while it could not write"
     );
+    test.pooler.set_fault(PoolerFault::None);
+    wait("the connector to finish handling the input", || {
+        test.batch_processed()
+    })
+    .unwrap();
     assert!(
         !test.unhealthy(),
         "the connector wrote the batch, yet it still reports itself as unhealthy"
@@ -3170,8 +2998,7 @@ fn read_only_server_is_waited_out_with_threads(engine: &dyn PipelineTestEngine, 
     // one thread, the connector waits 0, 0, 1, 2 ... 8 seconds before the 10
     // new attempts. With two, the threads share the rejections, so check
     // only that the rejections were not all at once.
-    let rejected = test.pooler.counts.rejected_writes.lock().unwrap().clone();
-    assert_eq!(rejected.len(), REJECTED_ATTEMPTS);
+    let rejected = rejected_writes.lock().unwrap().clone();
     let waited = rejected[REJECTED_ATTEMPTS - 1] - rejected[0];
     let min_wait = if threads == 1 { 36 } else { 3 };
     assert!(
@@ -3193,14 +3020,15 @@ fn read_only_server_is_waited_out_with_threads(engine: &dyn PipelineTestEngine, 
 /// cause stays, for example a lock that is never released.
 #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
 pub fn prepare_failure_on_an_open_session_uses_the_attempts(engine: &dyn PipelineTestEngine) {
-    let test = PoolerTest::with_max_retries(engine, "test_pg_pooler_locked", 100, 9);
+    let test = PoolerTest::with_max_retries(engine, "test_pg_pooler_locked", 100, 3);
 
     test.pooler.set_fault(PoolerFault::LockedTable);
     test.controller.start();
 
-    // The waits between the 10 attempts add up to 36 seconds.
-    wait(|| test.batch_processed(), 120_000)
-        .expect("timeout: the connector did not give up on the batch");
+    wait("the connector to give up on the batch", || {
+        test.batch_processed()
+    })
+    .unwrap();
 
     let fatal_error = test.fatal_error();
     let batch_error = test.last_error("pg_batch_end");
@@ -3210,11 +3038,11 @@ pub fn prepare_failure_on_an_open_session_uses_the_attempts(engine: &dyn Pipelin
     // no data.
     assert_eq!(errors.len(), 1, "{errors:?}");
 
-    // The first attempt runs one statement. Each of the 9 new attempts stops
+    // The first attempt runs one statement. Each of the 3 new attempts stops
     // at the first statement that the server does not prepare.
     let counts = &test.pooler.counts;
     assert_eq!(counts.cancelled_writes.load(Ordering::Relaxed), 1);
-    assert_eq!(counts.cancelled_prepares.load(Ordering::Relaxed), 9);
+    assert_eq!(counts.cancelled_prepares.load(Ordering::Relaxed), 3);
 
     // The last attempt failed at the prepare, so the cause is the prepare
     // error, not the error of the first write.
@@ -3222,7 +3050,7 @@ pub fn prepare_failure_on_an_open_session_uses_the_attempts(engine: &dyn Pipelin
     assert_eq!(fatal_error, None);
     let batch_error = batch_error.expect("the connector must report the batch that it dropped");
     assert!(
-        batch_error.contains("after 10 attempts")
+        batch_error.contains("after 4 attempts")
             && batch_error.contains("E57014")
             && batch_error.contains("error preparing statements"),
         "the error must give the number of attempts and the cause: {batch_error}"
@@ -3236,11 +3064,10 @@ pub fn prepare_failure_on_an_open_session_uses_the_attempts(engine: &dyn Pipelin
 pub fn zero_max_retries_drops_the_batch_at_the_first_failure(engine: &dyn PipelineTestEngine) {
     let test = PoolerTest::with_max_retries(engine, "test_pg_pooler_no_retry", 100, 0);
 
-    test.pooler.set_fault(PoolerFault::ReadOnlyServer(5));
+    test.pooler.set_fault(PoolerFault::ReadOnlyServer);
     test.controller.start();
 
-    wait(|| test.batch_processed(), 10_000)
-        .expect("timeout: the connector did not drop the batch at once");
+    wait("the connector to drop the batch", || test.batch_processed()).unwrap();
 
     let fatal_error = test.fatal_error();
     let batch_error = test.last_error("pg_batch_end");
@@ -3273,11 +3100,13 @@ fn settings_rejected(
         .set_fault(PoolerFault::RejectSettings(sqlstate, message));
     test.controller.start();
 
-    let dropped = wait(|| test.batch_processed(), 20_000);
+    let dropped = wait("the connector to give up on the batch", || {
+        test.batch_processed()
+    });
     let fatal_error = test.fatal_error();
     let batch_error = test.last_error("pg_batch_end");
     let _ = test.controller.stop();
-    dropped.expect("timeout: the connector did not give up on the batch");
+    dropped.unwrap();
 
     assert_eq!(
         test.pooler.counts.rejected_settings.load(Ordering::Relaxed),
@@ -3364,14 +3193,16 @@ pub fn commit_with_no_answer_does_not_hold_the_batch(engine: &dyn PipelineTestEn
     test.controller.start();
 
     let counts = &test.pooler.counts;
-    wait(
-        || counts.unanswered_requests.load(Ordering::Relaxed) > 0,
-        60_000,
-    )
-    .expect("the proxy held no COMMIT, so this test proves nothing");
+    wait("the proxy to hold the COMMIT", || {
+        counts.unanswered_requests.load(Ordering::Relaxed) > 0
+    })
+    .unwrap();
     // A connector with no limit waits until the proxy ends the session.
-    wait(|| test.batch_processed(), 60_000)
-        .expect("timeout: the connector still waits for the answer to the COMMIT");
+    wait(
+        "the connector to give up on the answer to the COMMIT",
+        || test.batch_processed(),
+    )
+    .unwrap();
     assert!(
         counts.cancel_requests.load(Ordering::Relaxed) >= 1,
         "the connector must ask the server to cancel the call before it closes the session"
@@ -3395,8 +3226,11 @@ pub fn commit_with_no_answer_uses_a_write_attempt(engine: &dyn PipelineTestEngin
     test.pooler.set_fault(PoolerFault::UnansweredCommit);
     test.controller.start();
 
-    wait(|| test.batch_processed(), 60_000)
-        .expect("timeout: the connector still waits for the answer to the COMMIT");
+    wait(
+        "the connector to give up on the answer to the COMMIT",
+        || test.batch_processed(),
+    )
+    .unwrap();
 
     let fatal_error = test.fatal_error();
     let batch_error = test.last_error("pg_batch_end");
@@ -3437,17 +3271,14 @@ pub fn login_with_no_answer_is_tried_again(engine: &dyn PipelineTestEngine) {
 
     // The proxy holds each login. A second login shows that the connector
     // gave up on the first one.
-    wait(
-        || {
-            test.pooler
-                .counts
-                .unanswered_requests
-                .load(Ordering::Relaxed)
-                >= 2
-        },
-        60_000,
-    )
-    .expect("timeout: the connector still waits for the answer to its first login");
+    wait("the connector to give up on its first login", || {
+        test.pooler
+            .counts
+            .unanswered_requests
+            .load(Ordering::Relaxed)
+            >= 2
+    })
+    .unwrap();
     test.pooler.set_fault(PoolerFault::None);
     drop(release);
 
@@ -3483,6 +3314,7 @@ pub fn call_with_no_answer_does_not_stay_in_the_server(engine: &dyn PipelineTest
     let mut most_at_one_time = 0;
     let mut reported = None;
     wait(
+        "the connector to give up on the calls that wait for the lock",
         || {
             let waiting = monitor
                 .query(
@@ -3504,9 +3336,8 @@ pub fn call_with_no_answer_does_not_stay_in_the_server(engine: &dyn PipelineTest
             seen.len() >= CALLS
                 || test.pooler.counts.cancel_requests.load(Ordering::Relaxed) >= CALLS
         },
-        120_000,
     )
-    .expect("timeout: the connector did not give up on the calls that wait for the lock");
+    .unwrap();
 
     // Without the cancel request, each of the sessions still waits here.
     assert!(
@@ -3542,13 +3373,15 @@ pub fn commit_answered_after_the_cancel_request_is_not_written_again(
     test.controller.start();
 
     let counts = &test.pooler.counts;
+    wait("the proxy to hold the answer to the COMMIT", || {
+        counts.unanswered_requests.load(Ordering::Relaxed) > 0
+    })
+    .unwrap();
     wait(
-        || counts.unanswered_requests.load(Ordering::Relaxed) > 0,
-        60_000,
+        "the connector to give up on the answer to the COMMIT",
+        || test.batch_processed(),
     )
-    .expect("the proxy held the answer to no COMMIT, so this test proves nothing");
-    wait(|| test.batch_processed(), 60_000)
-        .expect("timeout: the connector still waits for the answer to the COMMIT");
+    .unwrap();
 
     assert_eq!(counts.cancel_requests.load(Ordering::Relaxed), 1);
     // The connector writes a batch again only through a new session.
@@ -3577,13 +3410,14 @@ pub fn call_answered_after_the_cancel_request_is_written_through_a_new_session(
     test.controller.start();
 
     let counts = &test.pooler.counts;
-    wait(
-        || counts.unanswered_requests.load(Ordering::Relaxed) > 0,
-        60_000,
-    )
-    .expect("the proxy held the answer to no call, so this test proves nothing");
-    wait(|| test.batch_processed(), 60_000)
-        .expect("timeout: the connector did not write the batch");
+    wait("the proxy to hold the answer to the call", || {
+        counts.unanswered_requests.load(Ordering::Relaxed) > 0
+    })
+    .unwrap();
+    wait("the connector to write the batch", || {
+        test.batch_processed()
+    })
+    .unwrap();
 
     assert_eq!(counts.cancel_requests.load(Ordering::Relaxed), 1);
     let sessions = counts.sessions.lock().unwrap().0;
@@ -3634,14 +3468,14 @@ pub fn call_with_no_answer_is_cancelled_over_tls(engine: &dyn PipelineTestEngine
 
     let mut reported = None;
     wait(
+        "the connector to give up on the call that waits for the lock",
         || {
             reported = pg_unhealthy_because(&controller)
                 .filter(|health| health.contains("did not answer"));
             reported.is_some()
         },
-        120_000,
     )
-    .expect("timeout: the connector did not give up on the call that waits for the lock");
+    .unwrap();
     let reported = reported.unwrap();
     // Without the answer to the cancel request, the connector closes the
     // connection, and says so.
@@ -3651,11 +3485,10 @@ pub fn call_with_no_answer_is_cancelled_over_tls(engine: &dyn PipelineTestEngine
     );
 
     lock.rollback().unwrap();
-    wait(
-        || pg_total_processed_input_records(&controller) >= RECORDS as u64,
-        180_000,
-    )
-    .expect("timeout: connector did not finish handling the input");
+    wait("the connector to finish handling the input", || {
+        pg_total_processed_input_records(&controller) >= RECORDS as u64
+    })
+    .unwrap();
     let _ = controller.stop();
     let rows: i64 = pg_connect(&url, &tls)
         .query_one(&format!("SELECT count(*) FROM {name}"), &[])
@@ -3677,7 +3510,7 @@ pub fn next_batch_writes_after_a_permanent_prepare_error(engine: &dyn PipelineTe
         .set_fault(PoolerFault::ServerCrashThenMissingTable);
     test.controller.start();
 
-    wait(|| test.batch_processed(), 60_000).expect("the first batch did not finish");
+    wait("the first batch to finish", || test.batch_processed()).unwrap();
     // The connector dropped the batch, so it no longer retries, and it is
     // healthy.  The loss is an error.
     assert_eq!(test.unhealthy_because(), None);
@@ -3720,19 +3553,7 @@ pub fn next_batch_writes_after_a_permanent_prepare_error(engine: &dyn PipelineTe
     assert_eq!(counts.statements.load(Ordering::Relaxed), 1);
 
     let second_batch = [default_record(-2), default_record(-1)];
-    let input = write_records_to_temp_file(&second_batch);
-    let config = serde_json::from_value(pg_file_input(input.path())).unwrap();
-    test.controller
-        .connect_input("second_batch", &config, None)
-        .unwrap();
-    wait(
-        || {
-            pg_total_processed_input_records(&test.controller)
-                >= (test.records + second_batch.len()) as u64
-        },
-        60_000,
-    )
-    .expect("the second batch did not finish");
+    test.write_more_rows(&second_batch);
     let _ = test.controller.stop();
 
     let mut keys: Vec<i64> = test
@@ -3767,8 +3588,10 @@ pub fn old_pooler_without_a_server_does_not_lose_the_batch(engine: &dyn Pipeline
     test.pooler.set_fault(PoolerFault::OldPoolerServerDown(1));
     test.controller.start();
 
-    wait(|| test.batch_processed(), 60_000)
-        .expect("timeout: connector did not finish handling the input");
+    wait("the connector to finish handling the input", || {
+        test.batch_processed()
+    })
+    .unwrap();
     assert_eq!(test.pooler.counts.prepares.load(Ordering::Relaxed), 1);
 
     test.assert_batch_arrived("E08P01");
@@ -3787,8 +3610,10 @@ pub fn refused_login_does_not_use_the_attempts(engine: &dyn PipelineTestEngine) 
         .set_fault(PoolerFault::ServerCrashThenLoginsRefused(1));
     test.controller.start();
 
-    wait(|| test.batch_processed(), 60_000)
-        .expect("timeout: connector did not finish handling the input");
+    wait("the connector to finish handling the input", || {
+        test.batch_processed()
+    })
+    .unwrap();
     assert_eq!(test.pooler.counts.refused_logins.load(Ordering::Relaxed), 1);
 
     test.assert_batch_arrived("too many clients");
@@ -3802,19 +3627,16 @@ fn reject_password_after_crash(test: &PoolerTest) -> crossbeam::channel::Sender<
     test.pooler
         .set_fault(PoolerFault::CrashThenRejectPassword(gate));
     test.controller.start();
-    wait(
-        || {
-            test.pooler.counts.refused_logins.load(Ordering::Relaxed) >= 3
-                && test.unhealthy_because().is_some_and(|text| {
-                    text.contains("28P01")
-                        && text.contains("Restore access for the role")
-                        && text.contains("restart the pipeline")
-                })
-                || test.batch_processed()
-        },
-        60_000,
-    )
-    .expect("no login rejection or batch result");
+    wait("a login rejection or a batch result", || {
+        test.pooler.counts.refused_logins.load(Ordering::Relaxed) >= 3
+            && test.unhealthy_because().is_some_and(|text| {
+                text.contains("28P01")
+                    && text.contains("Restore access for the role")
+                    && text.contains("restart the pipeline")
+            })
+            || test.batch_processed()
+    })
+    .unwrap();
     assert!(
         !test.batch_processed(),
         "the worker dropped the batch during login"
@@ -3828,7 +3650,10 @@ fn reject_password_after_crash(test: &PoolerTest) -> crossbeam::channel::Sender<
 fn wait_for_password_recovery(mut test: PoolerTest) {
     let release = reject_password_after_crash(&test);
     drop(release);
-    wait(|| test.batch_processed(), 60_000).expect("batch did not finish after login");
+    wait("the batch to finish after the login", || {
+        test.batch_processed()
+    })
+    .unwrap();
     let status = test.controller.status();
     let outputs = status.output_status();
     let health = outputs
@@ -3885,14 +3710,7 @@ pub fn rejected_password_uses_no_write_attempt(engine: &dyn PipelineTestEngine) 
 pub fn stop_while_password_is_rejected(engine: &dyn PipelineTestEngine) {
     let test = PoolerTest::new(engine, "test_pg_password_stop", 3000);
     let release = reject_password_after_crash(&test);
-    let (tx, stopped) = crossbeam::channel::bounded(1);
-    std::thread::spawn(move || {
-        let _ = tx.send(test.controller.stop());
-    });
-    stopped
-        .recv_timeout(Duration::from_secs(20))
-        .expect("pipeline did not stop")
-        .unwrap();
+    stop_or_panic(test.controller);
     drop(release);
 }
 
@@ -3900,16 +3718,7 @@ pub fn stop_while_password_is_rejected(engine: &dyn PipelineTestEngine) {
 /// the table.
 fn write_second_batch(test: &mut PoolerTest) {
     let rows = [default_record(10000), default_record(10001)];
-    let file = write_records_to_temp_file(&rows);
-    let config = pg_output_test_config(file.path(), &test.pooler.url, &test.table.name, 1, None);
-    test.controller
-        .connect_input("second", &config.inputs["ins"], None)
-        .unwrap();
-    wait(
-        || pg_total_processed_input_records(&test.controller) >= (test.records + rows.len()) as u64,
-        60_000,
-    )
-    .expect("second batch did not finish");
+    test.write_more_rows(&rows);
     let written: Vec<_> = records_of(test.table.query())
         .into_iter()
         .filter(|row| bigint(row) >= 10000)
@@ -3928,7 +3737,7 @@ pub fn zero_retries_recovers_after_a_dropped_batch(engine: &dyn PipelineTestEngi
     let mut test = PoolerTest::with_max_retries(engine, "test_pg_drop_then_write", 3000, 0);
     test.pooler.set_fault(PoolerFault::ServerCrash);
     test.controller.start();
-    wait(|| test.batch_processed(), 60_000).expect("first batch did not finish");
+    wait("the first batch to finish", || test.batch_processed()).unwrap();
     assert!(test.saw_error("after 1 attempt", Some("pg_batch_end")));
     assert_eq!(pg_row_count(&test.url, &test.table.name), 0);
     write_second_batch(&mut test);
@@ -3941,13 +3750,18 @@ pub fn zero_retries_recovers_after_a_dropped_batch(engine: &dyn PipelineTestEngi
 pub fn zero_retries_recovers_after_an_idle_disconnect(engine: &dyn PipelineTestEngine) {
     let mut test = PoolerTest::with_max_retries(engine, "test_pg_idle_then_write", 1, 0);
     test.controller.start();
-    wait(|| test.batch_processed(), 60_000).expect("first batch did not finish");
+    wait("the first batch to finish", || test.batch_processed()).unwrap();
     assert_eq!(pg_row_count(&test.url, &test.table.name), 1);
-    let killed = test.table.client.query_one(
-        "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = $1 AND state = 'idle'",
-        &[&test.table.name],
-    ).unwrap().get::<_, bool>(0);
-    assert!(killed, "the idle session did not end");
+    let idle_session: i32 = test
+        .table
+        .client
+        .query_one(
+            "SELECT pid FROM pg_stat_activity WHERE application_name = $1 AND state = 'idle'",
+            &[&test.table.name],
+        )
+        .unwrap()
+        .get(0);
+    terminate_backend(&mut test.table.client, idle_session);
     write_second_batch(&mut test);
     test.controller.stop().unwrap();
 }
@@ -3966,7 +3780,6 @@ fn pg_upsert0(engine: &dyn PipelineTestEngine, mode: PostgresWriteMode) {
     let table_name = unique_pg_name("test_pg_upsert");
     let url = postgres_url();
     let max_buffer_size_bytes = 1024;
-    let timeout_ms = 120_000;
 
     let data: Vec<Value> = random_records(10000);
     let mut insert_file = NamedTempFile::new().unwrap();
@@ -4080,27 +3893,7 @@ fn pg_upsert0(engine: &dyn PipelineTestEngine, mode: PostgresWriteMode) {
 
     controller.start();
 
-    wait(
-        || match mode {
-            PostgresWriteMode::Materialized => {
-                let rows = table.query();
-
-                let got = records_of(rows);
-
-                same_rows(&got, &data) || !err_receiver.is_empty()
-            }
-            PostgresWriteMode::Cdc => {
-                let rows = table.query();
-
-                let got = cdc_records_of(rows);
-
-                same_rows(&rows_only(&got), &data) && got.iter().all(|(_, op)| op == "i")
-                    || !err_receiver.is_empty()
-            }
-        },
-        timeout_ms,
-    )
-    .expect("timeout: failed to insert data into postgres");
+    wait_for_inserted_rows(&mut table, &mode, &data, &err_receiver);
 
     let run1 = start..=now_micros();
     if matches!(mode, PostgresWriteMode::Cdc) {
@@ -4112,40 +3905,23 @@ fn pg_upsert0(engine: &dyn PipelineTestEngine, mode: PostgresWriteMode) {
         .start_input_endpoint("ups")
         .expect("failed to start upsert input file connector");
 
-    wait(
-        || match mode {
-            PostgresWriteMode::Materialized => {
-                let rows = table.query();
-
-                let got = records_of(rows);
-
-                same_rows(&got, &upsert_data) || !err_receiver.is_empty()
-            }
+    wait_without_error("the updated rows", &err_receiver, || {
+        let rows = table.query();
+        match mode {
+            PostgresWriteMode::Materialized => same_rows(&records_of(rows), &upsert_data),
             PostgresWriteMode::Cdc => {
-                let rows = table.query();
-
-                let got = cdc_records_of(rows);
-
-                let deletes = got
-                    .iter()
-                    .filter(|(_, op)| op == "d")
-                    .cloned()
-                    .collect::<Vec<_>>();
-
-                let updates = got
-                    .iter()
-                    .filter(|(r, op)| r["varchar_"] == "updated" && op == "i")
-                    .cloned()
-                    .collect::<Vec<_>>();
-
+                let (deletes, inserts): (Vec<_>, Vec<_>) = cdc_records_of(rows)
+                    .into_iter()
+                    .partition(|(_, op)| op == "d");
+                let updates: Vec<_> = inserts
+                    .into_iter()
+                    .filter(|(row, op)| row["varchar_"] == "updated" && op == "i")
+                    .collect();
                 same_rows(&rows_only(&deletes), &data)
                     && same_rows(&rows_only(&updates), &upsert_data)
-                    || !err_receiver.is_empty()
             }
-        },
-        timeout_ms,
-    )
-    .expect("timeout: failed to update data into postgres");
+        }
+    });
 
     if matches!(mode, PostgresWriteMode::Cdc) {
         // The first run inserts the original rows; the second deletes them and inserts the
@@ -4269,33 +4045,23 @@ pub fn upsert(engine: &dyn PipelineTestEngine) {
 
     controller.start();
 
-    wait(
-        || {
-            let rows = table.query();
-
-            let got = records_of(rows);
-
-            same_rows(&got, &data) || !err_receiver.is_empty()
-        },
-        40_000,
-    )
-    .expect("timeout: failed to insert data into postgres");
+    wait_for_inserted_rows(
+        &mut table,
+        &PostgresWriteMode::Materialized,
+        &data,
+        &err_receiver,
+    );
 
     controller
         .start_input_endpoint("ups")
         .expect("failed to start upsert input file connector");
 
-    wait(
-        || {
-            let rows = table.query();
-
-            let got = records_of(rows);
-
-            same_rows(&got, &upsert_data) || !err_receiver.is_empty()
-        },
-        40_000,
-    )
-    .expect("timeout: failed to update data into postgres");
+    wait_for_inserted_rows(
+        &mut table,
+        &PostgresWriteMode::Materialized,
+        &upsert_data,
+        &err_receiver,
+    );
 }
 
 #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
@@ -4403,27 +4169,7 @@ fn pg_delete(engine: &dyn PipelineTestEngine, mode: PostgresWriteMode) {
 
     controller.start();
 
-    wait(
-        || match mode {
-            PostgresWriteMode::Materialized => {
-                let rows = table.query();
-
-                let got = records_of(rows);
-
-                same_rows(&got, &data) || !err_receiver.is_empty()
-            }
-            PostgresWriteMode::Cdc => {
-                let rows = table.query();
-
-                let got = cdc_records_of(rows);
-
-                same_rows(&rows_only(&got), &data) && got.iter().all(|(_, op)| op == "i")
-                    || !err_receiver.is_empty()
-            }
-        },
-        40_000,
-    )
-    .expect("timeout: failed to insert data into postgres");
+    wait_for_inserted_rows(&mut table, &mode, &data, &err_receiver);
 
     let run1 = start..=now_micros();
     if matches!(mode, PostgresWriteMode::Cdc) {
@@ -4435,34 +4181,20 @@ fn pg_delete(engine: &dyn PipelineTestEngine, mode: PostgresWriteMode) {
         .start_input_endpoint("dels")
         .expect("failed to start delete input file connector");
 
-    wait(
-        || match mode {
-            PostgresWriteMode::Materialized => {
-                let rows = table.query();
-
-                let got = records_of(rows);
-
-                got.is_empty() || !err_receiver.is_empty()
-            }
+    wait_without_error("the deleted rows", &err_receiver, || {
+        let rows = table.query();
+        match mode {
+            PostgresWriteMode::Materialized => rows.is_empty(),
             PostgresWriteMode::Cdc => {
-                let rows = table.query();
-
-                let got = cdc_records_of(rows);
-
-                let got = got
-                    .iter()
-                    .filter(|(_, op)| op != "i")
-                    .cloned()
-                    .collect::<Vec<_>>();
-
                 // Comparing through the relation parses each column, the decimals and maps too.
-                same_rows(&rows_only(&got), &data) && got.iter().all(|(_, op)| op == "d")
-                    || !err_receiver.is_empty()
+                let deletes: Vec<_> = cdc_records_of(rows)
+                    .into_iter()
+                    .filter(|(_, op)| op != "i")
+                    .collect();
+                same_rows(&rows_only(&deletes), &data) && deletes.iter().all(|(_, op)| op == "d")
             }
-        },
-        40_000,
-    )
-    .expect("timeout: failed to delete data from postgres");
+        }
+    });
 
     if matches!(mode, PostgresWriteMode::Cdc) {
         let rows = table.query();
@@ -4653,66 +4385,42 @@ fn pg_simple(engine: &dyn PipelineTestEngine, url: String, tls: Option<PostgresT
 
     controller.start();
 
-    wait(
-        ||
-            {
-                let rows = client
-                    .query(
-                        &format!("SELECT * FROM {table_name} ORDER BY id"),
-                        &[],
-                    )
-                    .unwrap();
-                let got: Vec<Value> = rows
-                    .into_iter()
-                    .map(|row| {
-                        let id: i32 = row.get(0);
-                        let b: bool = row.get(1);
-                        let i: Option<i64> = row.get(2);
-                        let s: String = row.get(3);
+    wait_without_error("the inserted rows", &err_receiver, || {
+        let rows = client
+            .query(&format!("SELECT * FROM {table_name} ORDER BY id"), &[])
+            .unwrap();
+        let got: Vec<Value> = rows
+            .into_iter()
+            .map(|row| {
+                let id: i32 = row.get(0);
+                let b: bool = row.get(1);
+                let i: Option<i64> = row.get(2);
+                let s: String = row.get(3);
 
-                        json!({ "id": id, "b": b, "i": i, "s": s })
-                    })
-                    .collect();
-
-                got == data
-            }
-            || !err_receiver.is_empty(),
-        1_000,
-    )
-    .expect("timeout: inserting records into postgres failed");
+                json!({ "id": id, "b": b, "i": i, "s": s })
+            })
+            .collect();
+        got == data
+    });
 
     controller.start_input_endpoint("ups").unwrap();
 
-    wait(
-        ||
-            {
-                client
-                    .query(&format!("SELECT * FROM {table_name}"), &[])
-                    .unwrap()
-                    .iter()
-                    .all(|r| {
-                        let s: String = r.get("s");
-                        s.as_str() == "updated"
-                    })
-            }
-            || !err_receiver.is_empty(),
-        1_000,
-    )
-    .expect("timeout");
+    wait_without_error("the updated rows", &err_receiver, || {
+        client
+            .query(&format!("SELECT s FROM {table_name}"), &[])
+            .unwrap()
+            .iter()
+            .all(|row| row.get::<_, String>("s") == "updated")
+    });
 
     controller.start_input_endpoint("del").unwrap();
 
-    wait(
-        || {
-            client
-                .query(&format!("SELECT * FROM {table_name}"), &[])
-                .unwrap()
-                .is_empty()
-                || !err_receiver.is_empty()
-        },
-        1_000,
-    )
-    .expect("timedout: failed to delete records");
+    wait_without_error("the deleted rows", &err_receiver, || {
+        client
+            .query(&format!("SELECT FROM {table_name}"), &[])
+            .unwrap()
+            .is_empty()
+    });
 
     client
         .execute(&format!("DROP TABLE {table_name}"), &[])
@@ -4834,17 +4542,10 @@ pub fn input_tls(engine: &dyn PipelineTestEngine) {
     controller.start();
 
     // Wait for the output file to contain the expected data.
-    wait(
-        || {
-            let content = std::fs::read_to_string(&output_path).unwrap_or_default();
-            let lines: Vec<&str> = content.lines().filter(|l| !l.is_empty()).collect();
-            lines.len() >= 2 || !err_receiver.is_empty()
-        },
-        10_000,
-    )
-    .expect("timeout: postgres input TLS test did not produce output");
-
-    assert!(err_receiver.is_empty(), "unexpected errors in pipeline");
+    wait_without_error("the rows of the table", &err_receiver, || {
+        let content = std::fs::read_to_string(&output_path).unwrap_or_default();
+        content.matches('\n').count() >= 2
+    });
 
     let content = std::fs::read_to_string(&output_path).unwrap();
     let rows: Vec<serde_json::Value> = content
@@ -4943,8 +4644,10 @@ pub fn input_query_error(engine: &dyn PipelineTestEngine) {
 
     controller.start();
 
-    wait(|| !err_receiver.is_empty(), 10_000)
-        .expect("timeout: postgres input query error was not reported to the controller");
+    wait("the report of the failed input query", || {
+        !err_receiver.is_empty()
+    })
+    .unwrap();
 
     let error = err_receiver.recv().unwrap();
     assert!(
@@ -4967,7 +4670,7 @@ pub fn input_query_error(engine: &dyn PipelineTestEngine) {
         tls: PostgresTlsConfig::default(),
     };
     let consumer = MockInputConsumer::new();
-    let (sender, receiver) = crossbeam::channel::bounded(1);
+    let (sender, receiver) = std::sync::mpsc::channel();
     consumer.on_error(Some(Box::new(move |fatal, error| {
         sender.send((fatal, error.to_string())).unwrap();
     })));
@@ -4977,9 +4680,7 @@ pub fn input_query_error(engine: &dyn PipelineTestEngine) {
         .unwrap();
     reader.request(InputReaderCommand::Extend);
 
-    let (fatal, error) = receiver
-        .recv_timeout(Duration::from_secs(10))
-        .expect("timeout: postgres input query error was not reported to the controller");
+    let (fatal, error) = recv("the error of the query", &receiver);
     assert!(fatal, "{error}");
     assert!(
         error.contains("error executing query"),
@@ -5000,10 +4701,9 @@ pub fn input_query_error(engine: &dyn PipelineTestEngine) {
 /// uniqueness-violation error for each of the two offending keys while leaving
 /// their records out of the table.
 ///
-/// Output buffering is sized so the whole input collapses into one output
-/// batch; this guarantees that both values of each non-unique key are encoded
-/// together (otherwise the conflict would not be observable within a single
-/// batch).
+/// The output buffer holds exactly the input, so both values of each non-unique
+/// key are in one output batch (otherwise the connector could not see the
+/// conflict).
 #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
 pub fn non_unique_keys_skipped(engine: &dyn PipelineTestEngine) {
     let table_name = unique_pg_name("test_pg_non_unique");
@@ -5058,8 +4758,8 @@ pub fn non_unique_keys_skipped(engine: &dyn PipelineTestEngine) {
                 "stream": "test_output1",
                 "index": "idx",
                 "enable_output_buffer": true,
-                "max_output_buffer_size_records": 1_000_000,
-                "max_output_buffer_time_millis": 2_000,
+                "max_output_buffer_size_records": unique.len() + 4,
+                "max_output_buffer_time_millis": 3_600_000,
                 "transport": {
                     "name": "postgres_output",
                     "config": {
@@ -5093,8 +4793,10 @@ pub fn non_unique_keys_skipped(engine: &dyn PipelineTestEngine) {
     controller.start();
 
     // Wait until exactly the ten unique records have been committed to postgres.
-    wait(|| table.query().len() == unique.len(), 60_000)
-        .expect("timeout waiting for the well-formed records to reach postgres");
+    wait("the well-formed records to reach postgres", || {
+        table.query().len() == unique.len()
+    })
+    .unwrap();
 
     controller.stop().unwrap();
 
@@ -5146,23 +4848,31 @@ pub mod cdc_privileges;
 #[cfg(feature = "with-postgres-cdc")]
 pub mod cdc_tests {
     use crate::{
-        Controller, PipelineState,
+        Controller, InputReader, PipelineState,
         integrated::postgres::{
-            cdc_input::PostgresCdcInputReader,
-            test::{pg::pg_connect, postgres_cdc_ssl_config, postgres_url, unique_pg_name},
+            cdc_input::{ETL_STOP_GRACES, PostgresCdcInputEndpoint, PostgresCdcInputReader},
+            test::{
+                pg::pg_connect, postgres_cdc_ssl_config, postgres_url, unique_pg_name,
+                wait_without_error,
+            },
         },
         test::{
             engine_test,
             pipeline::{PipelineTestEngine, TestCircuit},
-            relations, wait,
+            relations,
         },
+        transport::{InputReaderCommand, IntegratedInputEndpoint},
     };
+    use crossbeam::channel::Receiver;
     use etl::{
         config::{PgConnectionConfig, TcpKeepaliveConfig, TlsConfig},
         error::ErrorKind,
         etl_error,
         schema::TableId,
         store::{CachedStore, PostgresStore, StateStore, TableRetryPolicy, TableState},
+    };
+    use feldera_adapterlib::test::{
+        InputOptions, MockInputConsumer, default_timeout_ms, wait, wait_for_rows,
     };
     use feldera_types::{
         config::PipelineConfig,
@@ -5172,11 +4882,7 @@ pub mod cdc_tests {
     use serde_json::json;
     #[cfg(test)]
     use serial_test::serial;
-    use std::{
-        collections::BTreeMap,
-        path::Path,
-        time::{Duration, Instant},
-    };
+    use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
     use tempfile::NamedTempFile;
 
     /// The table of the temporal case: the temporal types that have Postgres values Feldera cannot
@@ -5343,77 +5049,86 @@ col_int_array   INTEGER[]
     }
 
     impl CdcTestTable {
+        /// The configuration of a connector that reads this table.
+        pub(super) fn reader_config(&self) -> serde_json::Value {
+            cdc_reader_config(&self.url, &self.publication_name, &self.qualified_name())
+        }
+
+        /// The table's name with its schema, as the connector takes it.
+        pub(super) fn qualified_name(&self) -> String {
+            format!("public.{}", self.table_name)
+        }
+
+        /// The id of the etl pipeline that reads this table. etl puts it, as a token between
+        /// `_`, into the name of each replication slot that it creates.
+        pub(super) fn pipeline_id(&self) -> u64 {
+            crate::integrated::postgres::cdc_input::pipeline_id(
+                &cdc_connector_url(&self.url),
+                &self.publication_name,
+                &self.qualified_name(),
+            )
+        }
+
         /// Drop the replication slots etl created for this pipeline.
         fn drop_replication_slots(&mut self) {
-            let source_table = format!("public.{}", self.table_name);
-            drop_pipeline_slots(
-                &mut self.client,
-                &self.url,
-                &self.publication_name,
-                &source_table,
-            );
+            let pipeline_id = self.pipeline_id();
+            drop_pipeline_slots(&mut self.client, pipeline_id);
         }
     }
 
-    /// Drop the replication slots etl created for the pipeline that reads
-    /// `source_table` from `publication`.
-    ///
-    /// etl names slots after the *pipeline ID* (e.g.
-    /// `supabase_etl_apply_<id>` and `supabase_etl_table_sync_<id>_<oid>`),
-    /// not the publication, so we reconstruct that ID exactly as the
-    /// connector does. The slot limit is small (4 by default on
-    /// `debezium/postgres`); leaking even one slot per test exhausts it
-    /// within a couple of tests, so cleanup must be reliable.
-    fn drop_pipeline_slots(
-        client: &mut postgres::Client,
+    /// The configuration of a connector that reads `source_table`. etl waits 100 ms for more
+    /// changes before it hands over a batch, and not 10 s, the default.
+    pub(super) fn cdc_reader_config(
         url: &str,
         publication: &str,
         source_table: &str,
-    ) {
-        let connector_url = cdc_connector_url(url);
-        let pipeline_id = crate::integrated::postgres::cdc_input::pipeline_id(
-            &connector_url,
-            publication,
-            source_table,
-        )
-        .to_string();
+    ) -> serde_json::Value {
+        json!({
+            "uri": cdc_connector_url(url),
+            "publication": publication,
+            "source_table": source_table,
+            "batch": { "max_fill_ms": 100 },
+        })
+    }
 
-        // The pipeline ID appears as a `_`-delimited token in every slot
-        // name etl creates, so an exact-token match avoids dropping an
-        // unrelated slot whose ID merely shares these digits.
-        let owns_slot = |name: &str| name.split('_').any(|token| token == pipeline_id);
+    /// The replication slots of the etl pipeline `pipeline_id`, each with the pid of the session
+    /// that uses it.
+    pub(super) fn pipeline_slots(
+        client: &mut postgres::Client,
+        pipeline_id: u64,
+    ) -> Vec<(String, Option<i32>)> {
+        let pipeline_id = pipeline_id.to_string();
+        client
+            .query(
+                "SELECT slot_name::text, active_pid FROM pg_replication_slots ORDER BY 1",
+                &[],
+            )
+            .unwrap_or_else(|e| panic!("querying pg_replication_slots failed: {e}"))
+            .iter()
+            .map(|row| (row.get::<_, String>(0), row.get::<_, Option<i32>>(1)))
+            .filter(|(name, _)| name.split('_').any(|token| token == pipeline_id))
+            .collect()
+    }
 
-        for _attempt in 0..20 {
-            let slots: Vec<(String, Option<i32>)> = client
-                .query(
-                    "SELECT slot_name, active_pid FROM pg_replication_slots",
-                    &[],
-                )
-                .unwrap_or_default()
-                .into_iter()
-                .map(|r| {
-                    (
-                        r.get::<_, String>("slot_name"),
-                        r.get::<_, Option<i32>>("active_pid"),
-                    )
-                })
-                .filter(|(name, _)| owns_slot(name))
-                .collect();
-
-            if slots.is_empty() {
-                return;
+    /// Drop the replication slots of the etl pipeline `pipeline_id`. The slot limit is small (4 by
+    /// default on `debezium/postgres`), so a test that leaves one takes it from the next test.
+    fn drop_pipeline_slots(client: &mut postgres::Client, pipeline_id: u64) {
+        let dropped = wait("the replication slots to be dropped", || {
+            if client.is_closed() {
+                return true;
             }
-
+            let slots = pipeline_slots(client, pipeline_id);
             for (slot, active_pid) in &slots {
                 if let Some(pid) = active_pid {
-                    let _ = client.execute(&format!("SELECT pg_terminate_backend({pid})"), &[]);
+                    let _ = client.execute("SELECT pg_terminate_backend($1)", &[pid]);
                 }
-                let _ = client.execute(&format!("SELECT pg_drop_replication_slot('{slot}')"), &[]);
+                // This fails until the session has left the slot.
+                let _ = client.execute("SELECT pg_drop_replication_slot($1)", &[slot]);
             }
-
-            // Any slots left over had a backend that has not detached yet;
-            // wait for it to clear, then retry.
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            slots.is_empty()
+        });
+        if dropped.is_err() {
+            eprintln!("cannot drop the replication slots of pipeline {pipeline_id}");
         }
     }
 
@@ -5425,8 +5140,7 @@ col_int_array   INTEGER[]
     struct InheritedChild {
         client: postgres::Client,
         table_name: String,
-        publication_name: String,
-        url: String,
+        pipeline_id: u64,
     }
 
     impl InheritedChild {
@@ -5448,8 +5162,11 @@ col_int_array   INTEGER[]
             InheritedChild {
                 client: pg_connect(&url, &None),
                 table_name: table_name.to_string(),
-                publication_name,
-                url,
+                pipeline_id: crate::integrated::postgres::cdc_input::pipeline_id(
+                    &cdc_connector_url(&url),
+                    &publication_name,
+                    &format!("public.{table_name}"),
+                ),
             }
         }
 
@@ -5462,13 +5179,7 @@ col_int_array   INTEGER[]
 
     impl Drop for InheritedChild {
         fn drop(&mut self) {
-            let source_table = format!("public.{}", self.table_name);
-            drop_pipeline_slots(
-                &mut self.client,
-                &self.url,
-                &self.publication_name,
-                &source_table,
-            );
+            drop_pipeline_slots(&mut self.client, self.pipeline_id);
             let _ = self
                 .client
                 .execute(&format!("DROP TABLE IF EXISTS {}", self.table_name), &[]);
@@ -5500,7 +5211,7 @@ col_int_array   INTEGER[]
         publication: &str,
         source_table: &str,
         output_path: &Path,
-    ) -> (Controller, crossbeam::channel::Receiver<String>) {
+    ) -> (Controller, Receiver<String>) {
         cdc_simple_test_circuit_with_tls(engine, url, publication, source_table, output_path, None)
     }
 
@@ -5511,7 +5222,7 @@ col_int_array   INTEGER[]
         source_table: &str,
         output_path: &Path,
         tls: Option<&PostgresTlsConfig>,
-    ) -> (Controller, crossbeam::channel::Receiver<String>) {
+    ) -> (Controller, Receiver<String>) {
         try_cdc_simple_test_circuit_with_tls(
             engine,
             url,
@@ -5532,17 +5243,12 @@ col_int_array   INTEGER[]
         source_table: &str,
         output_path: &Path,
         tls: Option<&PostgresTlsConfig>,
-    ) -> Result<(Controller, crossbeam::channel::Receiver<String>), crate::ControllerError> {
+    ) -> Result<(Controller, Receiver<String>), crate::ControllerError> {
         if tls.is_some() {
             crate::ensure_default_crypto_provider();
         }
 
-        let url = cdc_connector_url(url);
-        let mut postgres_cdc_config = json!({
-            "uri": url,
-            "publication": publication,
-            "source_table": source_table,
-        });
+        let mut postgres_cdc_config = cdc_reader_config(url, publication, source_table);
         if let Some(tls) = tls {
             let tls_json = serde_json::to_value(tls).unwrap();
             postgres_cdc_config
@@ -5562,7 +5268,17 @@ col_int_array   INTEGER[]
         engine: &dyn PipelineTestEngine,
         postgres_cdc_config: serde_json::Value,
         output_path: &Path,
-    ) -> Result<(Controller, crossbeam::channel::Receiver<String>), crate::ControllerError> {
+    ) -> Result<(Controller, Receiver<String>), crate::ControllerError> {
+        build_cdc_test_circuit(engine, cdc_relation(), postgres_cdc_config, output_path)
+    }
+
+    /// Like [`build_simple_cdc_test_circuit`], for an input table with the schema `relation`.
+    fn build_cdc_test_circuit(
+        engine: &dyn PipelineTestEngine,
+        relation: Relation,
+        postgres_cdc_config: serde_json::Value,
+        output_path: &Path,
+    ) -> Result<(Controller, Receiver<String>), crate::ControllerError> {
         let config = serde_json::from_value(json!({
             "name": "cdc_test",
             "workers": 1,
@@ -5598,7 +5314,7 @@ col_int_array   INTEGER[]
 
         let (err_sender, err_receiver) = crossbeam::channel::unbounded();
         let controller = engine.controller(
-            &TestCircuit::identity(cdc_relation()),
+            &TestCircuit::identity(relation),
             &config,
             Box::new(move |e, _| {
                 let msg = format!("cdc_test: error: {e}");
@@ -5655,67 +5371,6 @@ col_int_array   INTEGER[]
         )
     }
 
-    fn cdc_all_types_test_circuit(
-        engine: &dyn PipelineTestEngine,
-        url: &str,
-        publication: &str,
-        source_table: &str,
-        output_path: &Path,
-    ) -> (Controller, crossbeam::channel::Receiver<String>) {
-        let url = cdc_connector_url(url);
-        let config = serde_json::from_value(json!({
-            "name": "cdc_all_types_test",
-            "workers": 1,
-            "inputs": {
-                "cdc_in": {
-                    "stream": "test_input1",
-                    "transport": {
-                        "name": "postgres_cdc_input",
-                        "config": {
-                            "uri": url,
-                            "publication": publication,
-                            "source_table": source_table,
-                        },
-                    },
-                },
-            },
-            "outputs": {
-                "test_output1": {
-                    "stream": "test_output1",
-                    "transport": {
-                        "name": "file_output",
-                        "config": {
-                            "path": output_path,
-                        }
-                    },
-                    "format": {
-                        "name": "json",
-                        "config": {
-                            "update_format": "insert_delete",
-                            "array": false,
-                        }
-                    }
-                }
-            }
-        }))
-        .unwrap();
-
-        let (err_sender, err_receiver) = crossbeam::channel::unbounded();
-        let controller = engine
-            .controller(
-                &TestCircuit::identity(cdc_all_types_relation()),
-                &config,
-                Box::new(move |e, _| {
-                    let msg = format!("cdc_all_types_test: error: {e}");
-                    println!("{msg}");
-                    let _ = err_sender.send(msg);
-                }),
-            )
-            .unwrap();
-
-        (controller, err_receiver)
-    }
-
     /// Like `cdc_simple_test_circuit` but with fault tolerance enabled,
     /// file storage at `storage_dir`, and a 3600-second checkpoint interval so
     /// that no automatic checkpoint fires during the test.  With fault
@@ -5728,7 +5383,7 @@ col_int_array   INTEGER[]
         source_table: &str,
         storage_dir: &Path,
         output_path: &Path,
-    ) -> (Controller, crossbeam::channel::Receiver<String>) {
+    ) -> (Controller, Receiver<String>) {
         cdc_ft_test_circuit_for(
             engine,
             url,
@@ -5741,27 +5396,40 @@ col_int_array   INTEGER[]
         )
     }
 
-    /// How a fault-tolerant test circuit runs: how many workers it has, and
-    /// how many records its reader takes per step, which a test that needs a
-    /// write to reach the circuit over several steps sets to one.
+    /// How a fault-tolerant test circuit runs.
     #[derive(Clone, Copy)]
     pub(super) struct CircuitShape {
         pub workers: usize,
-        pub max_batch_size: Option<u64>,
+        /// The time between automatic checkpoints: an hour, so that only the test takes them, or
+        /// a second. etl hands over a streamed write only when a checkpoint holds the write
+        /// before it, so a run that must deliver several writes needs checkpoints.
+        pub checkpoint_interval_secs: u64,
+        /// The circuit takes a step only when the test requests one, and one buffer of the
+        /// connector in each. etl hands over writes of 16 MiB, which are at least 8 buffers.
+        pub is_stepped_by_test: bool,
+    }
+
+    impl CircuitShape {
+        /// The same shape with a checkpoint each second.
+        pub(super) fn with_checkpoints(self) -> Self {
+            Self {
+                checkpoint_interval_secs: 1,
+                ..self
+            }
+        }
     }
 
     impl Default for CircuitShape {
         fn default() -> Self {
             Self {
                 workers: 1,
-                max_batch_size: None,
+                checkpoint_interval_secs: 3600,
+                is_stepped_by_test: false,
             }
         }
     }
 
-    /// Fault-tolerant CDC circuit for record type `T` with `schema`, in the
-    /// given `shape`. Checkpoints only when the test asks for one (interval
-    /// set to one hour).
+    /// Fault-tolerant CDC circuit for a table with the schema `relation`, in the given `shape`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn cdc_ft_test_circuit_for(
         engine: &dyn PipelineTestEngine,
@@ -5772,25 +5440,22 @@ col_int_array   INTEGER[]
         output_path: &Path,
         relation: &Relation,
         shape: CircuitShape,
-    ) -> (Controller, crossbeam::channel::Receiver<String>) {
-        let url = cdc_connector_url(url);
-        let config: PipelineConfig = serde_json::from_value(json!({
+    ) -> (Controller, Receiver<String>) {
+        let mut config = json!({
             "name": "cdc_ft_test",
             "workers": shape.workers,
             "storage_config": { "path": storage_dir },
             "storage": true,
-            "fault_tolerance": { "model": "at_least_once", "checkpoint_interval_secs": 3600 },
+            "fault_tolerance": {
+                "model": "at_least_once",
+                "checkpoint_interval_secs": shape.checkpoint_interval_secs,
+            },
             "inputs": {
                 "cdc_in": {
                     "stream": "test_input1",
-                    "max_batch_size": shape.max_batch_size,
                     "transport": {
                         "name": "postgres_cdc_input",
-                        "config": {
-                            "uri": url,
-                            "publication": publication,
-                            "source_table": source_table,
-                        },
+                        "config": cdc_reader_config(url, publication, source_table),
                     },
                 },
             },
@@ -5807,8 +5472,16 @@ col_int_array   INTEGER[]
                     },
                 },
             },
-        }))
-        .unwrap();
+        });
+        if shape.is_stepped_by_test {
+            config["min_batch_size_records"] = json!(1_000_000_000);
+            config["max_buffering_delay_usecs"] = json!(3_600_000_000u64);
+            let input = &mut config["inputs"]["cdc_in"];
+            input["max_batch_size"] = json!(1);
+            input["transport"]["config"]["batch"] =
+                json!({ "max_fill_ms": 3_600_000, "max_size": "16Mi" });
+        }
+        let config: PipelineConfig = serde_json::from_value(config).unwrap();
 
         let (err_sender, err_receiver) = crossbeam::channel::unbounded();
         let controller = engine
@@ -5839,79 +5512,36 @@ col_int_array   INTEGER[]
     /// again. `sync_done` is the durable catchup handoff; `ready` follows only
     /// once a later streamed write advances etl's replication checkpoint past
     /// the handoff, so a table nobody writes to stays in `sync_done`.
-    pub(super) const ETL_SYNC_COMPLETED_STATES: [&str; 2] = ["sync_done", "ready"];
+    const ETL_SYNC_COMPLETED_STATES: [&str; 2] = ["sync_done", "ready"];
 
-    /// Wait until etl has completed the initial sync of a table of this
+    /// Wait until etl has completed the initial sync of the table of this
     /// connector's pipeline, which is when a stop no longer makes the next
-    /// start read the table again. The publications these callers use hold
-    /// one table, the source table.
+    /// start read the table again, and when a change that the test commits
+    /// reaches the connector after every row of the copy.
     pub(super) fn wait_for_etl_sync_completed(table: &mut CdcTestTable) {
-        wait(
-            || {
-                etl_table_states(table)
-                    .iter()
-                    .any(|s| ETL_SYNC_COMPLETED_STATES.contains(&s.as_str()))
-            },
-            60_000,
-        )
-        .unwrap_or_else(|_| {
-            panic!(
-                "timeout waiting for etl to complete the table sync (one of \
-             {ETL_SYNC_COMPLETED_STATES:?}); current states: {:?}",
-                etl_table_states(table)
-            )
-        });
+        wait_for_etl_sync_completed_on(table, 1);
     }
 
-    /// Block until part of the initial copy of `table` has reached the
-    /// circuit, and report how much of it has if etl is still copying.
-    ///
-    /// `copied_so_far` returns the number of copied records the circuit has
-    /// taken from the connector; `row_count` is the size of the table.
-    ///
-    /// etl writes `init` for every published table at pipeline startup, before
-    /// any table-sync worker runs, so `init` says nothing about a running
-    /// copy. It writes `data_sync` immediately before it creates the copy
-    /// slot, so a `data_sync` state that has already delivered records places
-    /// the caller inside the copy, with the copy slot created.
-    ///
-    /// Returns `None` when the copy outran the measurement: etl had left
-    /// `data_sync`, or every row was already in the circuit. How fast the copy
-    /// runs is a property of the runner, not of the connector, so the caller
-    /// retries with a larger table instead of failing.
-    pub(super) fn wait_for_etl_copy_in_progress(
-        table: &mut CdcTestTable,
-        copied_so_far: impl Fn() -> u64,
-        row_count: u64,
-        what: &str,
-    ) -> Option<u64> {
-        // Stop on any state past `init`, so a copy that etl ran to completion
-        // between two polls reports `None` instead of waiting out the timeout.
+    /// Wait until etl has completed the sync of every table of `table`'s
+    /// publication, `tables` of them.
+    pub(super) fn wait_for_etl_sync_completed_on(table: &mut CdcTestTable, tables: usize) {
+        let mut states = Vec::new();
         wait(
-            || etl_table_states(table).iter().any(|s| s != "init"),
-            60_000,
+            &format!("etl to complete the sync of {tables} tables"),
+            || {
+                states = etl_table_states(table);
+                is_sync_completed(&states, tables)
+            },
         )
-        .unwrap_or_else(|_| {
-            panic!(
-                "timeout waiting for etl to start the copy for {what}; etl states: {:?}",
-                etl_table_states(table)
-            )
-        });
-        let started = std::time::Instant::now();
-        wait(|| copied_so_far() > 0, 60_000)
-            .unwrap_or_else(|_| panic!("timeout waiting for the first copied rows of {what}"));
-        // Measure before re-reading the state, so the state decides whether
-        // the measurement describes a copy that was still running.
-        let copied = copied_so_far();
-        let states = etl_table_states(table);
-        // The margin the callers' row counts rest on is visible only here.
-        println!(
-            "{what}: {copied} copied records in the circuit {:?} after etl entered the copy, \
-         etl states: {states:?}",
-            started.elapsed()
-        );
-        let mid_copy = states.iter().any(|s| s == "data_sync") && copied < row_count;
-        mid_copy.then_some(copied)
+        .unwrap_or_else(|timeout| panic!("{timeout}; states: {states:?}"));
+    }
+
+    /// Whether `states` shows that etl has completed the sync of `tables` tables.
+    pub(super) fn is_sync_completed(states: &[String], tables: usize) -> bool {
+        states.len() == tables
+            && states
+                .iter()
+                .all(|state| ETL_SYNC_COMPLETED_STATES.contains(&state.as_str()))
     }
 
     /// Wait until every replication slot of `table`'s connector is inactive,
@@ -5919,31 +5549,13 @@ col_int_array   INTEGER[]
     /// here is a timing race: the walsender releases the slot some time after
     /// the controller has stopped.
     pub(super) fn wait_for_slots_released(table: &mut CdcTestTable) {
-        let pipeline_id = crate::integrated::postgres::cdc_input::pipeline_id(
-            &cdc_connector_url(&table.url),
-            &table.publication_name,
-            &format!("public.{}", table.table_name),
-        )
-        .to_string();
-        let active_slots = |table: &mut CdcTestTable| -> Vec<String> {
-            table
-                .client
-                .query(
-                    "SELECT slot_name::text FROM pg_replication_slots WHERE active",
-                    &[],
-                )
-                .unwrap_or_else(|e| panic!("querying pg_replication_slots failed: {e}"))
-                .iter()
-                .map(|r| r.get::<_, String>(0))
-                .filter(|name| name.split('_').any(|token| token == pipeline_id))
-                .collect()
-        };
-        wait(|| active_slots(table).is_empty(), 60_000).unwrap_or_else(|_| {
-            panic!(
-                "timeout: replication slots still active after stop: {:?}",
-                active_slots(table)
-            )
-        });
+        let pipeline_id = table.pipeline_id();
+        let mut slots = Vec::new();
+        wait("the replication slots to be released", || {
+            slots = pipeline_slots(&mut table.client, pipeline_id);
+            slots.iter().all(|(_, active_pid)| active_pid.is_none())
+        })
+        .unwrap_or_else(|timeout| panic!("{timeout}; slots: {slots:?}"));
     }
 
     /// Current `state` of every table etl tracks for this connector's pipeline.
@@ -5952,11 +5564,7 @@ col_int_array   INTEGER[]
     /// A failed query panics rather than reading as "no tables", which would let
     /// the `errored`-state assertions pass vacuously.
     pub(super) fn etl_table_states(table: &mut CdcTestTable) -> Vec<String> {
-        let pipeline_id = crate::integrated::postgres::cdc_input::pipeline_id(
-            &cdc_connector_url(&table.url),
-            &table.publication_name,
-            &format!("public.{}", table.table_name),
-        ) as i64;
+        let pipeline_id = table.pipeline_id() as i64;
         table
             .client
             .query(
@@ -5969,10 +5577,11 @@ col_int_array   INTEGER[]
             .collect()
     }
 
-    /// Helper: read output file lines as JSON values.
+    /// Helper: read the complete lines of the output file as JSON values.
     pub(super) fn read_output_json(path: &Path) -> Vec<serde_json::Value> {
         let content = std::fs::read_to_string(path).unwrap_or_default();
-        content
+        let end = content.rfind('\n').unwrap_or(0);
+        content[..end]
             .lines()
             .filter(|l| !l.is_empty())
             .map(|l| serde_json::from_str(l).unwrap())
@@ -5996,6 +5605,15 @@ col_int_array   INTEGER[]
                 .and_then(|v| v.as_i64())
                 == Some(id)
         })
+    }
+
+    /// Waits until the output file at `output` holds an insert of row `id`, and checks that the
+    /// connector sent no error to `errors`.
+    #[track_caller]
+    fn wait_for_insert(output: &Path, id: i64, errors: &Receiver<String>) {
+        wait_without_error(&format!("row {id}"), errors, || {
+            has_insert_id(&read_output_json(output), id)
+        });
     }
 
     /// The `id` of every "insert" entry in the output, in ascending order.
@@ -6041,33 +5659,17 @@ col_int_array   INTEGER[]
         controller.start();
 
         // Wait for the snapshot data to appear in the output.
-        wait(
-            || {
-                let rows = read_output_json(&output_path);
-                count_inserts(&rows) >= 2 || !err_receiver.is_empty()
-            },
-            60_000,
-        )
-        .expect("timeout: CDC basic insert test did not receive snapshot rows");
-
-        assert!(err_receiver.is_empty(), "unexpected errors in CDC pipeline");
+        wait_without_error("the copied rows", &err_receiver, || {
+            count_inserts(&read_output_json(&output_path)) >= 2
+        });
 
         // Now insert more rows while the pipeline is running (tests replication).
         table.execute(&format!(
             "INSERT INTO {table_name} VALUES (3, true, 100, 'streaming')"
         ));
-
-        wait(
-            || {
-                let rows = read_output_json(&output_path);
-                count_inserts(&rows) >= 3 || !err_receiver.is_empty()
-            },
-            60_000,
-        )
-        .expect("timeout: CDC basic insert test did not receive streamed row");
+        wait_for_insert(&output_path, 3, &err_receiver);
 
         let rows = read_output_json(&output_path);
-        assert!(count_inserts(&rows) >= 3);
 
         // Verify the content of the rows
         let inserts: Vec<&serde_json::Value> =
@@ -6119,30 +5721,20 @@ col_int_array   INTEGER[]
         let output_file = NamedTempFile::new().unwrap();
         let output_path = output_file.path().to_owned();
 
-        let (controller, err_receiver) = cdc_all_types_test_circuit(
+        let (controller, err_receiver) = build_cdc_test_circuit(
             engine,
-            &url,
-            &publication,
-            &format!("public.{table_name}"),
+            cdc_all_types_relation(),
+            table.reader_config(),
             &output_path,
-        );
+        )
+        .unwrap();
 
         controller.start();
 
         // Wait for both rows to appear.
-        wait(
-            || {
-                let rows = read_output_json(&output_path);
-                count_inserts(&rows) >= 2 || !err_receiver.is_empty()
-            },
-            60_000,
-        )
-        .expect("timeout: CDC all-types test did not receive rows");
-
-        assert!(
-            err_receiver.is_empty(),
-            "unexpected errors in CDC all-types pipeline"
-        );
+        wait_without_error("the copied rows", &err_receiver, || {
+            count_inserts(&read_output_json(&output_path)) >= 2
+        });
 
         let rows = read_output_json(&output_path);
         let inserts: Vec<&serde_json::Value> =
@@ -6256,8 +5848,8 @@ col_int_array   INTEGER[]
 
         controller.start();
 
-        // Give the pipeline a moment to start and establish the replication connection.
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        // A row that the copy of the table holds does not come through the change stream.
+        wait_for_etl_sync_completed(&mut table);
 
         // Phase 1: Insert rows.
         table.execute(&format!(
@@ -6267,14 +5859,8 @@ col_int_array   INTEGER[]
             "INSERT INTO {table_name} VALUES (2, false, 20, 'beta')"
         ));
 
-        wait(
-            || {
-                let rows = read_output_json(&output_path);
-                count_inserts(&rows) >= 2 || !err_receiver.is_empty()
-            },
-            60_000,
-        )
-        .expect("timeout: CDC update/delete test did not receive initial inserts");
+        wait_for_insert(&output_path, 1, &err_receiver);
+        wait_for_insert(&output_path, 2, &err_receiver);
 
         // Phase 2: Update a row.
         table.execute(&format!(
@@ -6283,36 +5869,19 @@ col_int_array   INTEGER[]
 
         // An UPDATE with REPLICA IDENTITY FULL should produce a delete of the old
         // row and an insert of the new row in Feldera's insert/delete model.
-        wait(
-            || {
-                let rows = read_output_json(&output_path);
-                // We should see at least one delete (the old row) and one more insert
-                // (the new row) beyond the initial 2 inserts.
-                let ins = count_inserts(&rows);
-                let dels = count_deletes(&rows);
-                (ins >= 3 && dels >= 1) || !err_receiver.is_empty()
-            },
-            60_000,
-        )
-        .expect("timeout: CDC update/delete test did not receive update events");
+        wait_without_error("the update", &err_receiver, || {
+            // We should see at least one delete (the old row) and one more insert
+            // (the new row) beyond the initial 2 inserts.
+            let rows = read_output_json(&output_path);
+            count_inserts(&rows) >= 3 && count_deletes(&rows) >= 1
+        });
 
         // Phase 3: Delete a row.
         table.execute(&format!("DELETE FROM {table_name} WHERE id = 2"));
 
-        wait(
-            || {
-                let rows = read_output_json(&output_path);
-                let dels = count_deletes(&rows);
-                dels >= 2 || !err_receiver.is_empty()
-            },
-            60_000,
-        )
-        .expect("timeout: CDC update/delete test did not receive delete event");
-
-        assert!(
-            err_receiver.is_empty(),
-            "unexpected errors in CDC update/delete pipeline"
-        );
+        wait_without_error("the delete", &err_receiver, || {
+            count_deletes(&read_output_json(&output_path)) >= 2
+        });
 
         let rows = read_output_json(&output_path);
 
@@ -6359,16 +5928,8 @@ col_int_array   INTEGER[]
         let output_file = NamedTempFile::new().unwrap();
         let output_path = output_file.path().to_owned();
 
-        // By default, the connector can hold a change for 10 s to fill a batch. The check below
-        // waits only 2 s for a row that the pause did not stop, so use a much shorter time.
-        let connector_config = json!({
-            "uri": cdc_connector_url(&url),
-            "publication": publication,
-            "source_table": format!("public.{table_name}"),
-            "batch": { "max_fill_ms": 100 },
-        });
         let (controller, err_receiver) =
-            build_simple_cdc_test_circuit(engine, connector_config, &output_path).unwrap();
+            build_simple_cdc_test_circuit(engine, table.reader_config(), &output_path).unwrap();
 
         controller.start();
 
@@ -6376,32 +5937,14 @@ col_int_array   INTEGER[]
             "INSERT INTO {table_name} VALUES (1, true, 10, 'before_pause')"
         ));
 
-        wait(
-            || has_insert_id(&read_output_json(&output_path), 1) || !err_receiver.is_empty(),
-            60_000,
-        )
-        .expect("timeout: CDC pause/unpause test did not receive initial row");
-        assert!(
-            err_receiver.is_empty(),
-            "unexpected error before pause: {:?}",
-            err_receiver.try_recv()
-        );
+        wait_for_insert(&output_path, 1, &err_receiver);
 
         // The first row can come from the initial copy. Wait for one more, so that the connector
         // streams changes before the pause.
         table.execute(&format!(
             "INSERT INTO {table_name} VALUES (2, true, 20, 'streamed')"
         ));
-        wait(
-            || has_insert_id(&read_output_json(&output_path), 2) || !err_receiver.is_empty(),
-            60_000,
-        )
-        .expect("timeout: CDC pause/unpause test did not receive the streamed row");
-        assert!(
-            err_receiver.is_empty(),
-            "unexpected error while streaming: {:?}",
-            err_receiver.try_recv()
-        );
+        wait_for_insert(&output_path, 2, &err_receiver);
 
         // `is_input_endpoint_paused` is true as soon as the pause is requested, while the worker
         // can still accept rows. Wait until the pause reaches the worker.
@@ -6412,46 +5955,39 @@ col_int_array   INTEGER[]
             .as_any()
             .downcast::<PostgresCdcInputReader>()
             .unwrap();
-        wait(|| reader.state() == PipelineState::Paused, 10_000)
-            .expect("timeout: the pause did not reach the CDC connector");
+        wait("the pause to reach the CDC connector", || {
+            reader.state() == PipelineState::Paused
+        })
+        .unwrap();
+        let writes_held = reader.writes_held();
 
         table.execute(&format!(
             "INSERT INTO {table_name} VALUES (3, false, 30, 'while_paused')"
         ));
 
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        // A write that the pause does not hold reaches the output with the step after it.
+        wait_without_error("the write that the pause holds", &err_receiver, || {
+            reader.writes_held() > writes_held || has_insert_id(&read_output_json(&output_path), 3)
+        });
+        let metrics = &controller.status().global_metrics;
+        let steps = metrics.total_completed_steps();
+        controller.request_step();
+        wait("a step", || metrics.total_completed_steps() > steps).unwrap();
         let rows = read_output_json(&output_path);
         assert!(
             !has_insert_id(&rows, 3),
             "paused CDC input delivered row id=3 before unpause: {rows:?}"
         );
-        assert!(
-            err_receiver.is_empty(),
-            "unexpected error while paused: {:?}",
-            err_receiver.try_recv()
-        );
 
         controller.start_input_endpoint("cdc_in").unwrap();
-        wait(
-            || {
-                !controller
-                    .is_input_endpoint_paused("cdc_in")
-                    .unwrap_or(true)
-            },
-            10_000,
-        )
-        .expect("timeout: CDC input endpoint did not report unpaused");
+        wait("the endpoint to report itself unpaused", || {
+            !controller
+                .is_input_endpoint_paused("cdc_in")
+                .unwrap_or(true)
+        })
+        .unwrap();
 
-        wait(
-            || has_insert_id(&read_output_json(&output_path), 3) || !err_receiver.is_empty(),
-            60_000,
-        )
-        .expect("timeout: CDC pause/unpause test did not receive row after unpause");
-        assert!(
-            err_receiver.is_empty(),
-            "unexpected error after unpause: {:?}",
-            err_receiver.try_recv()
-        );
+        wait_for_insert(&output_path, 3, &err_receiver);
 
         controller.stop().unwrap();
     }
@@ -6482,26 +6018,13 @@ col_int_array   INTEGER[]
         );
 
         controller.start();
-
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        wait_for_etl_sync_completed(&mut table);
 
         table.execute(&format!(
             "INSERT INTO {table_name} VALUES (1, true, 100, 'streaming')"
         ));
 
-        wait(
-            || {
-                let rows = read_output_json(&output_path);
-                count_inserts(&rows) >= 1 || !err_receiver.is_empty()
-            },
-            60_000,
-        )
-        .expect("timeout: CDC TLS basic insert test did not receive streamed row");
-
-        assert!(
-            err_receiver.is_empty(),
-            "unexpected errors in CDC TLS pipeline"
-        );
+        wait_for_insert(&output_path, 1, &err_receiver);
 
         let rows = read_output_json(&output_path);
         let inserts: Vec<&serde_json::Value> =
@@ -6546,33 +6069,17 @@ col_int_array   INTEGER[]
         table.execute(&format!(
             "INSERT INTO {table_name} VALUES (1, true, 10, 'alpha')"
         ));
-        wait(
-            || has_insert_id(&read_output_json(&output_path), 1) || !err_receiver.is_empty(),
-            60_000,
-        )
-        .expect("timeout: did not receive the initial insert");
-        assert!(
-            err_receiver.is_empty(),
-            "unexpected error before the schema change: {:?}",
-            err_receiver.try_recv()
-        );
+        wait_for_insert(&output_path, 1, &err_receiver);
 
+        // etl fails if it ends the table sync between a schema change and the next row.
+        wait_for_etl_sync_completed(&mut table);
         table.execute(&format!("ALTER TABLE {table_name} ADD COLUMN extra TEXT"));
         table.execute(&format!(
             "INSERT INTO {table_name} (id, b, i, s, extra) \
          VALUES (2, false, 20, 'with_extra', 'ignored')"
         ));
 
-        wait(
-            || has_insert_id(&read_output_json(&output_path), 2) || !err_receiver.is_empty(),
-            60_000,
-        )
-        .expect("timeout: did not receive row after adding an extra source column");
-        assert!(
-            err_receiver.is_empty(),
-            "unexpected error after add-column schema change: {:?}",
-            err_receiver.try_recv()
-        );
+        wait_for_insert(&output_path, 2, &err_receiver);
 
         table.execute(&format!("ALTER TABLE {table_name} DROP COLUMN i"));
         table.execute(&format!(
@@ -6580,29 +6087,71 @@ col_int_array   INTEGER[]
          VALUES (3, true, 'without_nullable_i', 'ignored')"
         ));
 
-        wait(
-            || has_insert_id(&read_output_json(&output_path), 3) || !err_receiver.is_empty(),
-            60_000,
-        )
-        .expect("timeout: did not receive row after dropping nullable source column");
-        assert!(
-            err_receiver.is_empty(),
-            "unexpected error after dropping nullable column: {:?}",
-            err_receiver.try_recv()
-        );
-
-        let rows = read_output_json(&output_path);
-        assert!(has_insert_id(&rows, 1), "missing pre-schema-change row");
-        assert!(
-            has_insert_id(&rows, 2),
-            "missing row after add-column change"
-        );
-        assert!(
-            has_insert_id(&rows, 3),
-            "missing row after drop-column change"
-        );
+        wait_for_insert(&output_path, 3, &err_receiver);
 
         controller.stop().unwrap();
+    }
+
+    /// A schema change during the initial copy does not stop the connector,
+    /// although the copy ends before the next row arrives.
+    #[engine_test(
+        serial,
+        ignore = "the connector stops, see https://github.com/feldera/feldera/issues/8682",
+        services(Postgres)
+    )]
+    pub fn schema_change_during_the_initial_copy(engine: &dyn PipelineTestEngine) {
+        let url = postgres_url();
+        let table_name = unique_pg_name("cdc_test_schema_in_copy");
+        let publication = unique_pg_name("cdc_pub_schema_in_copy");
+        let mut table = CdcTestTable::new_simple(&table_name, &publication, &url);
+        table.execute(&format!(
+            "INSERT INTO {table_name} VALUES (1, true, 10, 'copied')"
+        ));
+
+        let consumer = MockInputConsumer::new();
+        consumer.on_error(Some(Box::new(|_, _| ())));
+        let endpoint = PostgresCdcInputEndpoint::new(
+            "cdc_in",
+            &serde_json::from_value(table.reader_config()).unwrap(),
+            Box::new(consumer.clone()),
+        )
+        .unwrap();
+        let collection = engine
+            .input_collection(&cdc_relation(), &InputOptions::default())
+            .unwrap();
+        let reader: Arc<dyn InputReader> = Box::new(endpoint)
+            .open(&collection.input_handle(), None)
+            .unwrap()
+            .into();
+        let cdc_reader = reader
+            .clone()
+            .as_any()
+            .downcast::<PostgresCdcInputReader>()
+            .unwrap();
+        let flush = || {
+            reader.request(InputReaderCommand::Queue {
+                checkpoint_requested: false,
+            })
+        };
+        reader.request(InputReaderCommand::Extend);
+
+        // The copy ends once the connector has flushed its row, so the change comes before that.
+        wait("the copied row", || cdc_reader.copied_buffers() > 0).unwrap();
+        table.execute(&format!("ALTER TABLE {table_name} ADD COLUMN extra TEXT"));
+        wait_until_etl_has_read_the_changes(&mut table);
+        wait_for_rows(&*collection, 1, flush);
+        wait("the end of the copy", || {
+            consumer.state().endpoint_error.is_some()
+                || is_sync_completed(&etl_table_states(&mut table), 1)
+        })
+        .unwrap();
+        assert_eq!(consumer.get_error(), None, "the connector stopped");
+
+        table.execute(&format!(
+            "INSERT INTO {table_name} (id, b, i, s, extra) \
+             VALUES (2, false, 20, 'streamed', 'ignored')"
+        ));
+        wait_for_rows(&*collection, 2, flush);
     }
 
     /// An unqualified `source_table` means `public`, so a pipeline that named
@@ -6668,24 +6217,18 @@ col_int_array   INTEGER[]
         table.execute(&format!(
             "INSERT INTO {table_name} VALUES (1, true, 10, 'alpha')"
         ));
-        wait(
-            || has_insert_id(&read_output_json(&output_path), 1) || !err_receiver.is_empty(),
-            60_000,
-        )
-        .expect("timeout: did not receive the initial insert");
-        assert!(
-            err_receiver.is_empty(),
-            "unexpected error before dropping primary key column: {:?}",
-            err_receiver.try_recv()
-        );
+        wait_for_insert(&output_path, 1, &err_receiver);
 
+        wait_for_etl_sync_completed(&mut table);
         table.execute(&format!("ALTER TABLE {table_name} DROP COLUMN id CASCADE"));
         table.execute(&format!(
             "INSERT INTO {table_name} (b, i, s) VALUES (false, 20, 'missing_id')"
         ));
 
-        wait(|| !err_receiver.is_empty(), 60_000)
-            .expect("timeout: dropped primary-key column was not reported as an error");
+        wait("the report of the dropped primary-key column", || {
+            !err_receiver.is_empty()
+        })
+        .unwrap();
 
         let err = err_receiver.try_recv().unwrap_or_default();
         assert!(
@@ -6699,86 +6242,88 @@ col_int_array   INTEGER[]
         let _ = controller.stop();
     }
 
-    /// Stop the pipeline right after a row streamed in behind the initial
-    /// copy, and check that the replication slots are released at once.
+    /// A stop while etl buffers a streamed row releases the replication slots,
+    /// although the batch would fill for another hour and the connector gives
+    /// etl more time to stop than the test waits.
     ///
-    /// etl buffers streamed rows for up to its batch fill time before it hands
-    /// them over. Until etl discarded such a buffer at shutdown, the worker
-    /// holding it waited the fill time out with its slot active, and under CI
-    /// load the wait grew past the release timeout (#7170, #7201). Whether a
-    /// stop lands on a buffered row is a matter of timing, so the test stops
-    /// several pipelines. Every release must stay within the connector's
-    /// bound, and no stop may reach the grace that closes etl's connections
-    /// by force: that fallback releases the slots too, but late, and a
-    /// release is prompt only when etl stopped on its own.
+    /// etl's table sync worker or its apply worker holds the row, by how far
+    /// etl is with the copy, so the test stops several pipelines: some while
+    /// etl hands the table over between its workers, and some after that.
     #[engine_test(serial, services(Postgres))]
     pub fn stop_with_buffered_rows_releases_slots_promptly(engine: &dyn PipelineTestEngine) {
-        use crate::integrated::postgres::cdc_input::{
-            ETL_STOP_GRACE, RUNTIME_SHUTDOWN_TIMEOUT, STOPPED_PAST_GRACE, WATCHER_SHUTDOWN_TIMEOUT,
-            pipeline_id,
-        };
-
-        // The connector's bound on a stop, with room for PostgreSQL to notice
-        // a closed connection.
-        let release_bound = WATCHER_SHUTDOWN_TIMEOUT
-            + ETL_STOP_GRACE
-            + RUNTIME_SHUTDOWN_TIMEOUT
-            + Duration::from_secs(2);
+        const HOUR_MS: u64 = 3_600_000;
+        assert!(default_timeout_ms() < HOUR_MS);
 
         let url = postgres_url();
-        for _ in 0..10 {
+        for round in 0..10 {
             let table_name = unique_pg_name("cdc_test_prompt_release");
             let publication = unique_pg_name("cdc_pub_prompt_release");
             let mut table = CdcTestTable::new_simple(&table_name, &publication, &url);
             table.execute(&format!(
                 "INSERT INTO {table_name} VALUES (1, true, NULL, 'first')"
             ));
+
+            let mut config = table.reader_config();
+            config["batch"]["max_fill_ms"] = json!(HOUR_MS);
+            ETL_STOP_GRACES
+                .lock()
+                .unwrap()
+                .insert(publication, Duration::from_millis(HOUR_MS));
             let output_file = NamedTempFile::new().unwrap();
-            let output_path = output_file.path().to_owned();
-            let (controller, err_receiver) = cdc_simple_test_circuit(
-                engine,
-                &url,
-                &publication,
-                &format!("public.{table_name}"),
-                &output_path,
-            );
+            let (controller, err_receiver) =
+                build_simple_cdc_test_circuit(engine, config, output_file.path()).unwrap();
             controller.start();
-            wait(
-                || count_inserts(&read_output_json(&output_path)) >= 1 || !err_receiver.is_empty(),
-                60_000,
-            )
-            .expect("timeout: the copied row did not arrive");
-            // Commit a row as the copy lands, so that it streams in while etl
-            // is still handing the table over between its workers.
+            wait_for_insert(output_file.path(), 1, &err_receiver);
+            let is_handed_over = round % 2 == 0;
+            if is_handed_over {
+                wait_for_etl_sync_completed(&mut table);
+            }
             table.execute(&format!(
                 "INSERT INTO {table_name} VALUES (2, false, 42, 'second')"
             ));
-            wait(
-                || count_inserts(&read_output_json(&output_path)) >= 2 || !err_receiver.is_empty(),
-                60_000,
-            )
-            .expect("timeout: the streamed row did not arrive");
-            assert!(err_receiver.is_empty(), "unexpected errors before stop");
+            wait_until_etl_has_read_the_changes(&mut table);
+            if is_handed_over {
+                assert_eq!(
+                    controller.status().num_total_input_records(),
+                    1,
+                    "etl handed the row over before the stop"
+                );
+            }
 
             controller.stop().unwrap();
-            let stopped = Instant::now();
             wait_for_slots_released(&mut table);
-            let release = stopped.elapsed();
-            assert!(
-                release < release_bound,
-                "replication slots released {release:?} after stop"
-            );
-            let pipeline = pipeline_id(
-                &cdc_connector_url(&url),
-                &publication,
-                &format!("public.{table_name}"),
-            );
-            assert!(
-                !STOPPED_PAST_GRACE.lock().unwrap().contains(&pipeline),
-                "the stop ran past the grace: etl held its slots for more than {ETL_STOP_GRACE:?} \
-             and the connector closed its connections by force"
-            );
         }
+    }
+
+    /// Wait until a worker of etl has read every change committed so far.
+    ///
+    /// etl reports a position to PostgreSQL once it has put the changes before
+    /// it into its batch.
+    fn wait_until_etl_has_read_the_changes(table: &mut CdcTestTable) {
+        let committed: String = table
+            .client
+            .query_one("SELECT pg_current_wal_lsn()::text", &[])
+            .unwrap()
+            .get(0);
+        let has_read = format!(
+            "SELECT count(*) > 0 FROM pg_stat_replication \
+             WHERE pid = ANY($1) AND write_lsn >= '{committed}'"
+        );
+        let pipeline_id = table.pipeline_id();
+        wait("etl to read the changes", || {
+            // etl skips a report that comes soon after another one. New WAL asks for the next.
+            table
+                .client
+                .execute("SELECT pg_logical_emit_message(true, 'test', '')", &[])
+                .unwrap();
+            let sessions: Vec<i32> = pipeline_slots(&mut table.client, pipeline_id)
+                .into_iter()
+                .filter_map(|(_, active_pid)| active_pid)
+                .collect();
+            let row = table.client.query_one(&has_read, &[&sessions]).unwrap();
+            row.get(0)
+        })
+        .unwrap();
     }
 
     /// Shutting the connector's runtime down closes the PostgreSQL connections
@@ -6804,33 +6349,47 @@ col_int_array   INTEGER[]
                 .await
                 .unwrap()
                 .get(0);
+            // PostgreSQL does not look at the socket while a query runs, unless a session asks
+            // for it. Without this, the backend ends only after its query.
+            client
+                .batch_execute("SET client_connection_check_interval = '100ms'")
+                .await
+                .unwrap();
             // A query that does not return stands in for an etl worker that
             // does not stop.
             tokio::spawn(async move {
-                let _ = client.execute("SELECT pg_sleep(600)", &[]).await;
+                let _ = client.execute("SELECT pg_sleep(86400)", &[]).await;
             });
-            // Let the hosted task send its query before the runtime goes.
-            tokio::task::yield_now().await;
             pid
         });
-        runtime.shutdown_timeout(crate::integrated::postgres::cdc_input::RUNTIME_SHUTDOWN_TIMEOUT);
-
         let mut observer = pg_connect(&url, &None);
-        wait(
-            || {
-                observer
-                    .query(
-                        "SELECT 1 FROM pg_stat_activity WHERE pid = $1",
-                        &[&backend_pid],
-                    )
-                    .unwrap()
-                    .is_empty()
-            },
-            5_000,
-        )
-        .expect("the backend of a hosted connection outlived the runtime");
+        let mut last_query = || {
+            observer
+                .query_opt(
+                    "SELECT query FROM pg_stat_activity WHERE pid = $1",
+                    &[&backend_pid],
+                )
+                .unwrap()
+                .map(|row| row.get::<_, String>(0))
+        };
+        wait("PostgreSQL to start the query", || {
+            last_query().is_some_and(|query| query.contains("pg_sleep"))
+        })
+        .unwrap();
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the connector ends its runtime with this call"
+        )]
+        runtime.shutdown_timeout(crate::integrated::postgres::cdc_input::RUNTIME_SHUTDOWN_TIMEOUT);
+        wait("the backend of the hosted connection to end", || {
+            last_query().is_none()
+        })
+        .unwrap();
     }
 
+    /// A connector that restarts after etl has completed the copy of the table
+    /// resumes from the replication slot, and does not read the table again.
     #[engine_test(serial, services(Postgres))]
     pub fn restart_resumes_from_slot(engine: &dyn PipelineTestEngine) {
         let url = postgres_url();
@@ -6857,20 +6416,7 @@ col_int_array   INTEGER[]
 
         controller_1.start();
 
-        // Wait for the snapshot row to appear.
-        wait(
-            || {
-                let rows = read_output_json(&output_path_1);
-                count_inserts(&rows) >= 1 || !err_receiver_1.is_empty()
-            },
-            60_000,
-        )
-        .expect("timeout: first run did not receive snapshot row");
-
-        assert!(
-            err_receiver_1.is_empty(),
-            "unexpected errors in first pipeline run"
-        );
+        wait_for_insert(&output_path_1, 1, &err_receiver_1);
 
         // A stop before etl completes the initial sync makes the next start copy the table again.
         wait_for_etl_sync_completed(&mut table);
@@ -6880,14 +6426,7 @@ col_int_array   INTEGER[]
             "INSERT INTO {table_name} VALUES (2, false, 42, 'second')"
         ));
 
-        wait(
-            || {
-                let rows = read_output_json(&output_path_1);
-                count_inserts(&rows) >= 2 || !err_receiver_1.is_empty()
-            },
-            60_000,
-        )
-        .expect("timeout: first run did not receive streamed row");
+        wait_for_insert(&output_path_1, 2, &err_receiver_1);
 
         // Stop the first pipeline.
         controller_1.stop().unwrap();
@@ -6907,40 +6446,13 @@ col_int_array   INTEGER[]
 
         controller_2.start();
 
-        // Insert a third row in the restarted pipeline.
+        // A copy that etl started again ends before this wait, so its rows precede row 3.
+        wait_for_etl_sync_completed(&mut table);
         table.execute(&format!(
             "INSERT INTO {table_name} VALUES (3, true, 99, 'third')"
         ));
-
-        // Wait for the third row to appear.
-        wait(
-            || {
-                let rows = read_output_json(&output_path_2);
-                count_inserts(&rows) >= 1 || !err_receiver_2.is_empty()
-            },
-            60_000,
-        )
-        .expect("timeout: second run did not receive any rows");
-
-        assert!(
-            err_receiver_2.is_empty(),
-            "unexpected errors in second pipeline run"
-        );
-
-        let rows = read_output_json(&output_path_2);
-        let inserts: Vec<&serde_json::Value> =
-            rows.iter().filter_map(|r| r.get("insert")).collect();
-
-        let ids: Vec<i64> = inserts
-            .iter()
-            .filter_map(|r| r.get("id").and_then(|v| v.as_i64()))
-            .collect();
-
-        // The third row (id=3) must be present — it was inserted after restart.
-        assert!(
-            ids.contains(&3),
-            "missing row with id=3 after restart, got ids: {ids:?}"
-        );
+        wait_for_insert(&output_path_2, 3, &err_receiver_2);
+        controller_2.stop().unwrap();
 
         // Row id=1 should NOT be re-snapshotted in the second run's output.
         // If PostgresStore is working correctly, etl resumes from the slot
@@ -6949,13 +6461,12 @@ col_int_array   INTEGER[]
         // Note: some replay of recent rows (id=2) is acceptable under
         // at-least-once semantics, but a full re-snapshot (id=1 appearing)
         // indicates the stored state was not preserved.
+        let rows = read_output_json(&output_path_2);
         assert!(
-            !ids.contains(&1),
-            "row id=1 was re-snapshotted after restart — PostgresStore state \
-         was not preserved. Got ids: {ids:?}"
+            !has_insert_id(&rows, 1),
+            "row id=1 was re-snapshotted after restart: PostgresStore state \
+             was not preserved. Got: {rows:?}"
         );
-
-        controller_2.stop().unwrap();
     }
 
     /// A parent's initial read carries only the parent's own rows: etl reads
@@ -6992,12 +6503,7 @@ col_int_array   INTEGER[]
             &parent_output_path,
         );
         controller.start();
-        wait(
-            || has_insert_id(&read_output_json(&parent_output_path), 1) || !err_receiver.is_empty(),
-            60_000,
-        )
-        .expect("timeout: the parent's own row did not arrive");
-        assert!(err_receiver.is_empty(), "unexpected errors in CDC pipeline");
+        wait_for_insert(&parent_output_path, 1, &err_receiver);
 
         // The child's change precedes the parent's in the log, so once the
         // parent's row is out the child's has been skipped, not merely delayed.
@@ -7007,12 +6513,7 @@ col_int_array   INTEGER[]
         parent.execute(&format!(
             "INSERT INTO {parent_name} VALUES (2, false, 42, 'parent')"
         ));
-        wait(
-            || has_insert_id(&read_output_json(&parent_output_path), 2) || !err_receiver.is_empty(),
-            60_000,
-        )
-        .expect("timeout: the parent's streamed row did not arrive");
-        assert!(err_receiver.is_empty(), "unexpected errors in CDC pipeline");
+        wait_for_insert(&parent_output_path, 2, &err_receiver);
         assert_eq!(
             sorted_insert_ids(&read_output_json(&parent_output_path)),
             vec![1, 2]
@@ -7035,12 +6536,7 @@ col_int_array   INTEGER[]
             &child_output_path,
         );
         controller.start();
-        wait(
-            || has_insert_id(&read_output_json(&child_output_path), 11) || !err_receiver.is_empty(),
-            60_000,
-        )
-        .expect("timeout: the child's rows did not arrive");
-        assert!(err_receiver.is_empty(), "unexpected errors in CDC pipeline");
+        wait_for_insert(&child_output_path, 11, &err_receiver);
 
         parent.execute(&format!(
             "INSERT INTO {parent_name} VALUES (3, true, 100, 'parent')"
@@ -7048,12 +6544,7 @@ col_int_array   INTEGER[]
         child.execute(&format!(
             "INSERT INTO {child_name} VALUES (12, true, 100, 'child')"
         ));
-        wait(
-            || has_insert_id(&read_output_json(&child_output_path), 12) || !err_receiver.is_empty(),
-            60_000,
-        )
-        .expect("timeout: the child's streamed row did not arrive");
-        assert!(err_receiver.is_empty(), "unexpected errors in CDC pipeline");
+        wait_for_insert(&child_output_path, 12, &err_receiver);
         assert_eq!(
             sorted_insert_ids(&read_output_json(&child_output_path)),
             vec![10, 11, 12]
@@ -7076,11 +6567,7 @@ col_int_array   INTEGER[]
             tls: TlsConfig::disabled(),
             keepalive: TcpKeepaliveConfig::default(),
         };
-        let pipeline_id = crate::integrated::postgres::cdc_input::pipeline_id(
-            &connector_url,
-            &table.publication_name,
-            &format!("public.{}", table.table_name),
-        );
+        let pipeline_id = table.pipeline_id();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -7091,28 +6578,6 @@ col_int_array   INTEGER[]
             store
         });
         (runtime, store)
-    }
-
-    /// Wait until etl has completed the sync of every table of `table`'s
-    /// publication, `tables` of them.
-    fn wait_for_etl_sync_completed_on(table: &mut CdcTestTable, tables: usize) {
-        wait(
-            || {
-                let states = etl_table_states(table);
-                states.len() == tables
-                    && states
-                        .iter()
-                        .all(|s| ETL_SYNC_COMPLETED_STATES.contains(&s.as_str()))
-            },
-            60_000,
-        )
-        .unwrap_or_else(|_| {
-            panic!(
-                "timeout waiting for etl to complete the sync of {tables} tables; current \
-             states: {:?}",
-                etl_table_states(table)
-            )
-        });
     }
 
     /// An older connector refused the writes of every publication table at a
@@ -7149,12 +6614,7 @@ col_int_array   INTEGER[]
             &output_path_1,
         );
         controller.start();
-        wait(
-            || has_insert_id(&read_output_json(&output_path_1), 1) || !err_receiver.is_empty(),
-            60_000,
-        )
-        .expect("timeout: the copied row did not arrive");
-        assert!(err_receiver.is_empty(), "unexpected errors in run 1");
+        wait_for_insert(&output_path_1, 1, &err_receiver);
         wait_for_etl_sync_completed_on(&mut table_a, 2);
         controller.stop().unwrap();
         wait_for_slots_released(&mut table_a);
@@ -7201,32 +6661,15 @@ col_int_array   INTEGER[]
             &output_path_2,
         );
         controller.start();
-        wait(
-            || {
-                let states = etl_table_states(&mut table_a);
-                !err_receiver.is_empty()
-                    || (states.len() == 2
-                        && states
-                            .iter()
-                            .all(|s| ETL_SYNC_COMPLETED_STATES.contains(&s.as_str())))
-            },
-            60_000,
-        )
-        .expect("timeout: etl neither cleared the error nor reported it");
-        assert!(
-            err_receiver.is_empty(),
-            "the start must clear the error an older connector left on another table: {:?}",
-            err_receiver.try_recv()
+        wait_without_error(
+            "the start to clear the error that an older connector left on another table",
+            &err_receiver,
+            || is_sync_completed(&etl_table_states(&mut table_a), 2),
         );
         table_a.execute(&format!(
             "INSERT INTO {name_a} VALUES (2, false, 42, 'second')"
         ));
-        wait(
-            || has_insert_id(&read_output_json(&output_path_2), 2) || !err_receiver.is_empty(),
-            60_000,
-        )
-        .expect("timeout: the streamed row did not arrive");
-        assert!(err_receiver.is_empty(), "unexpected errors in run 2");
+        wait_for_insert(&output_path_2, 2, &err_receiver);
         controller.stop().unwrap();
     }
 
@@ -7236,7 +6679,11 @@ col_int_array   INTEGER[]
     /// still arrive.
     ///
     /// Requires: wal_level=logical, user with REPLICATION privilege.
-    #[engine_test(serial, requires(Storage, FaultTolerance), services(Postgres))]
+    #[engine_test(
+        serial,
+        requires(Storage, Checkpoints, FaultTolerance),
+        services(Postgres)
+    )]
     pub fn temporal_special_values_fail_per_row(engine: &dyn PipelineTestEngine) {
         let url = postgres_url();
         let table_name = unique_pg_name("cdc_test_temporal");
@@ -7266,14 +6713,17 @@ col_int_array   INTEGER[]
             storage.path(),
             &output_path,
             &cdc_temporal_relation(),
-            CircuitShape::default(),
+            // etl can hand over the two streamed rows in two writes.
+            CircuitShape::default().with_checkpoints(),
         );
         controller.start();
 
         // The good row of the initial read arrives; the two bad ones are
         // reported, one error each, and nothing is fatal.
-        wait(|| has_insert_id(&read_output_json(&output_path), 3), 60_000)
-            .expect("timeout: the well-formed copied row did not arrive");
+        wait("the well-formed copied row to arrive", || {
+            has_insert_id(&read_output_json(&output_path), 3)
+        })
+        .unwrap();
         let errors = collect_errors(&err_receiver, 2);
         assert!(
             errors.iter().any(|e| e.contains("infinity"))
@@ -7298,8 +6748,10 @@ col_int_array   INTEGER[]
         table.execute(&format!(
             "INSERT INTO {table_name} VALUES (5, true, NULL, 'x', '2024-06-16', '15:00:00')"
         ));
-        wait(|| has_insert_id(&read_output_json(&output_path), 5), 60_000)
-            .expect("timeout: the well-formed streamed row did not arrive");
+        wait("the well-formed streamed row to arrive", || {
+            has_insert_id(&read_output_json(&output_path), 5)
+        })
+        .unwrap();
         let errors = collect_errors(&err_receiver, 1);
         assert!(
             errors.iter().any(|e| e.contains("-infinity")),
@@ -7313,19 +6765,13 @@ col_int_array   INTEGER[]
     }
 
     /// Wait for at least `at_least` reported errors and return all of them.
-    fn collect_errors(
-        err_receiver: &crossbeam::channel::Receiver<String>,
-        at_least: usize,
-    ) -> Vec<String> {
+    fn collect_errors(err_receiver: &Receiver<String>, at_least: usize) -> Vec<String> {
         let mut errors = Vec::new();
-        wait(
-            || {
-                errors.extend(err_receiver.try_iter());
-                errors.len() >= at_least
-            },
-            60_000,
-        )
-        .unwrap_or_else(|_| panic!("timeout: expected {at_least} errors, got {errors:?}"));
+        wait(&format!("{at_least} errors"), || {
+            errors.extend(err_receiver.try_iter());
+            errors.len() >= at_least
+        })
+        .unwrap_or_else(|timeout| panic!("{timeout}; got {errors:?}"));
         errors
     }
 
@@ -7364,16 +6810,9 @@ col_int_array   INTEGER[]
         );
         ctrl_1.start();
 
-        wait(
-            || count_inserts(&read_output_json(out_1.path())) >= 2 || !errs_1.is_empty(),
-            60_000,
-        )
-        .expect("timeout: run 1 did not receive snapshot rows");
-        assert!(
-            errs_1.is_empty(),
-            "unexpected errors in run 1: {:?}",
-            errs_1.try_recv()
-        );
+        wait_without_error("the copied rows of run 1", &errs_1, || {
+            count_inserts(&read_output_json(out_1.path())) >= 2
+        });
 
         // Stop without a checkpoint, but only once etl has persisted the copy
         // as complete. Stopping earlier leaves etl in `data_sync` or
@@ -7396,31 +6835,13 @@ col_int_array   INTEGER[]
         );
         ctrl_2.start();
 
-        // Insert a new row to confirm replication is flowing.
+        // Insert a new row to confirm replication is flowing. It comes after the copy.
+        wait_for_etl_sync_completed(&mut table);
         table.execute(&format!(
             "INSERT INTO {table_name} VALUES (3, true, 99, 'third')"
         ));
-
-        wait(
-            || count_inserts(&read_output_json(out_2.path())) >= 3 || !errs_2.is_empty(),
-            60_000,
-        )
-        .expect("timeout: run 2 did not receive expected rows");
-        assert!(
-            errs_2.is_empty(),
-            "unexpected errors in run 2: {:?}",
-            errs_2.try_recv()
-        );
-
-        let rows = read_output_json(out_2.path());
-        let ids: Vec<i64> = rows
-            .iter()
-            .filter_map(|r| {
-                r.get("insert")
-                    .and_then(|v| v.get("id"))
-                    .and_then(|v| v.as_i64())
-            })
-            .collect();
+        wait_for_insert(out_2.path(), 3, &errs_2);
+        let ids = sorted_insert_ids(&read_output_json(out_2.path()));
 
         // Run 1 never checkpointed, so run 2 must deliver the snapshot again.
         assert!(
@@ -7438,6 +6859,7 @@ col_int_array   INTEGER[]
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod pg {
 
     use feldera_types::{config::PipelineConfig, transport::postgres::PostgresTlsConfig};
@@ -7599,7 +7021,8 @@ __feldera_ts  BIGINT
                 Box::new(move |e, _| {
                     let msg = format!("postgres_output_test: error: {}", e);
                     println!("{msg}");
-                    err_sender.send(msg).unwrap()
+                    // A test that looks only at the endpoint's own errors drops the receiver.
+                    let _ = err_sender.send(msg);
                 }),
             )
             .unwrap();

@@ -887,6 +887,7 @@ some_function2!(regexp_replace2, SqlString, ParsedRegex, SqlString);
 
 #[doc(hidden)]
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub(crate) mod tests {
     use std::sync::Arc;
 
@@ -1129,6 +1130,7 @@ pub fn xxhash_s_i64(source: SqlString, seed: i64) -> i64 {
 some_polymorphic_function2!(xxhash, s, SqlString, i64, i64, i64);
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::SqlString;
     use crate::string::{ilike3___, like_matches, like3___};

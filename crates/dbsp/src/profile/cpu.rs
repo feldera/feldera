@@ -6,7 +6,8 @@
 // - We currently do not measure the time spent in `clock_start`/`clock_end`
 //   events, which can in theory do non-trivial work.
 
-use crate::circuit::{GlobalNodeId, RootCircuit, ThreadCpuTime, trace::SchedulerEvent};
+use super::clock::{SystemClock, ThreadClock};
+use crate::circuit::{GlobalNodeId, RootCircuit, trace::SchedulerEvent};
 use hashbrown::HashMap;
 use std::{
     cell::{Cell, RefCell},
@@ -15,7 +16,7 @@ use std::{
         Arc,
         atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// Why a worker is not running.
@@ -229,7 +230,7 @@ pub struct BlockingFor {
     /// The wall and thread-CPU clocks when the call began, or `None` when
     /// nothing can be charged, off a worker thread or under another guard,
     /// which also skips the clock reads.
-    start: Option<(Instant, ThreadCpuTime)>,
+    start: Option<ThreadTime>,
 }
 
 impl BlockingFor {
@@ -243,11 +244,14 @@ impl BlockingFor {
         // for example while a thread calls `std::process::exit`.  There is
         // nothing to charge then, and panicking in a thread-local destructor
         // aborts the process.
-        let start = (outermost
-            && RUNTIME_IDLE
-                .try_with(|idle| idle.borrow().is_some())
-                .unwrap_or(false))
-        .then(|| (Instant::now(), ThreadCpuTime::now()));
+        let start = if outermost {
+            RUNTIME_IDLE
+                .try_with(|idle| idle.borrow().as_ref().map(RuntimeIdle::thread_time))
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         Self { reason, start }
     }
 }
@@ -258,17 +262,23 @@ impl Drop for BlockingFor {
             debug_assert!(depth.get() > 0, "a blocking guard was dropped twice");
             depth.set(depth.get().saturating_sub(1));
         });
-        if let Some((start, cpu)) = &self.start {
-            let blocked = start.elapsed().saturating_sub(cpu.elapsed());
+        if let Some(start) = self.start {
             // The accumulator can be gone if this guard drops during
             // thread-local destruction; see `new`.
             let _ = RUNTIME_IDLE.try_with(|idle| {
                 if let Some(idle) = idle.borrow().as_ref() {
-                    idle.blocked(self.reason, blocked);
+                    idle.blocked(self.reason, idle.off_cpu_since(start));
                 }
             });
         }
     }
+}
+
+/// A reading of both clocks of a thread.
+#[derive(Clone, Copy, Debug)]
+struct ThreadTime {
+    wall: Duration,
+    cpu: Duration,
 }
 
 /// Time a worker's async runtime spent off the CPU with nothing to run.
@@ -287,13 +297,12 @@ impl Drop for BlockingFor {
 /// [`CPUProfiler`] samples this at step boundaries, which is what attributes the
 /// idle time to a step and leaves out parks that happen outside one.
 ///
-/// Timestamps are nanoseconds measured against a fixed `base` instant rather
-/// than wall-clock time, so this shares a monotonic clock with the step's own
-/// duration and the two can be subtracted.
+/// Timestamps are the nanoseconds of `clock`, which [`CPUProfiler`] reads for
+/// the step's own duration too, so the two can be subtracted.
 #[derive(Clone, Debug)]
 pub struct RuntimeIdle {
-    base: Instant,
-    /// When the current park started, or 0 when the runtime is not parked.
+    clock: Arc<dyn ThreadClock>,
+    /// When the current park started, or `NOT_PARKED`.
     park_start: Arc<AtomicU64>,
     /// The thread's CPU time, in nanoseconds, when the current park started.
     park_start_cpu: Arc<AtomicU64>,
@@ -312,10 +321,16 @@ impl Default for RuntimeIdle {
 }
 
 impl RuntimeIdle {
+    const NOT_PARKED: u64 = u64::MAX;
+
     pub fn new() -> Self {
+        Self::with_clock(Arc::new(SystemClock))
+    }
+
+    pub(crate) fn with_clock(clock: Arc<dyn ThreadClock>) -> Self {
         Self {
-            base: Instant::now(),
-            park_start: Arc::new(AtomicU64::new(0)),
+            clock,
+            park_start: Arc::new(AtomicU64::new(Self::NOT_PARKED)),
             park_start_cpu: Arc::new(AtomicU64::new(0)),
             total: Arc::new(AtomicU64::new(0)),
             by_reason: Arc::new([const { AtomicU64::new(0) }; ParkReason::COUNT]),
@@ -324,7 +339,23 @@ impl RuntimeIdle {
     }
 
     fn now(&self) -> u64 {
-        self.base.elapsed().as_nanos() as u64
+        self.clock.wall().as_nanos() as u64
+    }
+
+    fn thread_time(&self) -> ThreadTime {
+        ThreadTime {
+            wall: self.clock.wall(),
+            cpu: self.clock.cpu(),
+        }
+    }
+
+    /// Returns the time that the current thread has spent off the CPU since
+    /// `start`.
+    fn off_cpu_since(&self, start: ThreadTime) -> Duration {
+        let now = self.thread_time();
+        now.wall
+            .saturating_sub(start.wall)
+            .saturating_sub(now.cpu.saturating_sub(start.cpu))
     }
 
     /// Called by the runtime's `on_thread_park` hook.
@@ -336,7 +367,7 @@ impl RuntimeIdle {
         self.park_reason
             .store(current_park_reason() as usize, Ordering::Release);
         self.park_start_cpu
-            .store(ThreadCpuTime::now().0.as_nanos() as u64, Ordering::Release);
+            .store(self.clock.cpu().as_nanos() as u64, Ordering::Release);
         self.park_start.store(self.now(), Ordering::Release);
     }
 
@@ -346,11 +377,11 @@ impl RuntimeIdle {
     /// without a preceding park adds nothing, which is what happens for the
     /// unpark the runtime performs as it starts running.
     pub fn unpark(&self) {
-        let start = self.park_start.swap(0, Ordering::AcqRel);
-        if start != 0 {
+        let start = self.park_start.swap(Self::NOT_PARKED, Ordering::AcqRel);
+        if start != Self::NOT_PARKED {
             let wall = self.now().saturating_sub(start);
-            let start_cpu = Duration::from_nanos(self.park_start_cpu.load(Ordering::Acquire));
-            let cpu = ThreadCpuTime(start_cpu).elapsed().as_nanos() as u64;
+            let start_cpu = self.park_start_cpu.load(Ordering::Acquire);
+            let cpu = (self.clock.cpu().as_nanos() as u64).saturating_sub(start_cpu);
             let parked = wall.saturating_sub(cpu);
             self.total.fetch_add(parked, Ordering::Release);
             self.by_reason[self.park_reason.load(Ordering::Acquire)]
@@ -366,6 +397,17 @@ impl RuntimeIdle {
         let nanos = blocked.as_nanos() as u64;
         self.total.fetch_add(nanos, Ordering::Release);
         self.by_reason[reason as usize].fetch_add(nanos, Ordering::Release);
+    }
+
+    /// Returns when the current park began, if it began under `reason`.
+    #[cfg(test)]
+    pub(crate) fn parked_for(&self, reason: ParkReason) -> Option<u64> {
+        let start = self.park_start.load(Ordering::Acquire);
+        let parked_for = self.park_reason.load(Ordering::Acquire);
+        // The second look makes sure that the reason belongs to the same park.
+        let is_same_park = start == self.park_start.load(Ordering::Acquire);
+        (start != Self::NOT_PARKED && parked_for == reason as usize && is_same_park)
+            .then_some(start)
     }
 
     /// Makes this the accumulator that [`BlockingFor`] guards on the current
@@ -447,8 +489,10 @@ pub struct CircuitCPUProfile {
 #[derive(Default, Debug)]
 struct CPUProfilerInner {
     operators: HashMap<GlobalNodeId, OperatorCPUProfile>,
-    step_start_times: HashMap<GlobalNodeId, Instant>,
-    step_end_times: HashMap<GlobalNodeId, Instant>,
+    /// Wall time when the current step started, per circuit.
+    step_start_times: HashMap<GlobalNodeId, Duration>,
+    /// Wall time when the last step ended, per circuit.
+    step_end_times: HashMap<GlobalNodeId, Duration>,
     /// Thread CPU time when the current step started, per circuit.
     step_start_cpu: HashMap<GlobalNodeId, Duration>,
     /// Runtime idle total when the current step started, per circuit.
@@ -456,17 +500,17 @@ struct CPUProfilerInner {
     /// The same, split by reason.
     step_start_idle_by_reason: HashMap<GlobalNodeId, [Duration; ParkReason::COUNT]>,
     circuit_profiles: HashMap<GlobalNodeId, CircuitCPUProfile>,
-    /// Set when the profiler is attached; `None` leaves the wait and CPU
-    /// figures at zero rather than reporting a number with nothing behind it.
-    runtime_idle: Option<RuntimeIdle>,
+    /// The accumulator of the circuit that the profiler is attached to.
+    runtime_idle: RuntimeIdle,
 }
 
 impl CPUProfilerInner {
     fn scheduler_event(&mut self, event: &SchedulerEvent) {
+        let idle = &self.runtime_idle;
         match event {
             SchedulerEvent::StepStart { circuit_id } => {
                 if let Some(end_time) = self.step_end_times.remove(*circuit_id) {
-                    let duration = Instant::now().duration_since(end_time);
+                    let duration = idle.clock.wall().saturating_sub(end_time);
                     let circuit_profile = self
                         .circuit_profiles
                         .entry((*circuit_id).clone())
@@ -477,23 +521,21 @@ impl CPUProfilerInner {
                 };
 
                 self.step_start_times
-                    .insert((*circuit_id).clone(), Instant::now());
+                    .insert((*circuit_id).clone(), idle.clock.wall());
                 self.step_start_cpu
-                    .insert((*circuit_id).clone(), ThreadCpuTime::now().0);
-                if let Some(idle) = &self.runtime_idle {
-                    self.step_start_idle
-                        .insert((*circuit_id).clone(), idle.total());
-                    self.step_start_idle_by_reason
-                        .insert((*circuit_id).clone(), idle.by_reason());
-                }
+                    .insert((*circuit_id).clone(), idle.clock.cpu());
+                self.step_start_idle
+                    .insert((*circuit_id).clone(), idle.total());
+                self.step_start_idle_by_reason
+                    .insert((*circuit_id).clone(), idle.by_reason());
             }
             SchedulerEvent::StepEnd { circuit_id } => {
                 if let Some(start_time) = self.step_start_times.remove(*circuit_id) {
-                    let duration = Instant::now().duration_since(start_time);
+                    let duration = idle.clock.wall().saturating_sub(start_time);
                     let cpu = self
                         .step_start_cpu
                         .remove(*circuit_id)
-                        .map(|start| ThreadCpuTime::now().0.saturating_sub(start))
+                        .map(|start| idle.clock.cpu().saturating_sub(start))
                         .unwrap_or_default();
                     let circuit_profile = self
                         .circuit_profiles
@@ -506,10 +548,7 @@ impl CPUProfilerInner {
                     // events: since operators became Rust-async, a blocked
                     // operator is a pending task rather than an idle scheduler,
                     // so those events no longer fire for it.
-                    if let (Some(idle), Some(before)) = (
-                        self.runtime_idle.as_ref(),
-                        self.step_start_idle.remove(*circuit_id),
-                    ) {
+                    if let Some(before) = self.step_start_idle.remove(*circuit_id) {
                         circuit_profile
                             .wait_profile
                             .add_event(idle.total().saturating_sub(before), Duration::ZERO);
@@ -527,7 +566,7 @@ impl CPUProfilerInner {
                     }
                 };
                 self.step_end_times
-                    .insert((*circuit_id).clone(), Instant::now());
+                    .insert((*circuit_id).clone(), idle.clock.wall());
             }
             SchedulerEvent::EvalStart { .. } => {}
             SchedulerEvent::EvalEnd { node, elapsed_time } => {
@@ -563,7 +602,7 @@ impl CPUProfiler {
     /// circuit's CPU usage.
     pub fn attach(&self, circuit: &RootCircuit, handler_name: &str, runtime_idle: RuntimeIdle) {
         if let Ok(mut this) = self.0.try_borrow_mut() {
-            this.runtime_idle = Some(runtime_idle);
+            this.runtime_idle = runtime_idle;
         }
         let self_clone = self.clone();
 
@@ -596,29 +635,25 @@ impl CPUProfiler {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{
-        BlockingFor, ParkReason, ParkingFor, RuntimeIdle, ThreadCpuTime, current_park_reason,
-        current_runtime_idle,
+        BlockingFor, CPUProfilerInner, ParkReason, ParkingFor, RuntimeIdle, SchedulerEvent,
+        current_park_reason, current_runtime_idle,
     };
-    use std::time::{Duration, Instant};
+    use crate::{circuit::GlobalNodeId, profile::clock::ScriptedClock};
+    use std::{sync::Arc, time::Duration};
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// Returns an accumulator and the clock that it reads.
+    fn scripted_idle() -> (Arc<ScriptedClock>, RuntimeIdle) {
+        let clock = Arc::new(ScriptedClock::default());
+        (clock.clone(), RuntimeIdle::with_clock(clock))
+    }
 
     fn parked_under(idle: &RuntimeIdle, reason: ParkReason) -> Duration {
         idle.by_reason()[reason as usize]
-    }
-
-    /// Sleeps long enough for a guard or a park that brackets it to measure the
-    /// thread off the CPU.
-    fn nap() {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    /// Keeps the thread on the CPU for 50 microseconds.
-    fn spin() {
-        let until = Instant::now() + Duration::from_micros(50);
-        while Instant::now() < until {
-            std::hint::spin_loop();
-        }
     }
 
     /// A breakdown maps a slot to a name through `ALL`, which is indexed by
@@ -711,43 +746,36 @@ mod test {
 
     #[test]
     fn a_park_is_charged_to_the_reason_it_began_under() {
-        let idle = RuntimeIdle::new();
+        let (clock, idle) = scripted_idle();
 
         {
             let _parked = ParkingFor::new(ParkReason::MergeBackpressure);
             idle.park();
-            nap();
+            clock.block(20 * MS);
         }
         // The declaration is gone by the time the runtime wakes up, which is
         // why the reason has to be latched at the park rather than the unpark.
         idle.unpark();
 
-        assert!(parked_under(&idle, ParkReason::MergeBackpressure) > Duration::ZERO);
-        assert_eq!(
-            parked_under(&idle, ParkReason::Unattributed),
-            Duration::ZERO
-        );
-        assert_eq!(
-            idle.total(),
-            parked_under(&idle, ParkReason::MergeBackpressure)
-        );
+        assert_eq!(parked_under(&idle, ParkReason::MergeBackpressure), 20 * MS);
+        assert_eq!(idle.total(), 20 * MS);
     }
 
     /// Every reason has a slot of its own, and the slots add up to the total.
     #[test]
     fn the_breakdown_accounts_for_the_whole_total() {
-        let idle = RuntimeIdle::new();
+        let (clock, idle) = scripted_idle();
 
-        for reason in ParkReason::ALL {
+        for (index, reason) in ParkReason::ALL.into_iter().enumerate() {
             let _parked = (reason != ParkReason::Unattributed).then(|| ParkingFor::new(reason));
             idle.park();
-            nap();
+            clock.block((index as u32 + 1) * MS);
             idle.unpark();
         }
 
-        let by_reason = idle.by_reason();
-        assert!(by_reason.iter().all(|parked| *parked > Duration::ZERO));
-        assert_eq!(by_reason.iter().sum::<Duration>(), idle.total());
+        let expected = std::array::from_fn(|index| (index as u32 + 1) * MS);
+        assert_eq!(idle.by_reason(), expected);
+        assert_eq!(idle.total(), expected.iter().sum::<Duration>());
     }
 
     /// A blocking guard charges the accumulator installed on its thread, and
@@ -755,22 +783,22 @@ mod test {
     /// still adds up to it.
     #[test]
     fn a_blocking_guard_charges_its_reason() {
-        let idle = RuntimeIdle::new();
+        let (clock, idle) = scripted_idle();
         idle.install_on_this_thread();
         {
             let _blocked = BlockingFor::new(ParkReason::StorageRead);
-            nap();
+            clock.block(3 * MS);
         }
         {
             let _parked = ParkingFor::new(ParkReason::Peers);
             idle.park();
-            nap();
+            clock.block(4 * MS);
         }
         idle.unpark();
 
-        assert!(parked_under(&idle, ParkReason::StorageRead) > Duration::ZERO);
-        assert!(parked_under(&idle, ParkReason::Peers) > Duration::ZERO);
-        assert_eq!(idle.by_reason().iter().sum::<Duration>(), idle.total());
+        assert_eq!(parked_under(&idle, ParkReason::StorageRead), 3 * MS);
+        assert_eq!(parked_under(&idle, ParkReason::Peers), 4 * MS);
+        assert_eq!(idle.total(), 7 * MS);
     }
 
     /// A guard inside another covers time the outer one already measures, so
@@ -778,76 +806,67 @@ mod test {
     /// the breakdown together, where no invariant would catch it.
     #[test]
     fn a_nested_blocking_guard_charges_nothing() {
-        let idle = RuntimeIdle::new();
+        let (clock, idle) = scripted_idle();
         idle.install_on_this_thread();
         {
             let _outer = BlockingFor::new(ParkReason::StorageWrite);
-            nap();
+            clock.block(3 * MS);
             {
                 let _inner = BlockingFor::new(ParkReason::StorageSync);
-                nap();
+                clock.block(4 * MS);
             }
         }
 
-        assert!(parked_under(&idle, ParkReason::StorageWrite) > Duration::ZERO);
-        assert_eq!(parked_under(&idle, ParkReason::StorageSync), Duration::ZERO);
-        assert_eq!(idle.total(), parked_under(&idle, ParkReason::StorageWrite));
+        assert_eq!(parked_under(&idle, ParkReason::StorageWrite), 7 * MS);
+        assert_eq!(idle.total(), 7 * MS);
     }
 
-    /// A system call that runs on the CPU, a buffered write or a cached read,
-    /// is already counted in the step's CPU time.  A guard over it must charge
-    /// no more than the time the thread was off the CPU, or the two numbers
-    /// share an interval and the step's budget stops closing.
+    /// The CPU time and the wait of a step add up to its wall time.  A system
+    /// call and a park both run in the kernel on the worker's thread for a
+    /// part of their time, which is CPU time and not wait.
     #[test]
-    fn a_blocking_guard_does_not_charge_time_on_the_cpu() {
-        let idle = RuntimeIdle::new();
+    fn a_step_decomposes_into_cpu_and_wait() {
+        let (clock, idle) = scripted_idle();
         idle.install_on_this_thread();
+        let mut profiler = CPUProfilerInner {
+            runtime_idle: idle.clone(),
+            ..Default::default()
+        };
+        let circuit_id = &GlobalNodeId::root();
 
-        let wall = Instant::now();
-        let cpu = ThreadCpuTime::now();
-        {
-            let _blocked = BlockingFor::new(ParkReason::StorageWrite);
-            for _ in 0..200 {
-                spin();
+        for _ in 0..2 {
+            profiler.scheduler_event(&SchedulerEvent::StepStart { circuit_id });
+            clock.run(MS);
+            {
+                let _blocked = BlockingFor::new(ParkReason::StorageWrite);
+                clock.run(2 * MS);
+                clock.block(4 * MS);
             }
+            {
+                let _parked = ParkingFor::new(ParkReason::Peers);
+                idle.park();
+                clock.run(8 * MS);
+                clock.block(16 * MS);
+                idle.unpark();
+            }
+            profiler.scheduler_event(&SchedulerEvent::StepEnd { circuit_id });
+
+            // The circuit waits for the next step.
+            idle.park();
+            clock.block(32 * MS);
+            idle.unpark();
         }
-        // Measured outside the guard, so it covers at least what the guard saw.
-        // The CPU clock is read first, so that a thread descheduled between the
-        // two reads widens this bound rather than narrowing it.
-        let cpu = cpu.elapsed();
-        let off_cpu = wall.elapsed().saturating_sub(cpu);
 
-        assert!(
-            parked_under(&idle, ParkReason::StorageWrite) <= off_cpu + Duration::from_millis(1),
-            "charged {:?} of {off_cpu:?} spent off the CPU",
-            parked_under(&idle, ParkReason::StorageWrite)
-        );
-    }
-
-    /// Going to sleep and waking up run in the kernel on the worker's own
-    /// thread, so the step's CPU time counts them.  A park must charge no more
-    /// than the time its thread was off the CPU, or the step's budget stops
-    /// closing for the same reason as with a system call.
-    #[test]
-    fn a_park_does_not_charge_time_on_the_cpu() {
-        let idle = RuntimeIdle::new();
-
-        let wall = Instant::now();
-        let cpu = ThreadCpuTime::now();
-        idle.park();
-        for _ in 0..200 {
-            spin();
-        }
-        idle.unpark();
-        // Measured outside the park, as for the guard above.
-        let cpu = cpu.elapsed();
-        let off_cpu = wall.elapsed().saturating_sub(cpu);
-
-        assert!(
-            idle.total() <= off_cpu + Duration::from_millis(1),
-            "charged {:?} of {off_cpu:?} spent off the CPU",
-            idle.total()
-        );
+        let profile = &profiler.circuit_profiles[circuit_id];
+        assert_eq!(profile.step_profile.invocations(), 2);
+        assert_eq!(profile.step_profile.real_time(), 2 * 31 * MS);
+        assert_eq!(profile.step_profile.cpu_time(), 2 * 11 * MS);
+        assert_eq!(profile.wait_profile.real_time(), 2 * 20 * MS);
+        let mut wait_by_reason = [Duration::ZERO; ParkReason::COUNT];
+        wait_by_reason[ParkReason::StorageWrite as usize] = 2 * 4 * MS;
+        wait_by_reason[ParkReason::Peers as usize] = 2 * 16 * MS;
+        assert_eq!(profile.wait_by_reason, wait_by_reason);
+        assert_eq!(profile.idle_profile.real_time(), 32 * MS);
     }
 
     /// Off a worker thread there is no accumulator, and the guard must cost
@@ -861,8 +880,6 @@ mod test {
             blocked.start.is_none(),
             "no clock is read where nothing can be charged"
         );
-        spin();
-        drop(blocked);
     }
 
     /// An unpark that no park preceded adds nothing, so the runtime's initial

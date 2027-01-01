@@ -33,6 +33,7 @@ pub mod tokio;
 pub mod trace;
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod replay_tests;
 
 pub use bootstrap::ConcurrentRestoreOutcome;

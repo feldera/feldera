@@ -3,7 +3,6 @@ import logging
 import platform
 import random
 import sys
-import time
 import warnings
 from typing import Optional
 from uuid import UUID, uuid4
@@ -18,9 +17,11 @@ from feldera.testutils import (
 )
 from tests import enterprise_only
 from tests.shared_test_pipeline import SharedTestPipeline
-from tests.utils import ObjectStore
+from tests.utils import ObjectStore, settled_status
 
-from .helper import wait_for_condition
+from tests.wait import wait_for_condition
+
+from .helper import counter_total, wait_for_log_line
 
 
 LOGGER = logging.getLogger(__name__)
@@ -39,13 +40,9 @@ LOGGER = logging.getLogger(__name__)
 # everywhere, which the retry loop then rides out just the same.
 UNREACHABLE_ENDPOINT = "http://127.0.0.1:1"
 
-# Extra time, beyond the time to pull the extra checkpoints
-# (pull_interval * extra_ckpts), that a standby gets to reach RUNNING after
-# activate().  Activation waits for three pulls in a row: the standby
-# pull in flight on the slowest host, a final pull before activation, and a
-# non-standby pull.  On a slow node a single pull can take 30-40s, so allow
-# several pull round-trips.
-ACTIVATE_PULL_BUDGET_S = 180
+# A `checkpoint_interval` so long that the pipeline makes no checkpoint by itself, so
+# the checkpoint that a test made stays the latest one.
+NO_AUTOMATIC_CHECKPOINTS = "3600s"
 
 _CHECKPOINT_SYNC_BUCKET_ARCH = platform.machine().lower()
 
@@ -138,24 +135,14 @@ def storage_cfg(
 
 
 class TestCheckpointSync(SharedTestPipeline):
-    def _wait_for_standby_checkpoint_pull(self, pipeline, timeout_s: float = 120):
+    def _wait_for_standby_checkpoint_pull(self, pipeline):
         """Block until the standby pipeline reports its first checkpoint pull.
 
         A pipeline in standby has no controller yet, so neither /metrics nor
         /checkpoints can report pull progress; the log line is the only signal.
         The pipeline logs it again on every pull, so an evicted line recurs.
         """
-        end = time.monotonic() + timeout_s
-        for log in pipeline.logs():
-            if "checkpoint pulled successfully" in log:
-                return
-            if time.monotonic() > end:
-                raise TimeoutError(
-                    f"{pipeline.name} timed out waiting to pull checkpoint"
-                )
-        raise RuntimeError(
-            f"{pipeline.name} log stream ended before it pulled a checkpoint"
-        )
+        wait_for_log_line(pipeline.name, "checkpoint pulled successfully")
 
     def _configure_and_start(
         self,
@@ -186,50 +173,24 @@ class TestCheckpointSync(SharedTestPipeline):
 
         Returns (processed, got_before) where got_before is the view snapshot.
         """
-        before = self.pipeline.stats().global_metrics.total_processed_records
-
-        random.seed(time.time())
         total = random.randint(10, 20)
         data = [{"c0": i, "c1": str(i)} for i in range(1, total)]
         self.pipeline.input_json("t0", data)
-        self.pipeline.execute("INSERT INTO t0 VALUES (21, 'exists')")
+        self.pipeline.execute("INSERT INTO t0 VALUES (21, 'exists')", wait=True)
 
-        start = time.monotonic()
-        timeout = 5
-        while True:
-            processed = self.pipeline.stats().global_metrics.total_processed_records
-            if processed == before + total:
-                break
-            if time.monotonic() - start > timeout:
-                raise TimeoutError(
-                    f"timed out while waiting for pipeline to process {total} records"
-                )
-            time.sleep(0.1)
-
-        # The processed counter updates before the step's output becomes
-        # visible to ad-hoc queries; retry briefly instead of comparing a
-        # single racy snapshot.
-        start = time.monotonic()
-        while True:
-            got_before = list(self.pipeline.query("SELECT * FROM v0"))
-            if len(got_before) == processed:
-                break
-            if time.monotonic() - start > 10:
-                raise RuntimeError(
-                    f"adhoc query returned {len(got_before)} but {processed} records "
-                    f"were processed: {got_before}"
-                )
-            time.sleep(0.2)
+        processed = self.pipeline.stats().global_metrics.total_processed_records
+        got_before = list(self.pipeline.query("SELECT * FROM v0"))
+        assert len(got_before) == processed, got_before
         print(f"{self.pipeline.name}: records: {total}, {got_before}", file=sys.stderr)
 
         return processed, got_before
 
-    def _latest_checkpoint(self, processed=None, timeout_s=10.0):
+    def _latest_checkpoint(self, processed=None):
         """Return (chk_uuid, chk_steps) for the most recently created checkpoint.
 
         If *processed* is given, polls until the latest checkpoint covers at
-        least that many records (summed across pods for multihost pipelines),
-        up to *timeout_s* seconds.  Use after checkpoint(wait=True).
+        least that many records (summed across pods for multihost pipelines).
+        Use after checkpoint(wait=True).
         """
         chk_uuid = None
         chk_steps = None
@@ -253,8 +214,6 @@ class TestCheckpointSync(SharedTestPipeline):
         wait_for_condition(
             "latest checkpoint visible with sufficient processed records",
             checkpoint_visible,
-            timeout_s=timeout_s,
-            poll_interval_s=0.5,
         )
         return chk_uuid, chk_steps
 
@@ -315,8 +274,8 @@ class TestCheckpointSync(SharedTestPipeline):
             self.pipeline.start()
         else:
             self.pipeline.start_standby()
-            self._wait_for_standby_checkpoint_pull(self.pipeline, timeout_s=120)
-            assert self.pipeline.status() == PipelineStatus.STANDBY
+            self._wait_for_standby_checkpoint_pull(self.pipeline)
+            assert settled_status(self.pipeline) == PipelineStatus.STANDBY
             self.pipeline.activate()
 
     def _sync_status(self) -> dict:
@@ -327,7 +286,7 @@ class TestCheckpointSync(SharedTestPipeline):
         """
         return self.pipeline.client.sync_checkpoint_status(self.pipeline.name)
 
-    def _drain_sync(self, uuid, timeout_s: float = 120.0) -> tuple[dict, bool]:
+    def _drain_sync(self, uuid) -> dict:
         """Poll `/checkpoint/sync_status` until the sync of *uuid* finishes.
 
         Asserts on every sample that *uuid* is visible, that is, that it is
@@ -346,31 +305,25 @@ class TestCheckpointSync(SharedTestPipeline):
         at once; reading the sticky record as completion would report the new
         sync as finished before it began.
 
-        Returns the final status, and whether the poll caught the sync in
-        `running`: a sync that ends within one status round-trip is already over
-        by the first sample.
+        Returns the final status.
         """
-        saw_running = False
-        end = time.monotonic() + timeout_s
-        while True:
+
+        def final_status() -> dict | None:
             status = self._sync_status()
             if uuid in (status.get("running") or []):
-                saw_running = True
-            else:
-                terminal = (
-                    status.get("success"),
-                    (status.get("failure") or {}).get("uuid"),
-                )
-                assert uuid in terminal, (
-                    f"sync '{uuid}' is neither running nor finished: {status}"
-                )
-                return status, saw_running
+                return None
+            terminal = (
+                status.get("success"),
+                (status.get("failure") or {}).get("uuid"),
+            )
+            assert uuid in terminal, (
+                f"sync '{uuid}' is neither running nor finished: {status}"
+            )
+            return status
 
-            if time.monotonic() > end:
-                raise TimeoutError(
-                    f"timed out after {timeout_s}s waiting for sync '{uuid}': {status}"
-                )
-            time.sleep(0.05)
+        return wait_for_condition(
+            f"sync '{uuid}' finishes", final_status, poll_interval_s=0.05
+        )
 
     # =========================================================================
     # Tests
@@ -381,7 +334,6 @@ class TestCheckpointSync(SharedTestPipeline):
         self._configure_and_start()
         self._insert_data_and_wait()
         self.pipeline.checkpoint(wait=True)
-        time.sleep(1)
         self._sync_and_verify()
 
         with self.assertRaisesRegex(
@@ -483,7 +435,6 @@ class TestCheckpointSync(SharedTestPipeline):
         self._configure_and_start()
         self._insert_data_and_wait()
         self.pipeline.checkpoint(wait=True)
-        time.sleep(1)
         self._sync_and_verify()
 
         self._restart_from_checkpoint(uuid4(), strict=False)
@@ -523,23 +474,14 @@ class TestCheckpointSync(SharedTestPipeline):
         self.pipeline.input_json("t0", data)
         self.pipeline.wait_for_completion()
 
-        # Wait for a checkpoint to be created.
-        def checkpoint_exists() -> bool:
-            return len(self.pipeline.checkpoints()) > 0
-
+        # The periodic sync fails due to bad credentials, so `periodic` must not
+        # report a UUID.  The second failure means that the pipeline has dealt with
+        # the first one.
         wait_for_condition(
-            "checkpoint is created",
-            checkpoint_exists,
-            timeout_s=30.0,
-            poll_interval_s=0.5,
+            "two periodic syncs fail",
+            lambda: counter_total(self.pipeline, "checkpoint_sync_push_failures") >= 2,
         )
-
-        # Wait long enough for the periodic sync to have attempted (and failed).
-        time.sleep(15)
-
-        # The periodic sync should have failed due to bad credentials.
-        # `periodic` must be None — a failed sync should not report a UUID.
-        status = self.pipeline.client.sync_checkpoint_status(self.pipeline.name)
+        status = self._sync_status()
         print(f"sync_status after failed periodic sync: {status}", file=sys.stderr)
         self.assertIsNone(
             status.get("periodic"),
@@ -570,7 +512,7 @@ class TestCheckpointSync(SharedTestPipeline):
                         self.pipeline.name, endpoint=UNREACHABLE_ENDPOINT
                     )
                 ),
-                checkpoint_interval="60s",
+                checkpoint_interval=NO_AUTOMATIC_CHECKPOINTS,
             )
         )
         self.pipeline.start()
@@ -587,8 +529,6 @@ class TestCheckpointSync(SharedTestPipeline):
         wait_for_condition(
             f"checkpoint sync '{uuid}' is reported as running",
             sync_is_running,
-            timeout_s=30.0,
-            poll_interval_s=0.2,
         )
 
         # Requesting the same checkpoint again while it is syncing coalesces
@@ -625,7 +565,7 @@ class TestCheckpointSync(SharedTestPipeline):
                 hosts=FELDERA_TEST_NUM_HOSTS,
                 fault_tolerance_model=FaultToleranceModel.AtLeastOnce,
                 storage=Storage(config=storage_cfg(self.pipeline.name, auth_err=True)),
-                checkpoint_interval="60s",
+                checkpoint_interval=NO_AUTOMATIC_CHECKPOINTS,
             )
         )
         self.pipeline.start()
@@ -636,7 +576,7 @@ class TestCheckpointSync(SharedTestPipeline):
         uuid = self.pipeline.sync_checkpoint()
         self.assertEqual(str(uuid), str(chk_uuid))
 
-        status, _ = self._drain_sync(uuid)
+        status = self._drain_sync(uuid)
         self.assertEqual(
             (status.get("failure") or {}).get("uuid"),
             uuid,
@@ -649,7 +589,7 @@ class TestCheckpointSync(SharedTestPipeline):
         # the second sync in `running`; `test_sync_status_in_flight` covers that
         # against an endpoint that cannot answer.
         self.assertEqual(self.pipeline.sync_checkpoint(), uuid)
-        status, _ = self._drain_sync(uuid)
+        status = self._drain_sync(uuid)
         self.assertEqual(
             (status.get("failure") or {}).get("uuid"),
             uuid,
@@ -720,7 +660,7 @@ class TestCheckpointSync(SharedTestPipeline):
         standby.start_standby()
 
         # Wait for standby to pull at least one checkpoint (from read_bucket).
-        self._wait_for_standby_checkpoint_pull(standby, timeout_s=120)
+        self._wait_for_standby_checkpoint_pull(standby)
 
         # Step 4: main pipeline inserts data and pushes multiple checkpoints
         # to its own bucket.
@@ -731,7 +671,6 @@ class TestCheckpointSync(SharedTestPipeline):
             self.pipeline.wait_for_completion()
             self.pipeline.checkpoint(wait=True)
             self.pipeline.sync_checkpoint(wait=True)
-            time.sleep(0.2)
 
         expected = list(self.pipeline.query("SELECT * FROM v0"))
         print(
@@ -743,14 +682,12 @@ class TestCheckpointSync(SharedTestPipeline):
         # Step 5: activate standby — it should have tracked the latest bucket
         # checkpoint by now.
         try:
-            assert standby.status() == PipelineStatus.STANDBY
+            assert settled_status(standby) == PipelineStatus.STANDBY
             # activate() blocks until the manager reports RUNNING or
             # AwaitingApproval, so check the result. Do not wait on the
             # "pipeline activated" log line instead: it is logged once, and the
             # manager's bounded log buffer evicts it under trace noise.
-            status = standby.activate(
-                timeout_s=(pull_interval * extra_ckpts) + ACTIVATE_PULL_BUDGET_S
-            )
+            status = standby.activate()
             assert status == PipelineStatus.RUNNING, (
                 f"standby activation stopped at {status}, not RUNNING"
             )
@@ -801,12 +738,10 @@ class TestCheckpointSync(SharedTestPipeline):
 
         self._insert_data_and_wait()
         self.pipeline.checkpoint(wait=True)
-        time.sleep(1)
         uuid1 = self._sync_and_verify()
 
         self._insert_data_and_wait()
         self.pipeline.checkpoint(wait=True)
-        time.sleep(1)
         uuid2 = self._sync_and_verify()
 
         remote = self.pipeline.remote_checkpoints()

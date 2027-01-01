@@ -27,7 +27,7 @@ from feldera.testutils import (
     unique_pipeline_name,
 )
 from tests import TEST_CLIENT
-from tests.utils import advance_clock_and_wait_for_view
+from tests.utils import advance_clock_and_wait_for_view, settled_status
 
 # `2030-01-01T00:00:00Z` in milliseconds since epoch.  A fixed anchor, so
 # every assertion in this test can use literal values.
@@ -76,7 +76,7 @@ class TestClockTimezoneOffset(unittest.TestCase):
         try:
             pipeline.start()
             try:
-                self.assertEqual(pipeline.status(), PipelineStatus.RUNNING)
+                self.assertEqual(settled_status(pipeline), PipelineStatus.RUNNING)
 
                 # NOW() is the anchor shifted by the timezone offset.
                 resp = advance_clock_and_wait_for_view(pipeline, 0, "v", "t")

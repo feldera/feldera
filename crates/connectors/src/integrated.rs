@@ -217,6 +217,7 @@ pub fn create_integrated_input_endpoint(
     any(test, feature = "testing"),
     any(feature = "with-deltalake", feature = "with-iceberg")
 ))]
+#[deny(clippy::disallowed_methods)]
 pub(crate) mod tests {
     use super::*;
     use feldera_adapterlib::test::{ConnectorTestEngine, MockInputConsumer};

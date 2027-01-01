@@ -150,6 +150,7 @@ impl From<BalancerError> for Error {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::io::{Error as IOError, ErrorKind};
 

@@ -147,8 +147,6 @@ class TestAdaptiveJoins(unittest.TestCase):
             wait_for_condition(
                 "all balancer_policy values are shard after uniform load",
                 all_sharded,
-                timeout_s=120.0,
-                poll_interval_s=0.5,
             )
 
             # Heavy skew on a single join key to trigger (balance, broadcast).
@@ -165,8 +163,6 @@ class TestAdaptiveJoins(unittest.TestCase):
             wait_for_condition(
                 "skewed join uses balance on one stream and broadcast on another",
                 skew_policies,
-                timeout_s=180.0,
-                poll_interval_s=0.5,
             )
 
             print("Stopping pipeline to modify SQL")
@@ -202,8 +198,6 @@ class TestAdaptiveJoins(unittest.TestCase):
             wait_for_condition(
                 "three-way cluster: extra input stays broadcast with the other probe",
                 cluster_policies,
-                timeout_s=180.0,
-                poll_interval_s=0.5,
             )
 
             pipeline.stop(force=False)
@@ -223,8 +217,6 @@ class TestAdaptiveJoins(unittest.TestCase):
             wait_for_condition(
                 "all balancer_policy values return to shard after dilution",
                 all_sharded,
-                timeout_s=180.0,
-                poll_interval_s=0.5,
             )
 
         finally:

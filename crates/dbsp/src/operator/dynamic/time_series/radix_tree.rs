@@ -373,6 +373,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub(in crate::operator) mod test {
 
     use super::RadixTreeCursor;

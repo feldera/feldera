@@ -455,6 +455,7 @@ impl crate::sensitive::SensitiveValues for NatsOutputConfig {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use serde_json::json;

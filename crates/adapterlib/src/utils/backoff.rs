@@ -22,6 +22,7 @@ pub fn calculate_backoff_delay(retry_count: u32) -> Duration {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::calculate_backoff_delay;
     use std::time::Duration;

@@ -119,6 +119,7 @@ pub struct InputChecksums {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::collections::{HashMap, HashSet};
 

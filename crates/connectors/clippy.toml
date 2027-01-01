@@ -7,3 +7,40 @@
 disallowed-types = [
     { path = "tokio_postgres::error::Error", reason = "wrap it in feldera_types::library_error::LibraryError at the boundary" },
 ]
+
+# Test modules must not use real time: a test that does fails on a busy machine. Each test
+# module denies `clippy::disallowed_methods`, and the workspace allows it elsewhere.
+# scripts/check-test-lints.py keeps the attributes in place. It also keeps this list the same
+# in clippy.toml and crates/connectors/clippy.toml, because clippy reads only the nearest file.
+#
+# What to use instead: CONTRIBUTING.md, "Tests and time".
+disallowed-methods = [
+    # sleeps
+    { path = "std::thread::sleep", reason = "wait for the event: `feldera_test::wait`, a channel, a barrier" },
+    { path = "std::thread::park_timeout", reason = "wait for the event: `feldera_test::wait`, a channel, a barrier" },
+    { path = "tokio::time::sleep", reason = "wait for the event, or `start_paused = true` and `tokio::time::advance`" },
+    { path = "tokio::time::sleep_until", reason = "wait for the event, or `start_paused = true` and `tokio::time::advance`" },
+    { path = "tokio::time::interval", reason = "wait for the event, or `start_paused = true` and `tokio::time::advance`" },
+    { path = "tokio::time::interval_at", reason = "wait for the event, or `start_paused = true` and `tokio::time::advance`" },
+    # time limits
+    { path = "tokio::time::timeout", reason = "use `feldera_test::completes`" },
+    { path = "tokio::time::timeout_at", reason = "use `feldera_test::completes`" },
+    { path = "std::sync::mpsc::Receiver::recv_timeout", reason = "use `feldera_test::recv`" },
+    { path = "std::sync::Condvar::wait_timeout", reason = "use `Condvar::wait_while`" },
+    { path = "std::sync::Condvar::wait_timeout_while", reason = "use `Condvar::wait_while`" },
+    { path = "crossbeam_channel::Receiver::recv_timeout", reason = "use `feldera_test::wait` until the channel has a message" },
+    { path = "crossbeam_utils::sync::Parker::park_timeout", reason = "use `feldera_test::wait`" },
+    { path = "std::net::TcpStream::connect_timeout", reason = "use `TcpStream::connect`" },
+    { path = "tokio::runtime::Runtime::shutdown_timeout", reason = "use `Runtime::shutdown_background`, or drop the runtime" },
+    # clocks
+    { path = "std::time::Instant::now", reason = "assert a count, an order or a state, or inject a clock" },
+    { path = "std::time::Instant::elapsed", reason = "assert a count, an order or a state, or inject a clock" },
+    { path = "tokio::time::Instant::now", reason = "use `feldera_test::paused_now`, or assert a count, an order or a state" },
+    { path = "tokio::time::Instant::elapsed", reason = "use `feldera_test::paused_now`, or assert a count, an order or a state" },
+    { path = "std::time::SystemTime::now", reason = "use a fixed time, or inject a clock" },
+    { path = "std::time::SystemTime::elapsed", reason = "use a fixed time, or inject a clock" },
+    { path = "chrono::Utc::now", reason = "use a fixed time, or inject a clock", allow-invalid = true },
+    { path = "chrono::Local::now", reason = "use a fixed time, or inject a clock", allow-invalid = true },
+    { path = "jiff::Timestamp::now", reason = "use a fixed time, or inject a clock", allow-invalid = true },
+    { path = "jiff::Zoned::now", reason = "use a fixed time, or inject a clock", allow-invalid = true },
+]

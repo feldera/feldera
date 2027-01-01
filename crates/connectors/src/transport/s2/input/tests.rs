@@ -4,6 +4,7 @@ use feldera_adapterlib::ConnectorMetadata;
 use feldera_adapterlib::catalog::StagedBuffers;
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::ParseError;
+use feldera_adapterlib::test::{async_wait, completes};
 use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::config::FtModel;
 use futures::stream;
@@ -11,7 +12,6 @@ use rmpv::Value as RmpValue;
 use s2_sdk::types::{FencingToken, ValidationError};
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard};
-use tokio::time::{Duration, timeout};
 
 /// The input reports the endpoint reference when the SDK rejects the endpoint scheme.
 #[test]
@@ -35,7 +35,7 @@ fn open_redacts_basin_on_invalid_endpoint() {
 }
 
 /// A runtime error from the worker goes through the endpoint redactor.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn runtime_error_redacts_the_endpoint_value() {
     let value = "private-host.example";
     let reference = "${secret:kubernetes:s2-input/host}";
@@ -51,7 +51,7 @@ async fn runtime_error_redacts_the_endpoint_value() {
         let (sender, receiver) = unbounded_channel();
         let consumer = RecordingConsumer::new();
         consumer.allow_errors();
-        let handle = tokio::spawn(S2Reader::worker_task_with_backoff(
+        let handle = tokio::spawn(S2Reader::worker_task(
             S2InputEndpoint::new(basic_config(S2StartFrom::Beginning), redactor.clone()).unwrap(),
             S2CheckpointMetadata {
                 seq_num_range: 0..0,
@@ -61,13 +61,9 @@ async fn runtime_error_redacts_the_endpoint_value() {
             Box::new(consumer.clone()),
             Box::new(RecordingParser::new()),
             receiver,
-            BackoffConfig {
-                initial: Duration::from_secs(3600),
-                max: Duration::from_secs(3600),
-            },
         ));
         sender.send(InputReaderCommand::Extend).unwrap();
-        wait_for(|| consumer.error_count() == 1).await;
+        wait_for("the error", || consumer.error_count() == 1).await;
         let (is_fatal, text) = consumer.errors()[0].clone();
         assert_eq!(is_fatal, fatal);
         assert!(text.contains(reference) && !text.contains(value), "{text}");
@@ -168,7 +164,7 @@ fn resolved_zero_uses_absolute_sequence_zero() {
     assert!(matches!(input.start.from, ReadFrom::TailOffset(0)));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn empty_unresolved_checkpoint_reuses_configured_start_from() {
     // A checkpoint taken before the start position was resolved must not force the
     // live reader to read from absolute sequence 0; the configured start_from still
@@ -201,7 +197,7 @@ async fn empty_unresolved_checkpoint_reuses_configured_start_from() {
         })
         .unwrap();
     sender.send(InputReaderCommand::Extend).unwrap();
-    wait_for(|| stream.read_inputs().len() == 1).await;
+    wait_for("the read of the stream", || stream.read_inputs().len() == 1).await;
     assert!(matches!(
         stream.read_inputs()[0].start.from,
         ReadFrom::SeqNum(5)
@@ -210,7 +206,7 @@ async fn empty_unresolved_checkpoint_reuses_configured_start_from() {
     handle.await.unwrap().unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resolved_tail_is_anchored_before_first_queue_checkpoint() {
     // The tail must be resolved (and the position anchored) before a Queue can emit a
     // replayable checkpoint, so an empty checkpoint carries the resolved sequence
@@ -234,20 +230,20 @@ async fn resolved_tail_is_anchored_before_first_queue_checkpoint() {
     );
 
     sender.send(InputReaderCommand::Extend).unwrap();
-    wait_for(|| stream.read_inputs().len() == 1).await;
+    wait_for("the read of the stream", || stream.read_inputs().len() == 1).await;
     sender
         .send(InputReaderCommand::Queue {
             checkpoint_requested: false,
         })
         .unwrap();
-    wait_for(|| !consumer.extended().is_empty()).await;
+    wait_for("the step", || !consumer.extended().is_empty()).await;
     assert_eq!(consumer.extended()[0].seq_num_range, 7..7);
     assert!(consumer.extended()[0].position_resolved);
     sender.send(InputReaderCommand::Disconnect).unwrap();
     handle.await.unwrap().unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tail_transient_recovers_and_starts_from_resolved_zero() {
     let stream = Arc::new(FakeS2Stream::new(vec![
         FakeAction::Tail(Err(retryable_error())),
@@ -269,8 +265,8 @@ async fn tail_transient_recovers_and_starts_from_resolved_zero() {
     );
 
     sender.send(InputReaderCommand::Extend).unwrap();
-    wait_for(|| consumer.error_count() >= 1).await;
-    wait_for(|| stream.read_inputs().len() == 1).await;
+    wait_for("the error", || consumer.error_count() >= 1).await;
+    wait_for("the read of the stream", || stream.read_inputs().len() == 1).await;
     assert!(!consumer.errors()[0].0);
     assert!(matches!(
         stream.read_inputs()[0].start.from,
@@ -280,7 +276,7 @@ async fn tail_transient_recovers_and_starts_from_resolved_zero() {
     handle.await.unwrap().unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn live_setup_and_midstream_transients_recover() {
     let stream = Arc::new(FakeS2Stream::new(vec![
         FakeAction::Session(Err(retryable_error())),
@@ -311,13 +307,13 @@ async fn live_setup_and_midstream_transients_recover() {
     );
 
     sender.send(InputReaderCommand::Extend).unwrap();
-    wait_for(|| parser.data() == b"ab".to_vec()).await;
+    wait_for("the records", || parser.data() == b"ab".to_vec()).await;
     assert!(consumer.errors().iter().any(|(fatal, _)| !fatal));
     sender.send(InputReaderCommand::Disconnect).unwrap();
     handle.await.unwrap().unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn live_none_reconnects() {
     let stream = Arc::new(FakeS2Stream::new(vec![
         FakeAction::Session(Ok(FakeSession::Events(vec![Ok(batch(
@@ -347,12 +343,12 @@ async fn live_none_reconnects() {
     );
 
     sender.send(InputReaderCommand::Extend).unwrap();
-    wait_for(|| parser.data() == b"ab".to_vec()).await;
+    wait_for("the records", || parser.data() == b"ab".to_vec()).await;
     sender.send(InputReaderCommand::Disconnect).unwrap();
     handle.await.unwrap().unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn queue_responds_while_retrying() {
     let stream = Arc::new(FakeS2Stream::new(vec![
         FakeAction::Session(Ok(FakeSession::Events(vec![
@@ -365,7 +361,7 @@ async fn queue_responds_while_retrying() {
     let consumer = RecordingConsumer::new();
     consumer.allow_errors();
     let handle = spawn_worker(
-        stream,
+        stream.clone(),
         consumer.clone(),
         receiver,
         S2CheckpointMetadata {
@@ -376,14 +372,15 @@ async fn queue_responds_while_retrying() {
     );
 
     sender.send(InputReaderCommand::Extend).unwrap();
-    wait_for(|| consumer.error_count() >= 1).await;
+    wait_for("the error", || consumer.error_count() >= 1).await;
     sender
         .send(InputReaderCommand::Queue {
             checkpoint_requested: false,
         })
         .unwrap();
-    wait_for(|| !consumer.extended().is_empty()).await;
+    wait_for("the step", || !consumer.extended().is_empty()).await;
     assert_eq!(consumer.extended()[0].seq_num_range, 0..1);
+    assert_eq!(stream.session_attempts(), 1, "the retry came first");
     sender.send(InputReaderCommand::Disconnect).unwrap();
     handle.await.unwrap().unwrap();
 }
@@ -397,25 +394,21 @@ async fn pause_cancels_retry_backoff_and_extend_restarts() {
     let (sender, receiver) = unbounded_channel();
     let consumer = RecordingConsumer::new();
     consumer.allow_errors();
-    // Use the production backoff with a virtual clock. The other tests' 1 ms
-    // backoff can expire while wait_for() advances time by its 1 ms poll interval.
-    let handle = tokio::spawn(S2Reader::worker_task_with_backoff(
-        S2InputEndpoint::new(basic_config(S2StartFrom::Beginning), Arc::default()).unwrap(),
+    let handle = spawn_worker(
+        stream.clone(),
+        consumer.clone(),
+        receiver,
         S2CheckpointMetadata {
             seq_num_range: 0..0,
             position_resolved: true,
         },
-        stream.clone(),
-        Box::new(consumer.clone()),
-        Box::new(RecordingParser::new()),
-        receiver,
-        BackoffConfig::default(),
-    ));
+        S2StartFrom::Beginning,
+    );
 
     sender.send(InputReaderCommand::Extend).unwrap();
     // An attempted session alone does not mean the worker has handled its error
     // and entered ErrorRetrying. Wait for the error to reach the consumer first.
-    wait_for(|| consumer.error_count() == 1).await;
+    wait_for("the error", || consumer.error_count() == 1).await;
     assert_eq!(stream.session_attempts(), 1);
     sender.send(InputReaderCommand::Pause).unwrap();
     // Commands are processed in order, so this Queue's completion acknowledges
@@ -425,16 +418,23 @@ async fn pause_cancels_retry_backoff_and_extend_restarts() {
             checkpoint_requested: false,
         })
         .unwrap();
-    wait_for(|| consumer.extended().len() == 1).await;
-    tokio::time::sleep(RECONNECT_MAX_BACKOFF * 2).await;
+    wait_for("the step", || consumer.extended().len() == 1).await;
+    tokio::time::advance(RECONNECT_MAX_BACKOFF * 2).await;
+    // A retry that the pause left behind is due now, so the worker takes it before it is idle.
+    sender
+        .send(InputReaderCommand::Queue {
+            checkpoint_requested: false,
+        })
+        .unwrap();
+    wait_for("the second step", || consumer.extended().len() == 2).await;
     assert_eq!(stream.session_attempts(), 1);
     sender.send(InputReaderCommand::Extend).unwrap();
-    wait_for(|| stream.session_attempts() == 2).await;
+    wait_for("the second session", || stream.session_attempts() == 2).await;
     sender.send(InputReaderCommand::Disconnect).unwrap();
     handle.await.unwrap().unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fatal_setup_error_stops() {
     let stream = Arc::new(FakeS2Stream::new(vec![FakeAction::Session(Err(
         fatal_error(),
@@ -454,12 +454,12 @@ async fn fatal_setup_error_stops() {
     );
 
     sender.send(InputReaderCommand::Extend).unwrap();
-    wait_for(|| consumer.error_count() == 1).await;
+    wait_for("the error", || consumer.error_count() == 1).await;
     assert!(consumer.errors()[0].0);
     handle.await.unwrap().unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn live_gap_duplicate_or_tail_mismatch_is_fatal() {
     for (records, tail) in [
         (vec![(1, b"gap" as &[u8])], None),
@@ -484,13 +484,13 @@ async fn live_gap_duplicate_or_tail_mismatch_is_fatal() {
             S2StartFrom::Beginning,
         );
         sender.send(InputReaderCommand::Extend).unwrap();
-        wait_for(|| consumer.error_count() == 1).await;
+        wait_for("the error", || consumer.error_count() == 1).await;
         assert!(consumer.errors()[0].0);
         handle.await.unwrap().unwrap();
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn replay_partial_transient_resumes_without_duplicates() {
     let stream = Arc::new(FakeS2Stream::new(vec![
         FakeAction::Session(Ok(FakeSession::Events(vec![
@@ -528,7 +528,7 @@ async fn replay_partial_transient_resumes_without_duplicates() {
             data: RmpValue::Nil,
         })
         .unwrap();
-    wait_for(|| consumer.replayed_count() == 1).await;
+    wait_for("the replay", || consumer.replayed_count() == 1).await;
     sender.send(InputReaderCommand::Disconnect).unwrap();
     handle.await.unwrap().unwrap();
     assert_eq!(parser.data(), b"abc".to_vec());
@@ -541,7 +541,7 @@ async fn replay_partial_transient_resumes_without_duplicates() {
 
 /// A replayed record that cannot be flushed into the circuit is a fatal error,
 /// and the replay stops there.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn replay_flush_failure_is_fatal() {
     let stream = Arc::new(FakeS2Stream::new(vec![FakeAction::Session(Ok(
         FakeSession::Events(vec![Ok(batch(vec![(0, b"a"), (1, b"b")], None))]),
@@ -571,9 +571,8 @@ async fn replay_flush_failure_is_fatal() {
             data: RmpValue::Nil,
         })
         .unwrap();
-    let error = timeout(Duration::from_secs(1), handle)
+    let error = completes("the end of the failed replay", handle)
         .await
-        .expect("the replay continued after a failed flush")
         .unwrap()
         .unwrap_err();
     assert!(format!("{error:#}").contains("flush failed"), "{error:#}");
@@ -581,7 +580,7 @@ async fn replay_flush_failure_is_fatal() {
     assert_eq!(consumer.replayed_count(), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn replay_gap_short_and_read_unwritten_are_fatal() {
     let cases = vec![
         (
@@ -627,9 +626,8 @@ async fn replay_gap_short_and_read_unwritten_are_fatal() {
                 data: RmpValue::Nil,
             })
             .unwrap();
-        timeout(Duration::from_secs(1), handle)
+        completes(&format!("the end of replay {case_index}"), handle)
             .await
-            .unwrap_or_else(|_| panic!("replay fatal case {case_index} timed out"))
             .unwrap()
             .unwrap_err();
     }
@@ -660,17 +658,13 @@ fn spawn_worker_with_parser(
     metadata: S2CheckpointMetadata,
     start_from: S2StartFrom,
 ) -> JoinHandle<Result<(), AnyError>> {
-    tokio::spawn(S2Reader::worker_task_with_backoff(
+    tokio::spawn(S2Reader::worker_task(
         S2InputEndpoint::new(basic_config(start_from), Arc::default()).unwrap(),
         metadata,
         stream,
         Box::new(consumer),
         Box::new(parser),
         receiver,
-        BackoffConfig {
-            initial: Duration::from_millis(1),
-            max: Duration::from_millis(2),
-        },
     ))
 }
 
@@ -705,14 +699,9 @@ fn batch(records: Vec<(u64, &[u8])>, tail: Option<u64>) -> S2Batch {
     }
 }
 
-async fn wait_for(mut condition: impl FnMut() -> bool) {
-    timeout(Duration::from_secs(1), async move {
-        while !condition() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("timed out waiting for condition");
+/// Waits until `condition` holds. Between two checks, every task runs until it is idle.
+async fn wait_for(what: &str, condition: impl Fn() -> bool) {
+    async_wait(what, || async { condition() }).await.unwrap();
 }
 
 enum FakeAction {

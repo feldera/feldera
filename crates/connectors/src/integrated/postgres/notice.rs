@@ -55,6 +55,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::log_notice_parts;
     use crate::test::log_capture::Log;

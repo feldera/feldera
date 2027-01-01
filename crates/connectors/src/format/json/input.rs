@@ -591,6 +591,7 @@ impl JsonSplitter {
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test {
     #[cfg(test)]
     use super::JsonSplitter;

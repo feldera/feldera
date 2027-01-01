@@ -13,6 +13,7 @@
 import { createRawSnippet } from 'svelte'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { render } from 'vitest-browser-svelte'
+import { nextFrames } from '#lib/functions/vitest/eventLoop.ts'
 import PinnedSections, { pinnedPeekHeightPixels } from './PinnedSections.svelte'
 
 const SCREEN = 400
@@ -76,7 +77,7 @@ const renderPinned = async () => {
   // `stickyBottom` comes from the measured height, so it is set a frame after the
   // sections are in place.
   await expect.poll(() => wrapper.style.bottom).not.toBe('')
-  await new Promise((settled) => requestAnimationFrame(() => requestAnimationFrame(settled)))
+  await nextFrames(2)
   return {
     wrapper,
     tall: wrapper.querySelector<HTMLElement>('[data-testid=section-tall]')!,

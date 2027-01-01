@@ -7,3 +7,6 @@ publish = false
 [dependencies]
 dbsp = { path = "../../../crates/dbsp", default-features = false }
 feldera-sqllib = { workspace = true }
+
+[lints]
+workspace = true

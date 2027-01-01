@@ -425,6 +425,7 @@ pub(crate) fn visit_sensitive_config(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

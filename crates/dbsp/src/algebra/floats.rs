@@ -470,6 +470,7 @@ impl From<F64> for F32 {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use rkyv::Deserialize;
 

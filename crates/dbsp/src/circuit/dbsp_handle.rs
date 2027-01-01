@@ -6,11 +6,13 @@ use crate::circuit::metrics::{DBSP_STEP, DBSP_STEP_LATENCY_MICROSECONDS};
 use crate::circuit::operator_traits::OperatorCheckpoint;
 use crate::circuit::schedule::CommitProgress;
 use crate::circuit::{bootstrap::ConcurrentRestoreOutcome, circuit_builder::CircuitHandle};
-use crate::operator::communication::ExchangeTls;
+use crate::operator::communication::{ExchangeTimes, ExchangeTls};
 use crate::operator::dynamic::balance::{BalancerHint, PartitioningPolicy};
+use crate::profile::clock::{SystemClock, ThreadClock};
 use crate::storage::backend::StorageError;
 use crate::storage::file::RuntimeVersion;
 use crate::trace::spine_async::MAX_LEVEL0_BATCH_SIZE_RECORDS;
+use crate::utils::ProcessMemory;
 use crate::{
     Error as DbspError, RootCircuit, Runtime, RuntimeError, circuit::runtime::RuntimeHandle,
     profile::Profiler,
@@ -163,6 +165,15 @@ pub struct CircuitConfig {
     /// which connects to a reused address, cannot deliver to this one.  The nil
     /// UUID by default.
     pub exchange_uuid: Uuid,
+
+    /// How long exchange connections wait.
+    pub(crate) exchange_times: ExchangeTimes,
+
+    /// Where the runtime reads the memory sizes of the process.
+    pub(crate) process_memory: ProcessMemory,
+
+    /// The clock that the CPU profiles of the workers read.
+    pub(crate) thread_clock: Arc<dyn ThreadClock>,
 }
 
 /// Returns the chunk size for splitter operators, in records.
@@ -411,6 +422,9 @@ impl CircuitConfig {
             exchange_listener: None,
             exchange_tls: None,
             exchange_uuid: Uuid::nil(),
+            exchange_times: ExchangeTimes::default(),
+            process_memory: ProcessMemory::default(),
+            thread_clock: Arc::new(SystemClock),
         }
     }
 
@@ -507,6 +521,18 @@ impl CircuitConfig {
 
     pub fn with_balancer_balance_tax(mut self, tax: f64) -> Self {
         self.dev_tweaks.balancer_balance_tax = Some(tax);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_process_memory(mut self, process_memory: &ProcessMemory) -> Self {
+        self.process_memory = process_memory.clone();
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_thread_clock(mut self, thread_clock: Arc<dyn ThreadClock>) -> Self {
+        self.thread_clock = thread_clock;
         self
     }
 
@@ -2922,13 +2948,14 @@ impl CheckpointPublisher {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub(crate) mod tests {
+    use feldera_test::{default_timeout, recv};
     use feldera_types::size::ConfigSize;
     use std::fs::{File, create_dir_all};
     use std::io;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
     use std::{fs, vec};
 
     use super::{CHECKPOINT_THREAD_CACHE_BYTES, CheckpointPublisher, CircuitStorageConfig};
@@ -3146,11 +3173,12 @@ pub(crate) mod tests {
     #[test]
     fn test_panic_no_deadlock() {
         let (mut handle, _) = Runtime::init_circuit(4, |circuit| {
-            circuit.add_source(Generator::new(|| {
+            circuit.add_source(Generator::new(|| -> usize {
                 if Runtime::worker_index() == 1 {
                     panic!()
-                } else {
-                    std::thread::sleep(Duration::MAX)
+                }
+                loop {
+                    std::thread::park()
                 }
             }));
             Ok(())
@@ -3191,9 +3219,7 @@ pub(crate) mod tests {
         })
         .unwrap();
 
-        panic_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("timed out waiting for panic task to complete");
+        recv("the panic", &panic_rx);
 
         // Call on another thread, so that a hang fails the test instead of
         // stalling it forever.
@@ -3201,9 +3227,7 @@ pub(crate) mod tests {
         std::thread::spawn(move || {
             let _ = tx.send(handle.get_current_balancer_policies());
         });
-        let result = rx
-            .recv_timeout(Duration::from_secs(30))
-            .expect("unicast_command hung after a background panic");
+        let result = recv("the answer of the command", &rx);
         assert!(
             matches!(
                 result,
@@ -3241,9 +3265,7 @@ pub(crate) mod tests {
         })
         .unwrap();
 
-        panic_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("timed out waiting for panic task to complete");
+        recv("the panic", &panic_rx);
 
         if let DbspError::Runtime(err) = handle.transaction().unwrap_err() {
             println!("error: {err}");
@@ -3314,9 +3336,10 @@ pub(crate) mod tests {
         std::thread::spawn(move || {
             let _ = result_sender.send(handle.transaction());
         });
-        let result = result_receiver
-            .recv_timeout(Duration::from_secs(60))
-            .expect("the step hung on a worker waiting for a panicked merger");
+        let result = recv(
+            "the step, in which a worker waits for a panicked merger",
+            &result_receiver,
+        );
 
         let Err(DbspError::Runtime(RuntimeError::WorkerPanic { panic_info })) = result else {
             panic!("the step should fail with the merger's panic, but returned {result:?}");
@@ -3338,7 +3361,7 @@ pub(crate) mod tests {
     /// Spawns a tokio merger task that hammers `Runtime::tokio_merger_runtime`
     /// in a tight loop, then drops the `DBSPHandle` on a side thread and
     /// asserts that:
-    /// - the drop completes within a timeout (regressing commit 1 would deadlock
+    /// - the drop completes (regressing commit 1 would deadlock
     ///   the blocking pool against the held mutex), and
     /// - the task exits cleanly via the `None` arm (regressing commit 2 would
     ///   panic on `.expect()` and the clean-exit signal would never arrive).
@@ -3380,9 +3403,7 @@ pub(crate) mod tests {
         })
         .unwrap();
 
-        ready_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("merger task did not start");
+        recv("the start of the merger task", &ready_rx);
 
         let (drop_done_tx, drop_done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -3390,12 +3411,11 @@ pub(crate) mod tests {
             let _ = drop_done_tx.send(());
         });
 
-        drop_done_rx
-            .recv_timeout(Duration::from_secs(30))
-            .expect("DBSPHandle::drop deadlocked");
-        task_done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("merger task did not exit cleanly via the None arm");
+        recv("the end of DBSPHandle::drop", &drop_done_rx);
+        recv(
+            "the clean exit of the merger task via the None arm",
+            &task_done_rx,
+        );
     }
 
     // Kill the runtime.
@@ -4454,7 +4474,6 @@ pub(crate) mod tests {
         use crate::circuit::metadata::{MetaItem, SPINE_BATCHES_COUNT};
         use crate::trace::spine_async::MIN_LEVEL0_MERGE_BATCHES;
         use crate::utils::Tup2;
-        use std::time::Duration;
 
         // Stay below the number of batches that makes a spine merge on its own,
         // so that every batch is still waiting when compaction is requested.
@@ -4511,7 +4530,7 @@ pub(crate) mod tests {
 
         // Request a full compaction and block until all spines converge.
         dbsp.start_compaction().unwrap();
-        dbsp.wait_for_compaction(Duration::from_secs(60)).unwrap();
+        dbsp.wait_for_compaction(default_timeout()).unwrap();
 
         // After convergence every spine must have at most one batch.
         let counts_after = batch_counts(&mut dbsp);

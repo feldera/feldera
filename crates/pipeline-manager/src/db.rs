@@ -7,6 +7,7 @@ pub mod probe;
 pub(crate) mod storage;
 pub mod storage_postgres;
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub(crate) mod test;
 pub(crate) mod transaction;
 pub mod types;

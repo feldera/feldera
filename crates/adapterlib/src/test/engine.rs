@@ -14,7 +14,7 @@ use arrow::datatypes::SchemaRef;
 use feldera_types::program_schema::Relation;
 
 use crate::catalog::{InputCollectionHandle, SerBatchReader};
-use crate::test::{Updates, ZSet, default_timeout_ms, wait};
+use crate::test::{Updates, ZSet, wait};
 
 /// What a shared suite case needs from an engine beyond the methods of the fixture.
 ///
@@ -196,35 +196,18 @@ pub trait TestCollection: Send + Sync {
 /// Waits until `collection` holds at least `count` rows, calling `flush` before each check,
 /// and returns its rows in the order of arrival.
 ///
-/// Panics if the rows do not arrive within [`default_timeout_ms`].
+/// Panics if the rows do not arrive within [`default_timeout_ms`](super::default_timeout_ms).
+#[track_caller]
 pub fn wait_for_rows(
     collection: &dyn TestCollection,
     count: usize,
-    flush: impl FnMut(),
-) -> Updates {
-    wait_for_rows_within(collection, count, default_timeout_ms(), flush)
-}
-
-/// Like [`wait_for_rows`], but panics if the rows do not arrive within `timeout_ms`.
-pub fn wait_for_rows_within(
-    collection: &dyn TestCollection,
-    count: usize,
-    timeout_ms: u64,
     mut flush: impl FnMut(),
 ) -> Updates {
-    wait(
-        || {
-            flush();
-            collection.len() >= count
-        },
-        timeout_ms,
-    )
-    .unwrap_or_else(|()| {
-        panic!(
-            "waited {timeout_ms} ms for {count} rows, but {} arrived",
-            collection.len()
-        )
-    });
+    wait(&format!("{count} rows"), || {
+        flush();
+        collection.len() >= count
+    })
+    .unwrap_or_else(|timeout| panic!("{timeout}; {} arrived", collection.len()));
     collection.updates().unwrap()
 }
 
@@ -240,6 +223,7 @@ pub struct InputOptions {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::sync::Arc;
 

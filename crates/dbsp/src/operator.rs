@@ -35,6 +35,7 @@ mod z1;
 mod accumulate_trace;
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod accumulate_trace_balanced;
 mod aggregate;
 mod asof_join;
@@ -53,6 +54,7 @@ mod join_range;
 pub mod neighborhood;
 mod non_incremental;
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod nonlinear_recursion_tests;
 mod recursive;
 pub mod sample;

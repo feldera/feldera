@@ -19,7 +19,8 @@ from feldera.enums import FaultToleranceModel
 from feldera.runtime_config import RuntimeConfig
 from feldera.testutils import FELDERA_TEST_NUM_HOSTS, FELDERA_TEST_NUM_WORKERS
 from tests import TEST_CLIENT, enterprise_only
-from tests.utils import DeltaTestLocation, wait_for_condition
+from tests.utils import DeltaTestLocation
+from tests.wait import wait_for_condition
 
 TABLE = "t"
 CONNECTOR = "delta_in"
@@ -92,7 +93,7 @@ def _run(pipeline_name: str, mode: str, extra_config: dict[str, object]) -> dict
         ).create_or_replace()
         pipeline.start()
         # Query before stopping: an ad-hoc query needs a live pipeline.
-        pipeline.wait_for_completion(force_stop=False, timeout_s=600)
+        pipeline.wait_for_completion()
         [counts] = list(
             pipeline.query(
                 f"SELECT COUNT(*) AS n, COUNT(DISTINCT id) AS n_distinct FROM {TABLE}"
@@ -182,8 +183,6 @@ def test_delta_input_distributed_resume(pipeline_name):
             wait_for_condition(
                 f"{n} rows ingested",
                 lambda: counts() == {"n": n, "n_distinct": n},
-                timeout_s=300.0,
-                poll_interval_s=1.0,
             )
 
         pipeline.start()

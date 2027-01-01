@@ -1,4 +1,3 @@
-import time
 import unittest
 
 from feldera.enums import PipelineStatus
@@ -7,10 +6,10 @@ from feldera.runtime_config import Resources
 from feldera.testutils import (
     ViewSpec,
     build_pipeline,
-    log,
     validate_outputs,
     unique_pipeline_name,
 )
+from tests.wait import log_duration, wait_for_condition
 
 # Add now() value to a table in a transaction.
 
@@ -32,31 +31,25 @@ def _clock_input_endpoint(pipeline: Pipeline):
     raise AssertionError(f"clock input endpoint 'now' not found; have {names!r}")
 
 
-def _wait_datagen_end_of_input(pipeline: Pipeline, *, timeout_s: float) -> None:
+def _wait_datagen_end_of_input(pipeline: Pipeline) -> None:
     """Wait for this test's bounded datagen input to read its final record."""
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if pipeline.input_connector_stats("t", "datagen").metrics.end_of_input:
-            return
-        time.sleep(1)
-    raise TimeoutError(f"datagen did not reach end of input within {timeout_s}s")
+    wait_for_condition(
+        "datagen reaches the end of its input",
+        lambda: pipeline.input_connector_stats("t", "datagen").metrics.end_of_input,
+        progress=lambda: pipeline.stats().global_metrics.progress_summary(),
+    )
 
 
-def _wait_clock_record_ticks(
-    pipeline: Pipeline, count: int, *, timeout_s: float
-) -> None:
+def _wait_clock_record_ticks(pipeline: Pipeline, count: int) -> None:
     """Wait until the clock connector's ingested record count increases by ``count``."""
     baseline = _clock_input_endpoint(pipeline).metrics.total_records
     assert baseline is not None
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        cur = _clock_input_endpoint(pipeline).metrics.total_records
-        if cur is not None and cur >= baseline + count:
-            return
-        time.sleep(0.25)
-    raise TimeoutError(
-        f"clock total_records did not increase by {count} within {timeout_s}s "
-        f"(baseline was {baseline})"
+    wait_for_condition(
+        f"the clock ingests {count} records more than {baseline}",
+        lambda: (
+            (_clock_input_endpoint(pipeline).metrics.total_records or 0)
+            >= baseline + count
+        ),
     )
 
 
@@ -126,24 +119,16 @@ class TestNow(unittest.TestCase):
         )
 
         pipeline.start()
-        start_time = time.monotonic()
-
-        pipeline.start_transaction()
-
-        _wait_datagen_end_of_input(pipeline, timeout_s=600)
-
-        elapsed = time.monotonic() - start_time
-        log(f"Datagen reached end of input in {elapsed}")
+        with log_duration("Reading the datagen input"):
+            pipeline.start_transaction()
+            _wait_datagen_end_of_input(pipeline)
 
         # Freeze the streaming NOW() input. The bounded datagen source has
         # reached EOI, and commit(wait=True) is the barrier for its transaction.
         pipeline.pause()
 
-        start_time = time.monotonic()
-        pipeline.commit_transaction(transaction_id=None, wait=True, timeout_s=600)
-
-        elapsed = time.monotonic() - start_time
-        log(f"Commit took {elapsed}")
+        with log_duration("Commit"):
+            pipeline.commit_transaction(transaction_id=None, wait=True)
 
         # Don't validate v_now which depends on the real-time clock.
         views = [view for view in views if view.name != "v_now"]
@@ -156,7 +141,7 @@ class TestNow(unittest.TestCase):
         runtime_cfg.clock_resolution_usecs = CLOCK_RESOLUTION_USECS_AFTER_RESTART
         pipeline.set_runtime_config(runtime_cfg)
         pipeline.start()
-        pipeline.wait_for_status(PipelineStatus.RUNNING, timeout=300)
+        pipeline.wait_for_status(PipelineStatus.RUNNING)
 
         assert (
             pipeline.runtime_config().clock_resolution_usecs
@@ -169,7 +154,7 @@ class TestNow(unittest.TestCase):
         # A tick changes `now_ts` in every row of `v`, so the step that
         # ingests it updates all INPUT_RECORDS rows.  That takes longer than
         # the 3s resolution, more so on a loaded CI node.
-        _wait_clock_record_ticks(pipeline, 1, timeout_s=120.0)
+        _wait_clock_record_ticks(pipeline, 1)
 
         validate_outputs(pipeline, tables, views)
 

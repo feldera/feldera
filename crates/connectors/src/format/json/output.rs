@@ -751,6 +751,7 @@ impl Encoder for JsonEncoder {
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test {
     use crate::{
         OutputFormat,
@@ -1822,6 +1823,7 @@ pub mod test {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod config_error_tests {
     use super::JsonOutputFormat;
     use crate::format::OutputFormat;

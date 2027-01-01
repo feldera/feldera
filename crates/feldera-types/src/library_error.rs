@@ -116,6 +116,7 @@ impl From<anyhow::Error> for LibraryError {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::LibraryError;
     use crate::secret_redaction::{SecretRedactor, secret_redactor};

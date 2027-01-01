@@ -1245,6 +1245,7 @@ pub(crate) async fn cleanup_sql_compilation(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::auth::TenantRecord;
 
@@ -1286,7 +1287,7 @@ mod test {
     /// accessed one is kept, and missing metadata never removes.
     #[test]
     fn stale_jar_decision() {
-        use crate::compiler::sql_compiler::{JAR_CACHE_RETENTION, decide_stale_jar};
+        use crate::compiler::sql_compiler::decide_stale_jar;
         use crate::compiler::util::CleanupDecision;
         let tempdir = tempfile::tempdir().unwrap();
         let jar_path = tempdir.path().join("a.jar");
@@ -1296,10 +1297,7 @@ mod test {
             decide_stale_jar("a.jar", Some(recent)),
             CleanupDecision::Keep { .. }
         ));
-        let old_time = std::time::SystemTime::now() - JAR_CACHE_RETENTION - JAR_CACHE_RETENTION;
-        let times = std::fs::FileTimes::new()
-            .set_accessed(old_time)
-            .set_modified(old_time);
+        let times = std::fs::FileTimes::new().set_accessed(std::time::SystemTime::UNIX_EPOCH);
         std::fs::File::options()
             .write(true)
             .open(&jar_path)

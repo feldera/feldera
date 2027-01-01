@@ -16,7 +16,6 @@ import json
 import logging
 import os
 import re
-import time
 import unittest
 from http import HTTPStatus
 from typing import Any, Dict, Iterable
@@ -24,6 +23,7 @@ from urllib.parse import quote, quote_plus
 
 import pytest
 import requests
+from feldera.enums import PipelineStatus
 from feldera.testutils import (
     FELDERA_TEST_NUM_HOSTS,
     FELDERA_TEST_NUM_WORKERS,
@@ -37,7 +37,8 @@ from tests import (
     TEST_CLIENT,
     unique_pipeline_name,
 )
-from tests.utils import runs_on_gen2, wait_for_condition, wait_for_records
+from tests.utils import runs_on_gen2, wait_for_records
+from tests.wait import WAIT_LIMIT_S, wait_for_condition
 
 API_PREFIX = "/v0"
 
@@ -49,13 +50,14 @@ VOLUME_ATTRIBUTES_CLASS = os.environ.get("FELDERA_TEST_VOLUME_ATTRIBUTES_CLASS")
 # Pipeline create (POST /pipelines) and replace or update (PUT/PATCH /pipelines/<name>).
 _PIPELINE_WRITE_PATH = re.compile(rf"^{API_PREFIX}/pipelines(/[^/?]+)?/?(\?.*)?$")
 
-# The 503 error codes that `http_request` retries, and for how long. With each
-# of them the manager did not apply the request: it could not connect to the
-# pipeline, or it could not get the keys that verify the bearer token.
+# The 503 error codes with which the manager did not apply the request: it could not
+# connect to the pipeline, or it could not get the keys that verify the bearer token.
 NOT_APPLIED_ERROR_CODES = frozenset(
     {"PipelineInteractionConnectFailed", "AuthProviderUnavailable"}
 )
-NOT_APPLIED_RETRY_S = 30.0
+# The pipeline did not answer in time, or closed the connection. It may have applied
+# the request.
+UNREACHABLE_ERROR_CODE = "PipelineInteractionUnreachable"
 
 logger = logging.getLogger(__name__)
 
@@ -108,10 +110,9 @@ def http_request(method: str, path: str, **kwargs) -> requests.Response:
     """
     Low-level request wrapper. Raises only on network errors.
 
-    The only retry is on a 503 with one of `NOT_APPLIED_ERROR_CODES`, for up
-    to `NOT_APPLIED_RETRY_S`. The manager did not apply the request, so
-    resending it is safe, even for ingress. Any other response, including
-    other 503s, is returned as is.
+    A 503 is retried if resending the request is safe: always with one of
+    `NOT_APPLIED_ERROR_CODES`, even for ingress, and for a GET also with
+    `UNREACHABLE_ERROR_CODE`. Any other response is returned as is.
 
     Args:
         method: HTTP method (GET, POST, etc.)
@@ -140,29 +141,36 @@ def http_request(method: str, path: str, **kwargs) -> requests.Response:
     }  # Merge, with custom headers taking precedence
 
     # Provide a default timeout to avoid hanging tests.
-    timeout = kwargs.pop("timeout", 30)
+    timeout = kwargs.pop("timeout", WAIT_LIMIT_S)
     kwargs["verify"] = FELDERA_REQUESTS_VERIFY
-    deadline = time.monotonic() + NOT_APPLIED_RETRY_S
-    while True:
+
+    # In a list, because a response with an error status is false.
+    def final_response() -> list[requests.Response]:
         resp = requests.request(
             method.upper(), url, headers=headers, timeout=timeout, **kwargs
         )
-        if not _is_not_applied(resp) or time.monotonic() >= deadline:
-            return resp
+        if not _is_safe_to_resend(method, resp):
+            return [resp]
         logger.warning("%s %s: %s; retrying", method.upper(), path, resp.text)
         resp.close()
-        time.sleep(0.5)
+        return []
+
+    [resp] = wait_for_condition(f"an answer to {method.upper()} {path}", final_response)
+    return resp
 
 
-def _is_not_applied(resp: requests.Response) -> bool:
-    """True if the manager answered 503 with one of `NOT_APPLIED_ERROR_CODES`."""
+def _is_safe_to_resend(method: str, resp: requests.Response) -> bool:
+    """True if the manager answered 503, and a second request can do no harm."""
     if resp.status_code != HTTPStatus.SERVICE_UNAVAILABLE:
         return False
     try:
         body = resp.json()
     except ValueError:
         return False
-    return isinstance(body, dict) and body.get("error_code") in NOT_APPLIED_ERROR_CODES
+    error_code = body.get("error_code") if isinstance(body, dict) else None
+    return error_code in NOT_APPLIED_ERROR_CODES or (
+        method.upper() == "GET" and error_code == UNREACHABLE_ERROR_CODE
+    )
 
 
 def get(path: str, **kw) -> requests.Response:
@@ -212,6 +220,27 @@ def start_pipeline(name: str, wait: bool = True):
     TEST_CLIENT.start_pipeline(name, wait=wait)
 
 
+# The statuses that a start can go through, in this order. A start skips some of them.
+_START_PHASES = [
+    PipelineStatus.STOPPED,
+    PipelineStatus.PROVISIONING,
+    PipelineStatus.INITIALIZING,
+    PipelineStatus.BOOTSTRAPPING,
+    PipelineStatus.CONCURRENTBOOTSTRAPPING,
+    PipelineStatus.SYNCHRONIZING,
+    PipelineStatus.RUNNING,
+]
+
+
+def start_up_to(pipeline, phase: PipelineStatus, **start_options):
+    """Start the pipeline, and return once it has reached `phase` or a later one."""
+    reached = _START_PHASES[_START_PHASES.index(phase) :]
+    pipeline.start(wait=False, **start_options)
+    wait_for_condition(
+        f"the start reaches {phase}", lambda: pipeline.status() in reached
+    )
+
+
 def resume_pipeline(name: str, wait: bool = True):
     TEST_CLIENT.resume_pipeline(name, wait=wait)
 
@@ -224,16 +253,14 @@ def pause_pipeline(name: str, wait: bool = True):
     TEST_CLIENT.pause_pipeline(name, wait=wait)
 
 
-def stop_pipeline(
-    name: str, force: bool = True, wait: bool = True, timeout_s: float | None = None
-):
-    TEST_CLIENT.stop_pipeline(name, force=force, wait=wait, timeout_s=timeout_s)
+def stop_pipeline(name: str, force: bool = True, wait: bool = True):
+    TEST_CLIENT.stop_pipeline(name, force=force, wait=wait)
 
 
-def clear_pipeline(name: str, wait: bool = True, timeout_s: float | None = None):
+def clear_pipeline(name: str, wait: bool = True):
     r = post_no_body(f"{API_PREFIX}/pipelines/{name}/clear")
     if wait and r.status_code == HTTPStatus.ACCEPTED:
-        TEST_CLIENT.clear_storage(name, timeout_s=timeout_s)
+        TEST_CLIENT.clear_storage(name)
     return r
 
 
@@ -294,51 +321,39 @@ def pipeline_stats(pipeline: str):
     return r.json()
 
 
-def wait_for_pipeline_reachable(pipeline_name: str, timeout_s: float = 30.0) -> None:
+def wait_for_pipeline_reachable(pipeline_name: str) -> None:
     """
-    Poll the pipeline's `/stats` endpoint until it responds.
+    Wait until the pipeline itself answers a request.
 
     `start_pipeline()`/`resume_pipeline()`/`start_pipeline_as_paused()` (`wait=True`)
     only wait for the control plane's deployment_status to report "running";
     the pod itself can still be briefly unreachable through its k8s service
-    afterward. Call this before the *first* raw helper call that talks to the
-    pod directly -- ingress, egress, stats, metrics, logs, checkpoint, clear,
-    circuit profiles, etc. -- to absorb that startup race instead of flaking
-    on it. Raw helpers retry only `PipelineInteractionConnectFailed`; this
-    also waits out `PipelineInteractionUnreachable`.
+    afterward. Call this before the first raw helper call that changes something
+    in the pod, such as ingress or a checkpoint: `http_request` does not resend such
+    a request after `PipelineInteractionUnreachable`, but it does resend a GET.
 
     Calls made through the `feldera.Pipeline`/`FelderaClient` SDK (e.g.
     `pipeline.input_json`, `pipeline.query`) don't need this call: they
     already retry transient 503s themselves.
-
-    A successful call does not prove that later calls will reach the pod: a
-    connection attempt to a healthy pod can still time out. Raw helpers retry
-    that case themselves, so no further wait is needed.
-
-    :raises RuntimeError: If an error other than transient unreachability is
-        returned.
-    :raises TimeoutError: If the pod is still unreachable after `timeout_s`.
     """
-    deadline = time.monotonic() + timeout_s
-    while True:
-        response = get(api_url(f"/pipelines/{pipeline_name}/stats"))
-        if response.status_code == HTTPStatus.OK:
-            return
-        if (
-            response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
-            and response.json().get("error_code")
-            in ("PipelineInteractionUnreachable", "PipelineInteractionConnectFailed")
-        ):
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"pipeline '{pipeline_name}' still unreachable after {timeout_s:.0f}s"
-                )
-            time.sleep(0.5)
-            continue
-        raise RuntimeError(
-            f"unexpected response waiting for pipeline '{pipeline_name}' to "
-            f"become reachable: {response.status_code} {response.text}"
-        )
+    pipeline_stats(pipeline_name)
+
+
+def counter_total(pipeline, metric: str) -> int:
+    """The counter `metric` of the pipeline, summed over its label sets."""
+    return sum(
+        int(float(line.rsplit(" ", 1)[1]))
+        for line in pipeline.metrics().splitlines()
+        if line.startswith((f"{metric}{{", f"{metric} "))
+    )
+
+
+def wait_for_log_line(pipeline_name: str, text: str) -> str:
+    """Follow the log of the pipeline until a line contains `text`; return the line."""
+    for line in TEST_CLIENT.get_pipeline_logs(pipeline_name):
+        if text in line:
+            return line
+    raise AssertionError(f"the log of '{pipeline_name}' ended without a line '{text}'")
 
 
 def connector_stats(pipeline: str, table: str, connector: str):
@@ -372,8 +387,6 @@ def output_connector_paused(pipeline: str, view: str, connector: str) -> bool:
 def wait_for_program_success(
     pipeline_name: str,
     expected_program_version: int,
-    timeout_s: float = 1800.0,
-    poll_interval_s: float = 0.5,
 ) -> None:
     """
     Wait until the pipeline's program has compiled successfully and reached
@@ -382,8 +395,6 @@ def wait_for_program_success(
     TEST_CLIENT._wait_for_compilation(
         pipeline_name,
         expected_program_version=expected_program_version,
-        timeout_s=timeout_s,
-        poll_interval_s=poll_interval_s,
     )
 
 
@@ -396,16 +407,13 @@ def compilation_refreshes() -> int:
     return 1 if runs_on_gen2() else 2
 
 
-def wait_until_compiled(pipeline, timeout_s: float = 600.0) -> None:
+def wait_until_compiled(pipeline) -> None:
     """
     Wait until the latest program of `pipeline` compiles.
-
-    Call this after a program change and before `start(timeout_s=...)`.
-    Then the start timeout does not include time in the compiler queue.
     """
     # A program change sets the new version and `Pending` in one step,
     # so this never accepts the old program as compiled.
-    wait_for_program_success(pipeline.name, pipeline.program_version(), timeout_s)
+    wait_for_program_success(pipeline.name, pipeline.program_version())
 
 
 def extract_object_by_name(

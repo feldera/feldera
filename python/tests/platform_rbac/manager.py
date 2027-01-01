@@ -23,12 +23,14 @@ import shlex
 import shutil
 import socket
 import subprocess
-import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import requests
 import urllib3
+
+from tests.wait import wait_for_condition
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -38,7 +40,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 MANAGER_PORT = 8080
-STARTUP_TIMEOUT_SECS = 180
 
 
 @dataclass
@@ -277,7 +278,7 @@ class Manager:
 
     def _start_container(self, env: dict[str, str]) -> None:
         self._prepare_volume()
-        self._container = f"feldera-rbac-{int(time.time() * 1000)}"
+        self._container = f"feldera-rbac-{uuid.uuid4().hex}"
         env_args = []
         for k, v in env.items():
             env_args += ["-e", f"{k}={v}"]
@@ -307,9 +308,7 @@ class Manager:
         )
 
     def _await_healthy(self) -> None:
-        deadline = time.time() + STARTUP_TIMEOUT_SECS
-        last = ""
-        while time.time() < deadline:
+        def answers() -> bool:
             if self._proc is not None and self._proc.poll() is not None:
                 raise RuntimeError(f"manager exited early:\n{self.failure_summary()}")
             # A container that dies keeps answering "connection refused" until
@@ -321,18 +320,16 @@ class Manager:
                 )
             try:
                 r = requests.get(
-                    f"{self.base_url}/healthz", timeout=2, verify=self.verify
+                    f"{self.base_url}/healthz", timeout=30, verify=self.verify
                 )
-                if r.status_code == 200:
-                    return
-                last = f"HTTP {r.status_code}"
-            except requests.RequestException as e:
-                last = str(e)
-            time.sleep(1)
-        raise RuntimeError(
-            f"manager did not become healthy in {STARTUP_TIMEOUT_SECS}s "
-            f"(last: {last})\n{self.failure_summary()}"
-        )
+            except requests.RequestException:
+                return False
+            return r.status_code == 200
+
+        try:
+            wait_for_condition("the manager is healthy", answers)
+        except TimeoutError as e:
+            raise RuntimeError(f"{e}\n{self.failure_summary()}") from None
 
     def _container_running(self) -> bool:
         out = subprocess.run(
@@ -423,7 +420,7 @@ class Manager:
                 self._proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
-                self._proc.wait(timeout=10)
+                self._proc.wait()
             self._proc = None
             # A killed manager can leave its embedded database running. Stop
             # that database before restarting or removing its data directory.
@@ -438,13 +435,11 @@ class Manager:
                     [pg_ctl, "-D", str(data_dir), "-m", "fast", "-w", "stop"],
                     capture_output=True,
                     text=True,
-                    timeout=30,
                 )
                 # The manager's shutdown may have stopped it concurrently.
                 status = subprocess.run(
                     [pg_ctl, "-D", str(data_dir), "status"],
                     capture_output=True,
-                    timeout=10,
                 )
                 if status.returncode != 3:
                     raise RuntimeError(

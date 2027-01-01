@@ -9,6 +9,7 @@
 //!
 //! The histograms are process-wide, so this must be the only test in this file;
 //! a second test would run concurrently and record into the same totals.
+#![deny(clippy::disallowed_methods)]
 
 use dbsp::Circuit;
 use dbsp::circuit::{CircuitConfig, CircuitStorageConfig};

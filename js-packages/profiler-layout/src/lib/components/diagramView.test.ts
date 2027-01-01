@@ -4,7 +4,8 @@
 // the graph on screen takes, which is why they run over a graph too tall to fit.
 
 import { describe, expect, it } from 'vitest'
-import { CIRCUIT_REGION, MANY, mountDiagram, settle, WIDE_REGION } from '../test-support/mountDiagram.js'
+import { CIRCUIT_REGION, MANY, mountDiagram, WIDE_REGION } from '../test-support/mountDiagram.js'
+import { settle } from '../test-support/settle.js'
 
 /** Rendered height of a node's own box. All operators have the same height and font size, so the same
  *  height on screen means the same text size on screen. */

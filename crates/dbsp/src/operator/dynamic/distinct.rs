@@ -1316,6 +1316,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use anyhow::Result as AnyResult;
     use std::{cell::RefCell, rc::Rc};

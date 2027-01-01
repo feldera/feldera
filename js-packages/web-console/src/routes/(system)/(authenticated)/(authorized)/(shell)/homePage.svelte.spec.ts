@@ -13,6 +13,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
+import { nextFrames } from '#lib/functions/vitest/eventLoop.ts'
 import type { Demo, PipelineThumb } from '#lib/services/pipelineManager.ts'
 
 const { PLATFORM_VERSION } = vi.hoisted(() => ({ PLATFORM_VERSION: '1.0.0' }))
@@ -155,7 +156,7 @@ const renderHome = async ({ width = 1200 }: { width?: number } = {}) => {
   // `stickyBottom` comes from the measured height, so it is set a frame after the
   // container is sized.
   await expect.poll(() => scrollArea.clientHeight).toBe(SCROLL_AREA_HEIGHT)
-  await new Promise((settled) => requestAnimationFrame(() => requestAnimationFrame(settled)))
+  await nextFrames(2)
   return { container, scrollArea, pipelines, wrapper }
 }
 

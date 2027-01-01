@@ -259,15 +259,13 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::{
         Circuit, Runtime, Stream, operator::Generator, typed_batch::OrdZSet, utils::Tup2, zset,
     };
-    use std::{
-        thread,
-        time::{Duration, Instant},
-        vec,
-    };
+    use feldera_test::recv;
+    use std::{sync::mpsc, thread, vec};
 
     // See https://github.com/feldera/feldera/issues/4168
     #[test]
@@ -306,23 +304,21 @@ mod test {
         })
         .unwrap();
 
+        const TRANSACTIONS: u64 = 100;
+        let (end_sender, ends) = mpsc::channel();
         let handle = thread::spawn(move || {
-            for i in 0..100 {
+            for i in 0..TRANSACTIONS {
                 edges_handle.append(&mut vec![Tup2(Tup2(i, i + 1), 1)]);
                 circuit.transaction().unwrap();
+                end_sender.send(()).unwrap();
             }
         });
 
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(200) {
-            if handle.is_finished() {
-                handle.join().unwrap();
-                return;
-            }
-            thread::sleep(Duration::from_millis(100));
+        // Together they take minutes on one core, so each has the limit of a wait to itself.
+        for _ in 0..TRANSACTIONS {
+            recv("the end of a transaction, unless it deadlocked", &ends);
         }
-
-        panic!("Deadlock in test 'issue4168'");
+        handle.join().unwrap();
     }
 
     // See https://github.com/feldera/feldera/issues/4028

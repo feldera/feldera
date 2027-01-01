@@ -6,6 +6,7 @@ use feldera_types::secret_redaction::SecretRedactor;
 mod input;
 mod output;
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test;
 
 pub use input::S2InputEndpoint;

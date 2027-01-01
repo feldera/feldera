@@ -1,0 +1,27 @@
+language js
+
+// Bans real time in test files, see "Tests and time" in CONTRIBUTING.md. The wait helpers, which are
+// not test files, may use it. Exempt a line with `// biome-ignore lint/plugin: <reason>`.
+or {
+  `setTimeout($...)`,
+  `$global.setTimeout($...)`,
+  `setInterval($...)`,
+  `$global.setInterval($...)`,
+  `Date.now()`,
+  `$global.Date.now()`,
+  `new Date()`,
+  `new $global.Date()`,
+  `performance.now()`,
+  `$global.performance.now()`,
+  `$page.waitForTimeout($...)`,
+  `$page.waitForLoadState('networkidle')`,
+  `vi.waitFor($...)`,
+  `vi.waitUntil($...)`
+} as $call where {
+  $global <: or { undefined, `window`, `globalThis`, `self`, `global` },
+  register_diagnostic(
+    span = $call,
+    message = "This test depends on real time. Use `vi.useFakeTimers`, wait for an event, or poll with `expect.poll`.",
+    severity = "error"
+  )
+}

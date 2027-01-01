@@ -814,6 +814,7 @@ impl AvroSchemaBuilder {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{AvroSchemaBuilder, is_valid_avro_fullname, schema_json, validate_struct_schema};
     use apache_avro::{Schema as AvroSchema, schema::Name};

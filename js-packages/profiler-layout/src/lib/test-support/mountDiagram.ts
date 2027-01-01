@@ -6,6 +6,7 @@
 import type { NodeAttributes, Option, ProfilerCallbacks } from 'profiler-lib'
 import { render } from 'vitest-browser-svelte'
 import { buildCircuitProfile } from '../functions/processZipBundle'
+import { adoptDiagram, releaseDiagram, settle } from './settle'
 import ThemedDiagram from './ThemedDiagram.svelte'
 
 const simple = (id: string, label: string) => ({ Simple: { id, label } })
@@ -100,9 +101,7 @@ export const WITH_SOURCE = {
         inputs: [],
         calcite: {},
         persistent_id: 'op-0',
-        positions: [
-          { start_line_number: 1, start_column: 1, end_line_number: 1, end_column: 12 }
-        ]
+        positions: [{ start_line_number: 1, start_column: 1, end_line_number: 1, end_column: 12 }]
       },
       m1: {
         operation: 'map',
@@ -111,9 +110,7 @@ export const WITH_SOURCE = {
         inputs: [],
         calcite: {},
         persistent_id: 'op-1',
-        positions: [
-          { start_line_number: 1, start_column: 14, end_line_number: 1, end_column: 19 }
-        ]
+        positions: [{ start_line_number: 1, start_column: 14, end_line_number: 1, end_column: 19 }]
       }
     }
   }
@@ -146,156 +143,6 @@ export interface Rgba {
  *  surface behind it. */
 export const colorDistance = (a: Rgba, b: Rgba): number =>
   Math.abs(a.r - b.r) + Math.abs(a.g - b.g) + Math.abs(a.b - b.b)
-
-/** The cytoscape instance that `mountDiagram` mounted last. `settle` waits for its frames. */
-// biome-ignore lint/suspicious/noExplicitAny: the cytoscape instance, typed as in `mountDiagram`
-let mountedCy: any
-
-/** Make `cy` the instance that `settle` waits for, and make it draw each element from its own
- *  texture.
- *
- *  Cytoscape can also draw from layer textures, which hold many elements each. The two textures have
- *  different antialiasing, for example 20% more ink in a chip. For 250 ms after an element changes,
- *  and until it makes the layer textures, cytoscape draws from the element textures. No timer
- *  requests a redraw when the 250 ms end, so the canvas can keep either picture. When `getLayers`
- *  returns null, cytoscape draws from the element textures, as it does at a high zoom. The names are
- *  from cytoscape 3.35.
- *
- *  So the pixel tests do not cover the layer textures, which the application draws from below zoom
- *  3.99. A bug that shows only in the layer textures does not fail these tests. */
-// biome-ignore lint/suspicious/noExplicitAny: cytoscape's renderer internals have no types
-const adoptCy = (cy: any) => {
-  checkRendererInternals(cy)
-  cy.renderer().data.lyrTxrCache.getLayers = () => null
-  mountedCy = cy
-}
-
-/** Throw an error that names each internal that `adoptCy` or `settle` uses and that the renderer of
- *  `cy` lacks. A cytoscape upgrade can rename these internals. Without this check, a missing one
- *  gives a `TypeError` or a flaky test. */
-// biome-ignore lint/suspicious/noExplicitAny: cytoscape's renderer internals have no types
-const checkRendererInternals = (cy: any) => {
-  const data = cy.renderer().data
-  const required: Array<[string, unknown]> = [['lyrTxrCache.getLayers', data.lyrTxrCache?.getLayers]]
-  for (const name of ['eleTxrCache', 'lblTxrCache', 'slbTxrCache', 'tlbTxrCache']) {
-    for (const method of ['onDequeue', 'offDequeue', 'getElementQueue']) {
-      required.push([`${name}.${method}`, data[name]?.[method]])
-    }
-  }
-  const missing = required.filter(([, value]) => typeof value !== 'function').map(([name]) => name)
-  if (missing.length > 0) {
-    throw new Error(
-      `the cytoscape renderer has no ${missing.join(', ')}: update the test harness in mountDiagram.ts`
-    )
-  }
-}
-
-/** When an element has no texture at the right resolution, cytoscape can draw it from a texture at
- *  another resolution and queue the right one. It makes the queued textures in later animation
- *  frames, but only in a frame that has time left over. So on a busy machine, many frames can pass
- *  without a draw. After it makes the texture of an element in view, a debounce timer of 100 ms
- *  requests a redraw (`deqRedrawThreshold`). On a busy machine, this timer can fire much later.
- *
- *  `settle` returns after `QUIET_FRAMES` frames that have no draw, no queued texture, and no texture
- *  made since the last draw. These frames are at least 120 ms apart. This gives other asynchronous
- *  redraws time to start, for example the redraw after a background image loads. */
-const QUIET_FRAMES = 2
-const QUIET_FRAME_INTERVAL_MS = 120
-/** How long `settle` waits while each frame draws or waits for a requested redraw. Shorter than the
- *  15 s that vitest gives a browser test, so that a `settle` that never ends fails with its own
- *  error. If a slow machine hits this deadline, increasing it does not make the tests less
- *  reliable. */
-const SETTLE_DEADLINE_MS = 8_000
-
-const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve))
-
-/** The texture caches of the canvas renderer of `cy`: one each for the body, the label, the source
- *  label and the target label of an element. These are renderer internals of cytoscape 3.35. */
-// biome-ignore lint/suspicious/noExplicitAny: cytoscape's renderer internals have no types
-const textureCaches = (cy: any): any[] => {
-  const { eleTxrCache, lblTxrCache, slbTxrCache, tlbTxrCache } = cy.renderer().data
-  return [eleTxrCache, lblTxrCache, slbTxrCache, tlbTxrCache]
-}
-
-interface Box {
-  x1: number
-  y1: number
-  x2: number
-  y2: number
-}
-const boxesIntersect = (a: Box, b: Box) =>
-  a.x1 <= b.x2 && b.x1 <= a.x2 && a.y1 <= b.y2 && b.y1 <= a.y2
-
-/** Wait until the diagram has reacted to the test and cytoscape has drawn the result with its final
- *  textures. Cytoscape draws on animation frames. A busy machine can delay a frame past any fixed
- *  timeout, and a pixel probe then reads the previous frame.
- *
- *  Throws when each frame for `deadlineMs` draws or waits for a requested redraw, for example when
- *  a test leaves an animation running. A frame that waits only for queued textures starts this time
- *  again, because on a busy machine cytoscape can leave textures in the queue for many seconds. */
-export const settle = async (deadlineMs = SETTLE_DEADLINE_MS) => {
-  if (!mountedCy) {
-    await new Promise((resolve) => setTimeout(resolve, 150))
-    return
-  }
-  const cy = mountedCy
-  const caches = textureCaches(cy)
-  let hasDrawn = false
-  let isRedrawPending = false
-  const onRender = () => {
-    hasDrawn = true
-    isRedrawPending = false
-  }
-  // Cytoscape requests a redraw after it makes the texture of an element in view. This check copies
-  // its `shouldRedraw`.
-  // biome-ignore lint/suspicious/noExplicitAny: cytoscape's renderer internals have no types
-  const onDequeue = (requests: Array<{ eles: any[] }>) => {
-    const view = cy.extent()
-    if (
-      requests.some((request) =>
-        request.eles.some((ele) => boxesIntersect(ele.boundingBox(), view))
-      )
-    ) {
-      isRedrawPending = true
-    }
-  }
-  cy.on('render', onRender)
-  for (const cache of caches) {
-    cache.onDequeue(onDequeue)
-  }
-  try {
-    // Cytoscape requests its frame callback during the previous frame, so its callback runs before
-    // this one. A draw thus emits `render` before this frame callback runs.
-    let hangStart = performance.now()
-    let quietFrames = 0
-    let lastQuietFrame = Number.NEGATIVE_INFINITY
-    while (quietFrames < QUIET_FRAMES) {
-      hasDrawn = false
-      await nextFrame()
-      const now = performance.now()
-      const isQueued = caches.some((cache) => cache.getElementQueue().size() > 0)
-      if (!(hasDrawn || isRedrawPending)) {
-        hangStart = now
-      } else if (now - hangStart > deadlineMs) {
-        throw new Error(
-          `settle: cytoscape did not settle in ${deadlineMs} ms (hasDrawn=${hasDrawn}, isRedrawPending=${isRedrawPending}, isQueued=${isQueued})`
-        )
-      }
-      if (hasDrawn || isRedrawPending || isQueued) {
-        quietFrames = 0
-        lastQuietFrame = Number.NEGATIVE_INFINITY
-      } else if (now - lastQuietFrame >= QUIET_FRAME_INTERVAL_MS) {
-        quietFrames++
-        lastQuietFrame = now
-      }
-    }
-  } finally {
-    cy.off('render', onRender)
-    for (const cache of caches) {
-      cache.offDequeue(onDequeue)
-    }
-  }
-}
 
 /** Mount the diagram over `profile`, wait for its layout, and hand back the cytoscape instance with
  *  a pixel probe over its canvases. Zoomed in afterwards, since both the glow and a 12px label are a
@@ -385,7 +232,8 @@ export async function mountDiagram(
     _cyreg: { cy: any }
   }
   let cy = container._cyreg.cy
-  adoptCy(cy)
+  const isMessageShown = () => (reported.messages.at(-1) ?? null) !== null
+  adoptDiagram({ cy, isMessageShown })
   await settle()
   if (!keepOpeningView) {
     cy.maxZoom(8)
@@ -567,7 +415,6 @@ export async function mountDiagram(
   const toggle = async (id: string) => {
     cy.$id(id).emit('dblclick')
     await settle()
-    await settle()
   }
 
   /** Dispatch a real mouse event at a rendered position, so that cytoscape resolves the position and
@@ -617,20 +464,20 @@ export async function mountDiagram(
       await rendered.rerender({ ...props, profile: buildModel() })
       await layout
       cy = container._cyreg.cy
-      adoptCy(cy)
+      adoptDiagram({ cy, isMessageShown })
       await settle()
       return cy
     },
     /** Removes the diagram from the page, but keeps the component mounted. */
     cleanup: () => {
       wrapper.remove()
-      mountedCy = undefined
+      releaseDiagram()
     },
     /** Unmounts the component, which disposes the diagram, and removes the diagram from the page. */
     unmount: () => {
       rendered.unmount()
       wrapper.remove()
-      mountedCy = undefined
+      releaseDiagram()
     }
   }
 }

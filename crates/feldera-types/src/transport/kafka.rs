@@ -888,6 +888,7 @@ impl crate::sensitive::SensitiveValues for KafkaOutputConfig {
 
 #[cfg(test)]
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn test_kafka_header_value_deserialize() {
     assert_eq!(
         serde_json::from_str::<KafkaHeaderValue>(r#""foobar""#).unwrap(),
@@ -906,6 +907,7 @@ fn test_kafka_header_value_deserialize() {
 
 #[cfg(test)]
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn test_prefetch_limit_default_and_override() {
     let mut config = KafkaInputConfig::default(BTreeMap::new(), "t");
     config.validate().unwrap();
@@ -1381,6 +1383,7 @@ impl std::fmt::Debug for KafkaOutputFtConfig {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod oauth_provider_tests {
     use std::collections::BTreeMap;
 
@@ -1480,6 +1483,7 @@ mod oauth_provider_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod header_filter_tests {
     use super::{HeaderFilter, KafkaInputConfig, MAX_HEADER_FILTER_DEPTH};
     use std::collections::BTreeMap;
@@ -1651,6 +1655,7 @@ mod header_filter_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod timeout_tests {
     use super::*;
 
@@ -1762,6 +1767,7 @@ mod timeout_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod debug_tests {
     use super::{KafkaInputConfig, KafkaOutputConfig};
     use serde_json::json;

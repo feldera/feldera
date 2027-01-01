@@ -51,6 +51,7 @@ impl DiskUsage {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::path::Path;
 

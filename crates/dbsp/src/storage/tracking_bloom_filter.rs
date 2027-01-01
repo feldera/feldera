@@ -667,6 +667,7 @@ impl BloomFilterSnapshot<'_> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{
         BLOOM_FILTER_BYTES, BloomFilterBytes, BloomFilterModuleHandle, DURING_MEMORY_READ,

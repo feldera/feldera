@@ -37,8 +37,8 @@ class TestListenerWaitForToken(PipelineTestCase):
         pipeline.resume()
 
         token = pipeline.input_json("orders", [{"customer": "alice", "amount": 10}])
-        totals.wait_for_token(token, timeout_s=60)
-        large.wait_for_token(token, timeout_s=60)
+        totals.wait_for_token(token)
+        large.wait_for_token(token)
         assert totals.to_dict() == [
             {"customer": "alice", "total": 10, "insert_delete": 1}
         ]
@@ -47,8 +47,8 @@ class TestListenerWaitForToken(PipelineTestCase):
         assert large.to_dict() == []
 
         token = pipeline.input_json("orders", [{"customer": "alice", "amount": 100}])
-        totals.wait_for_token(token, timeout_s=60)
-        large.wait_for_token(token, timeout_s=60)
+        totals.wait_for_token(token)
+        large.wait_for_token(token)
         assert _sorted(totals.to_dict()) == _sorted(
             [
                 {"customer": "alice", "total": 10, "insert_delete": -1},
@@ -60,5 +60,5 @@ class TestListenerWaitForToken(PipelineTestCase):
         ]
 
         # A token that the handle already caught up with returns at once.
-        totals.wait_for_token(token, timeout_s=60)
+        totals.wait_for_token(token)
         assert totals.to_dict() == []

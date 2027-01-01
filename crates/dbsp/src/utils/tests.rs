@@ -1,5 +1,6 @@
 //! Test utilities
 #![cfg(test)]
+#![deny(clippy::disallowed_methods)]
 
 use crate::{
     trace::layers::{

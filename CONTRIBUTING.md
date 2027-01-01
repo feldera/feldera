@@ -273,6 +273,35 @@ above, from any thread. When you add an
 error path that can see records, add an input that reaches it. The tests
 `no_table_value_in_the_log` do the same for a Delta Lake and an Iceberg table.
 
+## Tests and time
+
+A test must not depend on how fast the machine is. CI runs many tests at once, so any thread can stall for seconds.
+Clippy bans the clock, sleeps and time limits in test modules (`disallowed-methods` in `clippy.toml`). Random inputs are
+welcome: print the seed, so that a failure can run again.
+
+| The test needs | Use |
+|---|---|
+| Async code on tokio timers, without real I/O or threads | `#[tokio::test(start_paused = true)]` and `tokio::time::advance` |
+| The time of a paused clock | `feldera_test::paused_now`, which fails if the clock runs |
+| Code that reads a clock | A clock that the test passes in |
+| Something another thread does | A channel, a barrier, `join`, or `feldera_test::wait` on a condition |
+| A message or the end of a future | `feldera_test::recv` or `completes` |
+| An answer of Kafka, Postgres or another service | `feldera_test::wait` on a condition |
+| Proof that something does not happen | A later event that could only come after it, or a counter at the end of the test |
+| Proof that something is fast | A count of the work (calls, batches, bytes), or a benchmark |
+
+None of the wait functions takes a time limit. Each takes a text that says what the test waits for, which a failure shows.
+A read that no wait function can end needs the common limit, for example
+`TcpStream::set_read_timeout(Some(default_timeout()))`. If a test has no other way, state the
+reason:
+
+```rust
+#[expect(clippy::disallowed_methods, reason = "the wall clock is what the connector reads")]
+```
+
+A new test module, and a test function outside of one, needs the attribute `#[deny(clippy::disallowed_methods)]`.
+`scripts/check-test-lints.py --fix` adds it.
+
 ## Release process
 
 The release process is done through github actions. Launch the "Create a release" action

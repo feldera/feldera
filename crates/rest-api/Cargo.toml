@@ -28,6 +28,7 @@ log = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
+feldera-test = { workspace = true }
 rustls = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
 
@@ -40,3 +41,6 @@ syn = { workspace = true }
 [package.metadata.cargo-machete]
 # The build.rs-generated client code references these.
 ignored = ["progenitor-client", "feldera-datetime", "serde", "uuid", "reqwest", "feldera-types", "rustversion"]
+
+[lints]
+workspace = true

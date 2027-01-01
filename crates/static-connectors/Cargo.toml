@@ -183,3 +183,6 @@ harness = false
 [[bench]]
 name = "delta_pipeline"
 harness = false
+
+[lints]
+workspace = true

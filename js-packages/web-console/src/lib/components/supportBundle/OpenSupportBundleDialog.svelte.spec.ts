@@ -79,6 +79,7 @@ vi.mock('#lib/services/supportBundleStorage.ts', async (importOriginal) => {
 // These imports come after the vi.mock calls above, so that the mocks are in place.
 import GlobalModal from '#lib/components/dialogs/GlobalModal.svelte'
 import { useGlobalDialog } from '#lib/compositions/layout/useGlobalDialog.svelte.ts'
+import { useSupportBundleHistory } from '#lib/compositions/useSupportBundleHistory.svelte.ts'
 import { clearBundleHistory, listBundleHistory } from '#lib/services/supportBundleHistory.ts'
 import { putBundleRecord } from '#lib/services/supportBundleStore.ts'
 import { fakeHandle } from '#lib/services/testSupportBundleHelpers.ts'
@@ -97,18 +98,18 @@ const seedHistory = async (names: string[]) => {
 }
 
 /**
- * Clears the history, then adds each bundle as if the user opened it
+ * Stops the clock, clears the history, then adds each bundle as if the user opened it
  * `openedMinutesAgo` minutes ago. `addToBundleHistory` always records the current time
  * as `openedAt`, so this writes the records to the store directly.
  */
 const seedHistoryOpenedAgo = async (bundles: { name: string; openedMinutesAgo: number }[]) => {
+  const now = new Date(2026, 11, 8, 13)
+  vi.useFakeTimers({ toFake: ['Date'], now })
   await clearBundleHistory()
   for (const { name, openedMinutesAgo } of bundles) {
     await putBundleRecord(undefined, {
       name,
-      // Half a minute past the whole minute, so a tick during the test cannot round
-      // the rendered value down.
-      openedAt: Date.now() - (openedMinutesAgo * 60 + 30) * 1000,
+      openedAt: now.getTime() - openedMinutesAgo * 60_000,
       handle: fakeHandle(name)
     })
   }
@@ -140,10 +141,12 @@ const renderOpenDialog = () => {
 /** The dialog, with a history that has finished loading. */
 const openDialog = async () => {
   const dialog = renderOpenDialog()
-  // The names, not their number: the list is module-level state that outlives one
-  // test, so a stale list of the same length would satisfy a count.
-  const stored = (await listBundleHistory()).map((entry) => entry.name)
-  await expect.poll(() => listedNames(dialog)).toEqual(stored)
+  const stored = await listBundleHistory()
+  // By id: the list is module-level state that outlives one test, and the tests store
+  // the same names. The rows of a stale list go away, and with them a click on one.
+  const listedIds = () => useSupportBundleHistory().current.map((entry) => entry.id)
+  await expect.poll(listedIds).toEqual(stored.map((entry) => entry.id))
+  await expect.poll(() => listedNames(dialog)).toEqual(stored.map((entry) => entry.name))
   return { dialog }
 }
 
@@ -188,6 +191,7 @@ describe('OpenSupportBundleDialog.svelte', () => {
     await modal?.unmount()
     modal = undefined
     useGlobalDialog().dialog = null
+    vi.useRealTimers()
     vi.unstubAllGlobals()
   })
 
@@ -484,19 +488,17 @@ describe('OpenSupportBundleDialog.svelte', () => {
       })
       vi.stubGlobal('showOpenFilePicker', dismissed)
       pick()
-      await expect.poll(() => dismissed.mock.calls.length).toBe(1)
-      await new Promise((resolve) => setTimeout(resolve, 20))
-      expect(toastError).not.toHaveBeenCalled()
-      expect(listedNames(dialog)).toEqual(listed)
+      await expect.poll(() => dismissed).toHaveBeenCalledOnce()
 
-      // The next file heads the list.
+      // The next file heads the list, so the dismissal added nothing.
       vi.stubGlobal(
         'showOpenFilePicker',
         vi.fn(async () => [fakeHandle('second.zip')])
       )
       pick()
 
-      await expect.poll(() => listedNames(dialog)[0]).toBe('second.zip')
+      await expect.poll(() => listedNames(dialog)).toEqual(['second.zip', ...listed])
+      expect(toastError).not.toHaveBeenCalled()
       expect(openStoredBundleTab).not.toHaveBeenCalled()
     })
 

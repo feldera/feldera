@@ -517,6 +517,7 @@ pub struct ConnectorStats {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::ConnectorStats;
     use serde_json::json;

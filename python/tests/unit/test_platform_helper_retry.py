@@ -5,9 +5,11 @@ These mock `requests.request`, without a running pipeline.
 
 from __future__ import annotations
 
+import itertools
 import json
 from unittest import mock
 
+import pytest
 import requests
 
 from tests.platform import helper
@@ -21,51 +23,56 @@ def _response(status_code: int, error_code: str | None = None) -> requests.Respo
     return resp
 
 
-def _request(responses, now=lambda: 0.0):
-    with (
-        mock.patch.object(helper.requests, "request", side_effect=responses) as request,
-        mock.patch.object(helper.time, "monotonic", side_effect=now),
-        mock.patch.object(helper.time, "sleep"),
-    ):
-        resp = helper.http_request("POST", "/v0/pipelines/p/ingress/t", data=b"{}")
-    return resp, request.call_count
+@pytest.fixture(name="send")
+def send_fixture(monkeypatch, fake_clock):
+    """Sends a request that gets `responses`; returns the final one and their count."""
+    monkeypatch.setattr("tests.wait.time", fake_clock)
+
+    def send(method, responses):
+        with mock.patch.object(helper.requests, "request", side_effect=responses) as m:
+            resp = helper.http_request(method, "/v0/pipelines/p/ingress/t")
+        return resp, m.call_count
+
+    return send
 
 
-def test_retries_connect_failed():
-    resp, calls = _request(
+def test_retries_connect_failed(send):
+    resp, calls = send(
+        "POST",
         [
             _response(503, "PipelineInteractionConnectFailed"),
             _response(503, "PipelineInteractionConnectFailed"),
             _response(200),
-        ]
+        ],
     )
     assert resp.status_code == 200
     assert calls == 3
 
 
-def test_retries_auth_provider_unavailable():
+def test_retries_auth_provider_unavailable(send):
     # The manager could not verify the token, so it did not apply the request.
-    resp, calls = _request([_response(503, "AuthProviderUnavailable"), _response(200)])
+    resp, calls = send(
+        "POST", [_response(503, "AuthProviderUnavailable"), _response(200)]
+    )
     assert resp.status_code == 200
     assert calls == 2
 
 
-def test_gives_up_on_connect_failed_after_deadline():
-    # Read when setting the deadline, then after each response.
-    times = iter([0.0, 0.0, helper.NOT_APPLIED_RETRY_S])
-    resp, calls = _request(
-        [
-            _response(503, "PipelineInteractionConnectFailed"),
-            _response(503, "PipelineInteractionConnectFailed"),
-        ],
-        now=lambda: next(times),
-    )
-    assert resp.status_code == 503
+def test_gives_up_after_the_wait_limit(send):
+    failures = itertools.repeat(_response(503, "PipelineInteractionConnectFailed"))
+    with pytest.raises(TimeoutError, match="POST /v0/pipelines/p/ingress/t"):
+        send("POST", failures)
+
+
+def test_retries_a_get_from_an_unreachable_pipeline(send):
+    unreachable = _response(503, "PipelineInteractionUnreachable")
+    resp, calls = send("GET", [unreachable, _response(404)])
+    assert resp.status_code == 404
     assert calls == 2
 
 
-def test_does_not_retry_other_503():
+def test_does_not_retry_other_503(send):
     # The request may have reached the pipeline, so resending is unsafe.
-    resp, calls = _request([_response(503, "PipelineInteractionUnreachable")])
+    resp, calls = send("POST", [_response(503, "PipelineInteractionUnreachable")])
     assert resp.status_code == 503
     assert calls == 1

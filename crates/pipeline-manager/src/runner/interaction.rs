@@ -16,9 +16,12 @@ use awc::{ClientRequest, ClientResponse};
 use crossbeam::sync::ShardedLock;
 use feldera_types::error::ErrorResponse;
 use feldera_types::query::{MAX_WS_FRAME_SIZE, WS_SUBPROTOCOL};
-use futures_util::{StreamExt, future, stream};
+use futures_util::stream::LocalBoxStream;
+use futures_util::{Stream, StreamExt, stream};
 use std::cell::Cell;
 use std::fmt::Display;
+use std::future::Future;
+use std::pin::pin;
 use std::rc::Rc;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::time::{Instant, sleep_until};
@@ -759,6 +762,41 @@ fn is_missing_route(status: actix_web::http::StatusCode, body: &[u8]) -> bool {
         && serde_json::from_slice::<ErrorResponse>(body).is_err()
 }
 
+/// Sends `body` with `send`, and returns what `send` returns. Gives up with `None` when, for
+/// `idle`, `send` neither reads from the body nor ends.
+///
+/// awc reads the body only when it can send more of it to the pipeline, so the time of its
+/// last read, the end of the body included, is the time of the last progress.
+async fn send_while_it_moves<T: 'static, F: Future>(
+    mut body: impl Stream<Item = T> + Unpin + 'static,
+    idle: Duration,
+    send: impl FnOnce(LocalBoxStream<'static, T>) -> F,
+) -> Option<F::Output> {
+    let last_read = Rc::new(Cell::new(Instant::now()));
+    let body = {
+        let last_read = last_read.clone();
+        stream::poll_fn(move |cx| {
+            let item = body.poll_next_unpin(cx);
+            if item.is_ready() {
+                last_read.set(Instant::now());
+            }
+            item
+        })
+    };
+    let mut send = pin!(send(body.boxed_local()));
+    loop {
+        tokio::select! {
+            result = &mut send => return Some(result),
+            _ = sleep_until(last_read.get() + idle) => {
+                // The body can have moved during the sleep. Then the wait starts again.
+                if Instant::now() >= last_read.get() + idle {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// When the API server gives up on a request that it forwards to a pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProxyTimeout {
@@ -793,7 +831,7 @@ pub(crate) async fn streaming_proxy(
     url: &str,
     pipeline_name: &str,
     request: &HttpRequest,
-    mut body: Payload,
+    body: Payload,
     timeout: ProxyTimeout,
     length: StreamLength,
 ) -> Result<HttpResponse, ManagerError> {
@@ -824,44 +862,15 @@ pub(crate) async fn streaming_proxy(
     let new_request = new_request;
     let request_str = RunnerInteraction::format_request(&new_request);
 
-    // awc reads the body only when it can send more of it to the pipeline, so the time
-    // of its last read, the end of the body included, is the time of the last progress.
-    let last_read = Rc::new(Cell::new(Instant::now()));
-    let body = {
-        let last_read = last_read.clone();
-        stream::poll_fn(move |cx| {
-            let item = body.poll_next_unpin(cx);
-            if item.is_ready() {
-                last_read.set(Instant::now());
-            }
-            item
-        })
-    };
-
-    // Perform request to the pipeline
-    let send = new_request.send_stream(body);
     let response = match idle {
-        None => send.await,
-        Some(idle) => {
-            tokio::pin!(send);
-            loop {
-                tokio::select! {
-                    result = &mut send => break result,
-                    _ = sleep_until(last_read.get() + idle) => {
-                        // The body moved during the sleep, so the wait starts again.
-                        if Instant::now() < last_read.get() + idle {
-                            continue;
-                        }
-                        return Err(RunnerError::PipelineInteractionUnreachable {
-                            pipeline_name: pipeline_name.to_string(),
-                            request: request_str,
-                            error: format_idle_timeout_error_message(idle),
-                        }
-                        .into());
-                    }
-                }
-            }
-        }
+        None => new_request.send_stream(body).await,
+        Some(idle) => send_while_it_moves(body, idle, |body| new_request.send_stream(body))
+            .await
+            .ok_or_else(|| RunnerError::PipelineInteractionUnreachable {
+                pipeline_name: pipeline_name.to_string(),
+                request: request_str.clone(),
+                error: format_idle_timeout_error_message(idle),
+            })?,
     }
     .map_err(|e| pipeline_send_error(pipeline_name, &request_str, total, e))?;
 
@@ -913,7 +922,7 @@ pub(crate) async fn streaming_proxy(
                 without_query(&request_str)
             );
         }
-        future::ready(!is_end_of_stream)
+        std::future::ready(!is_end_of_stream)
     });
     Ok(builder.streaming(body))
 }
@@ -937,12 +946,17 @@ fn check_log_filter_applied(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+    use crate::test_server::{test_client, test_server_config, test_timeout};
     use actix_web::body::to_bytes;
     use actix_web::test::TestRequest;
+    use actix_web::web::Bytes;
+    use feldera_test::{completes, paused_now};
     use feldera_types::error::DetailedError;
-    use wiremock::matchers::{header, method, path};
+    use futures_util::future;
+    use wiremock::matchers::{body_string, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// A filtered snapshot fails when the runner does not confirm the filter.
@@ -1015,21 +1029,14 @@ mod tests {
     #[actix_web::test]
     async fn test_streaming_proxy_connection_refused_is_connect_failed() {
         setup();
-        // Bind and drop a listener to get a port with nothing listening on it.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let url = format!("http://127.0.0.1:{port}/ingress/t0");
         let (req, payload) = test_get_request(&[]);
         let err = streaming_proxy(
-            &awc::Client::default(),
-            &url,
+            &test_client(None),
+            "http://127.0.0.1:1/ingress/t0", // Nothing listens on port 1.
             "test-pipeline",
             &req,
             payload,
-            ProxyTimeout::Total(Duration::from_secs(10)),
+            ProxyTimeout::Total(test_timeout()),
             StreamLength::Bounded,
         )
         .await
@@ -1053,12 +1060,12 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/ingress/t0");
         let (req, payload) = test_get_request(&[]);
         let err = streaming_proxy(
-            &awc::Client::default(),
+            &test_client(None),
             &url,
             "test-pipeline",
             &req,
             payload,
-            ProxyTimeout::Total(Duration::from_secs(10)),
+            ProxyTimeout::Total(test_timeout()),
             StreamLength::Bounded,
         )
         .await
@@ -1153,9 +1160,7 @@ mod tests {
         let client_config = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let https_client = awc::Client::builder()
-            .connector(awc::Connector::new().rustls_0_23(Arc::new(client_config)))
-            .finish();
+        let https_client = test_client(Some(client_config));
 
         for (scheme, length, close, is_clean_end) in [
             ("http", UntilPipelineStops, Killed, true),
@@ -1165,7 +1170,7 @@ mod tests {
         ] {
             let (client, tls) = match scheme {
                 "https" => (https_client.clone(), Some(server_config.clone())),
-                _ => (awc::Client::default(), None),
+                _ => (test_client(None), None),
             };
             let (port, close_now, server) = serve_stream_then_close(tls, close);
             let url = format!("{scheme}://127.0.0.1:{port}/egress/v");
@@ -1176,7 +1181,7 @@ mod tests {
                 "test-pipeline",
                 &req,
                 payload,
-                ProxyTimeout::Total(Duration::from_secs(10)),
+                ProxyTimeout::Total(test_timeout()),
                 length,
             )
             .await
@@ -1233,7 +1238,7 @@ mod tests {
                 .mount(&mock_server)
                 .await;
             let url = format!("{}/deployment/p", mock_server.uri());
-            let resp = deployment_proxy(&awc::Client::default(), &url, Duration::from_secs(10))
+            let resp = deployment_proxy(&test_client(None), &url, test_timeout())
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::from_u16(status).unwrap());
@@ -1247,7 +1252,7 @@ mod tests {
         // An old runner without the route.
         let mock_server = MockServer::start().await;
         let url = format!("{}/deployment/p", mock_server.uri());
-        let error = deployment_proxy(&awc::Client::default(), &url, Duration::from_secs(10))
+        let error = deployment_proxy(&test_client(None), &url, test_timeout())
             .await
             .unwrap_err();
         assert_eq!(
@@ -1285,7 +1290,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(400).set_body_string("bad query"))
             .mount(&mock_server)
             .await;
-        let client = awc::Client::default();
+        let client = test_client(None);
         let query = "sql=SELECT+'record-2136'";
 
         let log = crate::test_log_capture::Capture::start();
@@ -1296,7 +1301,7 @@ mod tests {
             "test-pipeline",
             &req,
             payload,
-            ProxyTimeout::Total(Duration::from_secs(10)),
+            ProxyTimeout::Total(test_timeout()),
             StreamLength::Bounded,
         )
         .await
@@ -1313,7 +1318,7 @@ mod tests {
             Method::GET,
             "query",
             query,
-            None,
+            Some(test_timeout()),
             None,
             None,
         )
@@ -1374,7 +1379,7 @@ mod tests {
             "test-pipeline",
             &req,
             payload,
-            ProxyTimeout::Total(Duration::from_secs(10)),
+            ProxyTimeout::Total(test_timeout()),
             StreamLength::Bounded,
         )
         .await
@@ -1385,24 +1390,12 @@ mod tests {
         assert_eq!(read_body(resp).await, error);
     }
 
-    /// A POST request whose body is `chunks` items, one for each `gap`. With
-    /// `stall`, the body then stays open and sends no more.
-    fn slow_post_request(chunks: usize, gap: Duration, stall: bool) -> (HttpRequest, Payload) {
+    /// A POST request with the parts of `body`.
+    fn post_request(body: impl Stream<Item = &'static str> + 'static) -> (HttpRequest, Payload) {
         use actix_web::FromRequest as _;
-        let body = futures_util::stream::unfold(0, move |sent| async move {
-            if sent == chunks {
-                if !stall {
-                    return None;
-                }
-                future::pending::<()>().await;
-            }
-            tokio::time::sleep(gap).await;
-            let chunk = actix_web::web::Bytes::from_static(b"1\n");
-            Some((Ok::<_, actix_web::error::PayloadError>(chunk), sent + 1))
-        });
         let (req, _) = TestRequest::post().to_http_parts();
-        let mut inner_payload: actix_web::dev::Payload = actix_web::dev::Payload::Stream {
-            payload: Box::pin(body),
+        let mut inner_payload = actix_web::dev::Payload::Stream {
+            payload: body.map(|part| Ok(Bytes::from(part))).boxed_local(),
         };
         let payload = Payload::from_request(&req, &mut inner_payload)
             .into_inner()
@@ -1424,39 +1417,74 @@ mod tests {
         (format!("http://127.0.0.1:{port}/ingress/t0"), release)
     }
 
-    /// The idle timeout does not count the time of an upload: a body that
-    /// takes longer than the timeout passes while its data moves (#8233).
-    /// With a total timeout, the API server answers 503 for such a request,
-    /// and the pipeline still applies it.
+    /// An upload of any length passes while its data moves, and ends `idle` after the last read
+    /// once it does not.
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_ends_only_when_it_stands_still() {
+        const IDLE: Duration = Duration::from_secs(2);
+        const CHUNKS: u32 = 30;
+        let gap = IDLE - Duration::from_millis(1);
+        let slow_body = move || {
+            stream::unfold(0, move |sent| async move {
+                #[expect(clippy::disallowed_methods, reason = "the clock is paused")]
+                tokio::time::sleep(gap).await;
+                (sent < CHUNKS).then_some(((), sent + 1))
+            })
+            .boxed_local()
+        };
+
+        let started = paused_now();
+        let sent = send_while_it_moves(slow_body(), IDLE, |body| body.count()).await;
+        assert_eq!(sent, Some(CHUNKS as usize));
+        assert_eq!(paused_now() - started, gap * (CHUNKS + 1));
+
+        // A pipeline that takes the whole body and does not answer.
+        let started = paused_now();
+        let sent = send_while_it_moves(slow_body(), IDLE, |body| async move {
+            body.count().await;
+            future::pending::<()>().await
+        })
+        .await;
+        assert_eq!(sent, None);
+        assert_eq!(paused_now() - started, gap * (CHUNKS + 1) + IDLE);
+    }
+
+    /// With an idle timeout, the proxy relays a body that arrives in parts, and the answer.
     #[actix_web::test]
-    async fn test_streaming_proxy_idle_timeout_passes_a_long_upload() {
+    async fn test_streaming_proxy_idle_timeout_passes_an_upload() {
         setup();
         let mock_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/ingress/t0"))
+            .and(body_string("1\n2\n"))
             .respond_with(ResponseTemplate::new(200))
             .expect(1)
             .mount(&mock_server)
             .await;
 
-        // The upload takes 3 s, and no gap comes near the timeout of 2 s.
-        let timeout = Duration::from_secs(2);
-        let (req, payload) = slow_post_request(30, Duration::from_millis(100), false);
-        let started = Instant::now();
-        let resp = streaming_proxy(
-            &awc::Client::default(),
-            &format!("{}/ingress/t0", mock_server.uri()),
+        // The channel holds one part, so the client sends part 2 once the proxy took part 1.
+        let (parts, receiver) = tokio::sync::mpsc::channel(1);
+        let (req, payload) = post_request(stream::unfold(receiver, |mut receiver| async {
+            receiver.recv().await.map(|part| (part, receiver))
+        }));
+        let url = format!("{}/ingress/t0", mock_server.uri());
+        let client = test_client(None);
+        let proxied = streaming_proxy(
+            &client,
+            &url,
             "test-pipeline",
             &req,
             payload,
-            ProxyTimeout::Idle(timeout),
+            ProxyTimeout::Idle(test_timeout()),
             StreamLength::Bounded,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(resp.status(), 200);
-        assert!(started.elapsed() > timeout, "{:?}", started.elapsed());
+        );
+        let upload = async move {
+            for part in ["1\n", "2\n"] {
+                parts.send(part).await.unwrap();
+            }
+        };
+        let (resp, ()) = completes("the answer", future::join(proxied, upload)).await;
+        assert_eq!(resp.unwrap().status(), 200);
     }
 
     /// The idle timeout ends a request when the pipeline takes no data and
@@ -1465,30 +1493,26 @@ mod tests {
     #[actix_web::test]
     async fn test_streaming_proxy_idle_timeout_ends_a_request_without_progress() {
         setup();
-        let timeout = Duration::from_millis(500);
         for stall in [false, true] {
             let (url, _release) = silent_pipeline();
-            let (req, payload) = slow_post_request(1, Duration::ZERO, stall);
-            let started = Instant::now();
-            let result = tokio::time::timeout(
-                Duration::from_secs(60),
-                streaming_proxy(
-                    &awc::Client::default(),
-                    &url,
-                    "test-pipeline",
-                    &req,
-                    payload,
-                    ProxyTimeout::Idle(timeout),
-                    StreamLength::Bounded,
-                ),
-            )
-            .await
-            .expect("the request never ended");
-
-            let err = result.unwrap_err();
+            // With `stall`, the body stays open after its only part.
+            let rest = stream::pending().take(usize::from(stall));
+            let (req, payload) = post_request(stream::iter(["1\n"]).chain(rest));
+            let client = test_client(None);
+            let proxied = streaming_proxy(
+                &client,
+                &url,
+                "test-pipeline",
+                &req,
+                payload,
+                ProxyTimeout::Idle(Duration::from_millis(500)),
+                StreamLength::Bounded,
+            );
+            let err = completes("the end of the request", proxied)
+                .await
+                .unwrap_err();
             assert_eq!(err.error_code(), "PipelineInteractionUnreachable");
             assert!(err.to_string().contains("took no data"), "{err}");
-            assert!(started.elapsed() >= timeout, "{:?}", started.elapsed());
         }
     }
 
@@ -1514,7 +1538,7 @@ mod tests {
             .await;
 
         let url = format!("{}/dump_json_profile", mock_server.uri());
-        let client = awc::Client::default();
+        let client = test_client(None);
         let (req, payload) = test_get_request(&[("accept-encoding", "gzip")]);
         let resp = streaming_proxy(
             &client,
@@ -1522,7 +1546,7 @@ mod tests {
             "test-pipeline",
             &req,
             payload,
-            ProxyTimeout::Total(Duration::from_secs(10)),
+            ProxyTimeout::Total(test_timeout()),
             StreamLength::Bounded,
         )
         .await
@@ -1555,7 +1579,7 @@ mod tests {
             .await;
 
         let url = format!("{}/dump_json_profile", mock_server.uri());
-        let client = awc::Client::default();
+        let client = test_client(None);
         let (req, payload) = test_get_request(&[("accept-encoding", "gzip")]);
         let resp = streaming_proxy(
             &client,
@@ -1563,7 +1587,7 @@ mod tests {
             "test-pipeline",
             &req,
             payload,
-            ProxyTimeout::Total(Duration::from_secs(10)),
+            ProxyTimeout::Total(test_timeout()),
             StreamLength::Bounded,
         )
         .await
@@ -1596,7 +1620,7 @@ mod tests {
             .await;
 
         let url = format!("{}/dump_profile", mock_server.uri());
-        let client = awc::Client::default();
+        let client = test_client(None);
         let (req, payload) = test_get_request(&[]);
         let resp = streaming_proxy(
             &client,
@@ -1604,7 +1628,7 @@ mod tests {
             "test-pipeline",
             &req,
             payload,
-            ProxyTimeout::Total(Duration::from_secs(10)),
+            ProxyTimeout::Total(test_timeout()),
             StreamLength::Bounded,
         )
         .await
@@ -1682,9 +1706,11 @@ mod tests {
             Ok(res)
         }
 
-        let srv = actix_test::start(|| App::new().route("/query", web::get().to(handler)));
+        let srv = actix_test::start_with(test_server_config(), || {
+            App::new().route("/query", web::get().to(handler))
+        });
 
-        let (with_offer, _framed) = awc::Client::new()
+        let (with_offer, _framed) = test_client(None)
             .ws(srv.url("/query"))
             .protocols([WS_SUBPROTOCOL, "feldera-bearer.QUJD"])
             .connect()
@@ -1698,7 +1724,7 @@ mod tests {
             WS_SUBPROTOCOL,
         );
 
-        let (without_offer, _framed) = awc::Client::new()
+        let (without_offer, _framed) = test_client(None)
             .ws(srv.url("/query"))
             .connect()
             .await

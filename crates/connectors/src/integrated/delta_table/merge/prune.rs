@@ -215,6 +215,7 @@ pub fn may_contain(chunk: &LookupChunk, encoder: &KeyEncoder, stats: &KeyStats) 
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::*;
     use crate::integrated::delta_table::merge::test::{arrow_schema, key_relation};

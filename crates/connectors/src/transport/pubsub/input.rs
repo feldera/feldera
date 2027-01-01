@@ -360,6 +360,7 @@ async fn pubsub_config(config: &PubSubInputConfig) -> Result<ClientConfig, AnyEr
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{Auth, Message, PubSubInputConfig, read_messages};
     use crate::{

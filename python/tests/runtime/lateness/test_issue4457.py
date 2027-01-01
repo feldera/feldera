@@ -3,7 +3,7 @@ import unittest
 from pandas import Timestamp
 from feldera import PipelineBuilder
 from tests import TEST_CLIENT
-from tests.platform.helper import PipelineTestCase, wait_for_records
+from tests.platform.helper import PipelineTestCase
 from feldera.runtime_config import RuntimeConfig
 from feldera.testutils import FELDERA_TEST_NUM_WORKERS, FELDERA_TEST_NUM_HOSTS
 
@@ -36,12 +36,12 @@ class TestIssue_4457(PipelineTestCase):
 
         pipeline.resume()
 
-        pipeline.input_json(
+        token = pipeline.input_json(
             "test_events",
             [{"id": "a", "a": "test4", "t": "2025-05-20 21:00:17.920"}],
         )
 
-        wait_for_records(out, 1)
+        out.wait_for_token(token)
         output = out.to_dict()
         assert output == [
             {
@@ -52,14 +52,12 @@ class TestIssue_4457(PipelineTestCase):
             }
         ]
 
-        pipeline.input_json(
+        token = pipeline.input_json(
             "test_events",
             [{"id": "a", "a": "test5", "t": "2025-03-20 21:00:17.920"}],
-            wait=True,
         )
-        # The late record is dropped, so no listener row is emitted.
-        # Explicit wait=True blocks on the ingress completion token, guaranteeing
-        # the circuit has finished processing (and discarding) the input before checking.
+        # The late record is dropped, so the listener gets the step without a row.
+        out.wait_for_token(token)
         output = out.to_dict()
         assert output == []
 

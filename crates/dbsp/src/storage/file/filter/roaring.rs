@@ -416,6 +416,7 @@ fn covered_container_union(container_spans: &[(u32, u32)]) -> usize {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::TrackingRoaringBitmap;
     use crate::dynamic::DynData;

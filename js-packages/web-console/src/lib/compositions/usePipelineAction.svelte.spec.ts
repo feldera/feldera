@@ -39,8 +39,7 @@ describe('usePipelineAction', () => {
     const cleanup = $effect.root(() => usePipelineAction())
     void getPipelineAction().postPipelineAction('p-start', 'start')
 
-    await vi.waitFor(() => expect(postAction).toHaveBeenCalled())
-    expect(postAction).toHaveBeenCalledWith('p-start', 'start')
+    await expect.poll(() => postAction).toHaveBeenCalledWith('p-start', 'start')
     cleanup()
   })
 })

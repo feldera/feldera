@@ -63,6 +63,7 @@ impl PreprocessorConfig {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use std::time::Duration;
 

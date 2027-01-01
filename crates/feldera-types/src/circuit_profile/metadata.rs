@@ -580,6 +580,7 @@ impl AddAssign for CacheCounts {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{
         BatchSizeStats, CacheCounts, CircuitMetric, CircuitMetricCategory, MetaItem, MetricId,

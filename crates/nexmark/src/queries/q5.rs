@@ -124,6 +124,7 @@ pub fn q5(_circuit: &mut RootCircuit, input: NexmarkStream) -> Q5Stream {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::{

@@ -1,0 +1,7 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.4.3/schema.json",
+  "extends": ["./biome.json"],
+  "vcs": { "enabled": false },
+  "files": { "includes": ["**/*.spec.*", "**/*.test.*", "**/*.e2e.*"] },
+  "linter": { "rules": { "recommended": false } }
+}

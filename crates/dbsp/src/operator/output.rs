@@ -905,6 +905,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::CohortSlots;
     use crate::{Runtime, typed_batch::OrdZSet, utils::Tup2};

@@ -5,6 +5,7 @@ pub mod deserializer;
 pub use deserializer::{byte_record_deserializer, string_record_deserializer};
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{byte_record_deserializer, string_record_deserializer};
     use feldera_types::deserialize_table_record;

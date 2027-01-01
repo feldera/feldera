@@ -1076,6 +1076,7 @@ fn check_type(path: &str, expected: &Type, actual: &Type) -> AnyResult<()> {
 
 /// Memory catalog and local-disk store for sink tests.
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test_support {
     use super::*;
     use futures_util::TryStreamExt;
@@ -1481,5 +1482,6 @@ pub mod test_support {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 #[path = "output_tests.rs"]
 mod tests;

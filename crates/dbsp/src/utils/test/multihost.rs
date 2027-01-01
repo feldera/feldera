@@ -18,12 +18,14 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::Result as AnyResult;
 use crossbeam::channel::{Select, unbounded};
+use feldera_test::wait;
 use feldera_types::config::{StorageCacheConfig, StorageConfig, StorageOptions};
+use rand::Rng;
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType,
 };
@@ -36,7 +38,7 @@ use uuid::Uuid;
 use crate::{
     DBSPHandle, RootCircuit, Runtime,
     circuit::{CircuitConfig, CircuitStorageConfig, Layout, RuntimeHandle},
-    operator::communication::ExchangeTls,
+    operator::communication::{ExchangeClients, ExchangeTimes, ExchangeTls},
 };
 
 /// Counts the TLS handshakes of servers that use [test_exchange_tls], which log
@@ -127,6 +129,20 @@ pub(crate) fn test_exchange_tls() -> TestExchangeTls {
     }
 }
 
+/// Returns the exchange times for hosts in one process.
+///
+/// A connection that breaks, which the tests of exchange cause on purpose,
+/// recovers almost at once.  A host that stops gives up on its last messages,
+/// because the hosts of a test stop together.
+fn exchange_times() -> ExchangeTimes {
+    ExchangeTimes {
+        reconnect_delay: Duration::from_micros(rand::thread_rng().gen_range(0..1000)),
+        ping_interval: Duration::from_millis(20),
+        stopped_client_time_limit: Duration::ZERO,
+        ..ExchangeTimes::default()
+    }
+}
+
 /// Returns a configuration for each of `hosts` hosts that run `workers`
 /// workers in total.
 ///
@@ -173,9 +189,11 @@ pub(crate) fn host_configs(workers: usize, hosts: usize) -> Vec<CircuitConfig> {
     let exchange_uuid = Uuid::now_v7();
     zip(&params, listeners)
         .map(|(&(address, _), listener)| {
-            CircuitConfig::from(Layout::new_multihost(&params, address).unwrap())
+            let mut config = CircuitConfig::from(Layout::new_multihost(&params, address).unwrap())
                 .with_exchange_listener(listener)
-                .with_exchange_uuid(exchange_uuid)
+                .with_exchange_uuid(exchange_uuid);
+            config.exchange_times = exchange_times();
+            config
         })
         .collect()
 }
@@ -227,11 +245,15 @@ fn join_runtimes(runtimes: Vec<RuntimeHandle>) {
         .map(|runtime| runtime.panic_receiver())
         .collect();
 
-    // Dropping a runtime also disconnects its panic receiver, so keep the
-    // runtimes alive until we are done.
+    // Dropping a runtime also disconnects its panic receiver, and dropping its
+    // exchange clients stops their connections, although other hosts can still
+    // wait for its last messages.  Keep both alive until we are done.
     let _keep_alive: Vec<_> = runtimes
         .iter()
-        .map(|runtime| runtime.runtime().clone())
+        .map(|runtime| {
+            let runtime = runtime.runtime();
+            (runtime.clone(), ExchangeClients::for_runtime(runtime))
+        })
         .collect();
 
     let (done_sender, done_receiver) = unbounded();
@@ -646,7 +668,7 @@ where
     ///
     /// # Panics
     ///
-    /// If the runtime of a host remains for longer than 10 seconds.
+    /// If the runtime of a host remains.
     pub(crate) fn kill(self) {
         let Self {
             handles, results, ..
@@ -665,20 +687,17 @@ where
         // runtime too.
         drop(results);
 
-        let deadline = Instant::now() + Duration::from_secs(10);
         for (host, runtime) in runtimes.iter().enumerate() {
-            while runtime.upgrade().is_some() {
-                assert!(
-                    Instant::now() < deadline,
-                    "host {host} keeps its runtime after the kill"
-                );
-                thread::sleep(Duration::from_millis(1));
-            }
+            wait(&format!("host {host} to drop its runtime"), || {
+                runtime.upgrade().is_none()
+            })
+            .unwrap();
         }
     }
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use tempfile::tempdir;
 

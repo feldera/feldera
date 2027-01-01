@@ -1986,6 +1986,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use itertools::Itertools;
 
@@ -2000,6 +2001,7 @@ mod tests {
             metadata::{LAG_NOTICES_COUNT, MetaItem},
             mkconfig,
             operator_traits::{Operator, SinkOperator, UnaryOperator},
+            runtime::tests::wait_for_memory_pressure,
         },
         dynamic::{Data, DowncastTrait, DynData, DynWeightTyped},
         operator::{communication::ExchangeDelivery, dynamic::accumulator::EnableCount},
@@ -2015,6 +2017,7 @@ mod tests {
         },
     };
     use feldera_storage::tokio::TOKIO;
+    use feldera_test::{recv, wait};
     use feldera_types::memory_pressure::MemoryPressure;
     use proptest::prelude::*;
     use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -2028,8 +2031,6 @@ mod tests {
             atomic::{AtomicBool, AtomicUsize, Ordering},
             mpsc::channel,
         },
-        thread::sleep,
-        time::{Duration, Instant},
     };
     use tempfile::tempdir;
 
@@ -2334,6 +2335,50 @@ mod tests {
 
         /// Record counts, indexed by worker.
         counts: Arc<Vec<AtomicUsize>>,
+
+        gate: Arc<ArrivalGate>,
+    }
+
+    /// Holds the workers that have input in a step until the probe of every
+    /// other worker has started, so that those probes run before all of the
+    /// data has been sent.
+    #[derive(Default)]
+    struct ArrivalGate {
+        /// The number of workers that got their input for this step.
+        n_ready: AtomicUsize,
+
+        /// The number of workers whose input for this step is not empty.
+        n_with_input: AtomicUsize,
+
+        /// The number of probes that started in this step.
+        n_probing: AtomicUsize,
+    }
+
+    impl ArrivalGate {
+        /// Prepares for the next step, while no step runs.
+        fn reset(&self) {
+            self.n_ready.store(0, Ordering::Release);
+            self.n_with_input.store(0, Ordering::Release);
+            self.n_probing.store(0, Ordering::Release);
+        }
+
+        /// Records that the current worker got its input, and holds the worker
+        /// if it `has_input`.
+        fn hold_sender(&self, has_input: bool) {
+            let n_workers = Runtime::num_workers();
+            self.n_with_input
+                .fetch_add(usize::from(has_input), Ordering::AcqRel);
+            self.n_ready.fetch_add(1, Ordering::AcqRel);
+            if has_input {
+                wait("the probes of the workers without input to start", || {
+                    self.n_ready.load(Ordering::Acquire) == n_workers
+                        && self.n_probing.load(Ordering::Acquire)
+                            + self.n_with_input.load(Ordering::Acquire)
+                            >= n_workers
+                })
+                .unwrap();
+            }
+        }
     }
 
     impl<B> Operator for ArrivalProbe<B>
@@ -2354,6 +2399,7 @@ mod tests {
         B: Batch<Time = ()>,
     {
         async fn eval(&mut self, _input: &Option<Spine<B>>) {
+            self.gate.n_probing.fetch_add(1, Ordering::AcqRel);
             self.exchange
                 .wait_for_arrival(Arc::new("ArrivalProbe".to_string()))
                 .await;
@@ -2374,22 +2420,22 @@ mod tests {
     ///
     /// The input handle already partitions records the way the sharded
     /// accumulator does, so the circuit changes each key to make records
-    /// move between workers.  Then workers with input sleep before they send,
-    /// so that the probes in the workers without input run before all of the
-    /// data has been sent.
+    /// move between workers.  Then the workers with input wait at `gate`.
     fn arrival_circuit(
         circuit: &mut RootCircuit,
         counts: Arc<Vec<AtomicUsize>>,
+        gate: Arc<ArrivalGate>,
         enabled: bool,
     ) -> anyhow::Result<ZSetHandle<usize>> {
         let (input, input_handle) = circuit.add_input_zset::<usize>();
         let input = input
             .map(|key| key + 1)
-            .apply(|batch| {
-                if !batch.is_empty() {
-                    std::thread::sleep(Duration::from_millis(5));
+            .apply({
+                let gate = gate.clone();
+                move |batch| {
+                    gate.hold_sender(!batch.is_empty());
+                    batch.clone()
                 }
-                batch.clone()
             })
             .inner();
         let runtime = Runtime::runtime().unwrap();
@@ -2406,7 +2452,14 @@ mod tests {
         if enabled {
             enable_count.enable();
         }
-        circuit.add_sink(ArrivalProbe { exchange, counts }, &stream);
+        circuit.add_sink(
+            ArrivalProbe {
+                exchange,
+                counts,
+                gate,
+            },
+            &stream,
+        );
         Ok(input_handle)
     }
 
@@ -2419,9 +2472,10 @@ mod tests {
         const STEPS: usize = 8;
 
         let counts = Arc::new((0..workers).map(|_| AtomicUsize::new(0)).collect_vec());
+        let gate = Arc::new(ArrivalGate::default());
         let mut test_hosts = TestHosts::start(workers, hosts, {
-            let counts = counts.clone();
-            move |circuit| arrival_circuit(circuit, counts, enabled)
+            let (counts, gate) = (counts.clone(), gate.clone());
+            move |circuit| arrival_circuit(circuit, counts, gate, enabled)
         });
 
         let mut next_key = 0;
@@ -2438,6 +2492,7 @@ mod tests {
                         n_sent += 1;
                     }
                 }
+                gate.reset();
                 test_hosts.step();
 
                 let n_received: usize = counts.iter().map(|c| c.load(Ordering::Acquire)).sum();
@@ -2497,10 +2552,13 @@ mod tests {
         /// worker takes its received batches.
         step: usize,
 
-        /// A worker that sleeps before it sends in `step`, so that the other
-        /// workers would take before its batches arrive if they did not wait
-        /// for them.
+        /// A worker that sends in `step` only once every other worker is about
+        /// to wait for its batches, so that they would take before the batches
+        /// arrive if they did not wait for them.
         slow_worker: usize,
+
+        /// The number of times that a worker was about to wait.
+        n_waits: Arc<AtomicUsize>,
 
         /// Numbers of records taken, indexed by worker.
         taken: Arc<Vec<AtomicUsize>>,
@@ -2540,7 +2598,11 @@ mod tests {
             if let Some(take) = take
                 && take.slow_worker == Runtime::worker_index()
             {
-                std::thread::sleep(Duration::from_millis(20));
+                let n_workers = Runtime::num_workers();
+                wait("the other workers to wait", || {
+                    take.n_waits.load(Ordering::Acquire) % n_workers == n_workers - 1
+                })
+                .unwrap();
             }
 
             let mut batches = (0..Runtime::num_workers())
@@ -2553,6 +2615,7 @@ mod tests {
                 .await;
 
             if let Some(take) = take {
+                take.n_waits.fetch_add(1, Ordering::AcqRel);
                 self.exchange.wait_for_arrival(name).await;
                 let n_taken = self
                     .exchange
@@ -2695,6 +2758,7 @@ mod tests {
         let take = Take {
             step: TAKE_STEP,
             slow_worker: (destination + 1) % workers,
+            n_waits: Arc::default(),
             taken: taken.clone(),
         };
         let mut test_hosts = TestHosts::start(workers, hosts, {
@@ -2844,11 +2908,7 @@ mod tests {
         // A one-byte budget puts the runtime under critical memory pressure.
         let config = mkconfig(temp_dir.path()).with_max_rss_bytes(Some(1));
         let (dbsp, (_input, exchange)) = Runtime::init_circuit(config, enabled_circuit).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while dbsp.runtime().current_memory_pressure() < MemoryPressure::High {
-            assert!(Instant::now() < deadline, "memory pressure stayed low");
-            sleep(Duration::from_millis(10));
-        }
+        wait_for_memory_pressure(dbsp.runtime(), MemoryPressure::High);
 
         // What a worker on another host sends: a serialized batch, then a byte
         // that says whether it is the sender's final batch.
@@ -2886,11 +2946,7 @@ mod tests {
         let config = mkconfig(&storage).with_max_rss_bytes(Some(1));
         let (mut dbsp, (_input, exchange)) =
             Runtime::init_circuit(config, enabled_circuit).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while dbsp.runtime().current_memory_pressure() < MemoryPressure::High {
-            assert!(Instant::now() < deadline, "memory pressure stayed low");
-            sleep(Duration::from_millis(10));
-        }
+        wait_for_memory_pressure(dbsp.runtime(), MemoryPressure::High);
 
         // A file in place of the storage directory makes every spill fail.
         std::fs::remove_dir_all(&storage).unwrap();
@@ -3585,15 +3641,9 @@ mod tests {
             },
         );
         if spill {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while test_hosts
-                .map(|handle| handle.runtime().current_memory_pressure())
-                .into_iter()
-                .any(|pressure| pressure < MemoryPressure::High)
-            {
-                assert!(Instant::now() < deadline, "memory pressure stayed low");
-                sleep(Duration::from_millis(10));
-            }
+            test_hosts.for_each(|handle| {
+                wait_for_memory_pressure(handle.runtime(), MemoryPressure::High)
+            });
         }
         let lag_notices_sent = |test_hosts: &TestHosts<UnevenFlushHandles>, accumulator: usize| {
             test_hosts
@@ -3971,19 +4021,11 @@ mod tests {
         // Wait until worker 0's sender has flushed and its receiver has
         // started the step, in which it waits for worker 1's flush.
         let exchange = exchange_receiver.recv().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
+        wait("worker 0 to wait", || {
             let rxq = exchange.rxq(0);
-            if rxq.steps == 1 && rxq.has_flushed(0) {
-                break;
-            }
-            drop(rxq);
-            assert!(
-                Instant::now() < deadline,
-                "worker 0 never started to wait, with {workers} workers on {hosts} hosts"
-            );
-            sleep(Duration::from_millis(1));
-        }
+            rxq.steps == 1 && rxq.has_flushed(0)
+        })
+        .unwrap();
 
         // Kill on another thread, so that a hang fails the test.
         let (done_sender, done_receiver) = channel();
@@ -3994,12 +4036,10 @@ mod tests {
                 .collect_vec();
             done_sender.send(results).unwrap();
         });
-        for result in done_receiver
-            .recv_timeout(Duration::from_secs(30))
-            .unwrap_or_else(|_| {
-                panic!("a killed runtime still waits for the flush, with {workers} workers on {hosts} hosts")
-            })
-        {
+        for result in recv(
+            "the kill, which must end the wait for the flush",
+            &done_receiver,
+        ) {
             result.unwrap();
         }
     }

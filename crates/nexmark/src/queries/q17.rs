@@ -170,6 +170,7 @@ pub fn q17(_circuit: &mut RootCircuit, input: NexmarkStream) -> Q17Stream {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::{generator::tests::make_bid, model::Bid};

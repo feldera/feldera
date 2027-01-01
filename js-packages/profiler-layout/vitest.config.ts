@@ -1,5 +1,6 @@
 import { playwright } from '@vitest/browser-playwright'
 import { defineConfig } from 'vitest/config'
+import { vitestBrowser, vitestTimeouts } from '../test-settings.mts'
 
 // Real-Chromium browser project, shaped like web-console's `browserTestProject`. Tests import
 // from `profiler-lib` and `monaco-editor`, both of which touch real browser APIs at import
@@ -9,12 +10,13 @@ const browserTestProject = (name: string, include: string[]) => ({
   // extends the app Vite config so the Svelte + Tailwind plugins compile component imports.
   extends: './vite.config.ts',
   test: {
+    ...vitestTimeouts,
     name,
     include,
     setupFiles: ['./test/setup.ts'],
     browser: {
       enabled: true,
-      provider: playwright({ contextOptions: {} }),
+      provider: playwright(vitestBrowser),
       headless: true,
       instances: [{ browser: 'chromium' as const }]
     }
@@ -34,6 +36,7 @@ export default defineConfig({
       browserTestProject('component', ['src/**/*.svelte.spec.ts']),
       {
         test: {
+          ...vitestTimeouts,
           name: 'unit',
           environment: 'node',
           include: ['src/**/*.spec.ts'],

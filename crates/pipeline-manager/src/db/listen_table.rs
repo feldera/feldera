@@ -248,6 +248,7 @@ fn parse_notification(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{
         NotificationError, PIPELINE_NOTIFY_CHANNEL_CAPACITY, PipelineNotification, listen_table,
@@ -257,10 +258,9 @@ mod test {
     use crate::db::types::program::ProgramConfig;
     use crate::db::types::tenant::TenantId;
     use crate::{auth::TenantRecord, db::storage::Storage};
+    use feldera_test::{async_wait, completes};
     use serde_json::json;
     use std::sync::Arc;
-    use std::time::Duration;
-    use tokio::time::sleep;
     use uuid::Uuid;
 
     #[tokio::test]
@@ -370,9 +370,24 @@ mod test {
         tokio::spawn(listen_table(db.clone(), notification_sender));
         let tenant_id = TenantRecord::default().id;
 
-        // Wait until the LISTEN is issued. A generous timeout is used here, such that if within
-        // this time it is not yet listening, something else is very likely wrong.
-        sleep(Duration::from_secs(5)).await;
+        // The listener's connection is idle once Postgres has executed its LISTEN.
+        let client = db.pool.get().await.unwrap();
+        let is_listening = async || {
+            let listeners: i64 = client
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE query = 'LISTEN pipeline;' AND state = 'idle' \
+                     AND datname = current_database()",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            listeners > 0
+        };
+        async_wait("the task to listen", is_listening)
+            .await
+            .unwrap();
 
         // Create (add)
         let pipeline_id = PipelineId(Uuid::now_v7());
@@ -395,9 +410,8 @@ mod test {
             .await
             .unwrap();
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), notification_receiver.recv())
+            completes("a notification", notification_receiver.recv())
                 .await
-                .unwrap()
                 .unwrap(),
             PipelineNotification {
                 operation: Operation::Add,
@@ -426,9 +440,8 @@ mod test {
             )
             .await;
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), notification_receiver.recv())
+            completes("a notification", notification_receiver.recv())
                 .await
-                .unwrap()
                 .unwrap(),
             PipelineNotification {
                 operation: Operation::Update,
@@ -442,9 +455,8 @@ mod test {
             .await
             .unwrap();
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), notification_receiver.recv())
+            completes("a notification", notification_receiver.recv())
                 .await
-                .unwrap()
                 .unwrap(),
             PipelineNotification {
                 operation: Operation::Delete,

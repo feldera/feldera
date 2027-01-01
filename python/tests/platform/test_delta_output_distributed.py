@@ -16,7 +16,8 @@ from feldera import PipelineBuilder
 from feldera.runtime_config import RuntimeConfig
 from feldera.testutils import FELDERA_TEST_NUM_HOSTS, FELDERA_TEST_NUM_WORKERS
 from tests import TEST_CLIENT, enterprise_only
-from tests.utils import DeltaTestLocation, wait_for_condition
+from tests.utils import DeltaTestLocation
+from tests.wait import wait_for_condition
 
 VIEW = "v"
 CONNECTOR = "delta_out"
@@ -68,8 +69,6 @@ def _wait_for_ids(loc: DeltaTestLocation, n: int) -> Counter:
     wait_for_condition(
         f"{n} rows in the Delta table",
         lambda: len(loc.read_rows()) >= n,
-        timeout_s=300.0,
-        poll_interval_s=1.0,
     )
     rows = loc.read_rows()
     assert all(row["tens"] == row["id"] * 10 for row in rows)

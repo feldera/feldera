@@ -79,9 +79,10 @@ impl CpuPool {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::CpuPool;
-    use std::time::Duration;
+    use crate::test::completes;
 
     #[tokio::test]
     async fn panic_reaches_caller_and_thread_survives() {
@@ -94,7 +95,6 @@ mod tests {
         assert!(result.unwrap_err().is_panic());
 
         // The only thread of the pool still runs jobs.
-        let result = tokio::time::timeout(Duration::from_secs(10), pool.run(|| 42)).await;
-        assert_eq!(result, Ok(42));
+        assert_eq!(completes("the second job", pool.run(|| 42)).await, 42);
     }
 }

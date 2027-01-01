@@ -1,6 +1,6 @@
 """Build a Delta CDC table whose DROP COLUMN shifts the delete-marker column.
 
-``tests.utils.ensure_delta_spark_fixture`` runs this as a subprocess
+``tests.delta_spark`` runs this as a subprocess
 (``uv run --with "delta-spark>=4.2,<5" python cdc_delete_filter_drop.py
 <output_dir>``). DROP COLUMN needs column mapping, which only Delta Spark can
 write; neither ``delta-rs`` nor the ``deltalake`` wheel can drop a column.

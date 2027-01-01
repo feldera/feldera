@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use crossbeam::channel::Receiver;
-use feldera_adapterlib::test::{ConnectorTestEngine, Updates, ZSet, wait};
+use feldera_adapterlib::test::{ConnectorTestEngine, Updates, ZSet, recv, wait};
 use feldera_datetime::DateTime;
 use feldera_types::{
     adapter_stats::{ConnectorHealthStatus, TransactionStatus},
@@ -20,10 +20,8 @@ use std::{
     collections::{BTreeMap, HashMap},
     io::Write,
     path::Path,
-    time::Instant,
 };
 use tempfile::NamedTempFile;
-use tracing::info;
 
 /// Opening a missing Iceberg metadata file reports the registered path through the endpoint.
 #[engine_test]
@@ -94,7 +92,6 @@ pub(super) fn iceberg_snapshot_to_json(
     table_properties: &[(&str, &str)],
     config: Value,
 ) -> (NamedTempFile, HashMap<String, f64>) {
-    let start = Instant::now();
     let json_file = NamedTempFile::new().unwrap();
     println!(
         "iceberg_snapshot_to_json: writing output to {}",
@@ -115,11 +112,10 @@ pub(super) fn iceberg_snapshot_to_json(
         &json_file.path().display().to_string(),
     );
     input_pipeline.start();
-    wait(
-        || input_pipeline.status().pipeline_complete() || !err_receiver.is_empty(),
-        400_000,
-    )
-    .expect("timeout");
+    wait("the pipeline to complete", || {
+        input_pipeline.status().pipeline_complete() || !err_receiver.is_empty()
+    })
+    .unwrap();
 
     assert!(err_receiver.is_empty());
 
@@ -127,8 +123,6 @@ pub(super) fn iceberg_snapshot_to_json(
     let metrics = iceberg_connector_metrics(&input_pipeline);
 
     input_pipeline.stop().unwrap();
-
-    info!("Read Iceberg snapshot in {:?}", start.elapsed());
 
     (json_file, metrics)
 }
@@ -694,10 +688,7 @@ fn suspend_and_stop(pipeline: Controller) {
     pipeline.start_suspend(Box::new(move |result| {
         let _ = sender.send(result.map(|_| ()).map_err(|e| e.to_string()));
     }));
-    receiver
-        .recv_timeout(std::time::Duration::from_secs(100))
-        .expect("suspend timed out")
-        .expect("suspend failed");
+    recv("the end of the suspend", &receiver).expect("suspend failed");
     pipeline.stop().unwrap();
 }
 
@@ -724,7 +715,7 @@ pub fn localfs_input_test_resume_completed_snapshot(engine: &dyn PipelineTestEng
     // First run: ingest the whole snapshot, then checkpoint and suspend.
     let pipeline = iceberg_ft_pipeline(engine, config.clone(), storage_dir.path());
     pipeline.start();
-    wait(|| pipeline.pipeline_complete(), 400_000).expect("timeout waiting for snapshot");
+    wait("the snapshot", || pipeline.pipeline_complete()).unwrap();
     let first = iceberg_connector_metrics(&pipeline);
     assert!(
         first
@@ -740,7 +731,7 @@ pub fn localfs_input_test_resume_completed_snapshot(engine: &dyn PipelineTestEng
     // connector reaches the completed phase without reading any records.
     let pipeline = iceberg_ft_pipeline(engine, config, storage_dir.path());
     pipeline.start();
-    wait(|| pipeline.pipeline_complete(), 60_000).expect("timeout waiting for resume");
+    wait("the resumed snapshot", || pipeline.pipeline_complete()).unwrap();
     let second = iceberg_connector_metrics(&pipeline);
     assert_eq!(
         second
@@ -846,11 +837,17 @@ pub fn localfs_input_test_snapshot_groups_bad_filter(engine: &dyn PipelineTestEn
         false,
     );
     pipeline.start();
-    let fatal = std::iter::from_fn(|| errors.recv_timeout(std::time::Duration::from_secs(60)).ok())
+    let fatal = std::iter::repeat_with(|| next_error(&errors))
         .find(|error| error.contains("FATAL"))
-        .expect("no fatal error within 60 s");
+        .unwrap();
     assert!(fatal.contains("error compiling query"), "{fatal}");
     pipeline.stop().unwrap();
+}
+
+/// Waits for the next error that the pipeline reports.
+fn next_error(errors: &Receiver<String>) -> String {
+    wait("the pipeline to report an error", || !errors.is_empty()).unwrap();
+    errors.recv().unwrap()
 }
 
 /// `snapshot_last_task` of the completed frontier, if any.
@@ -977,14 +974,14 @@ fn ordered_fatal_error_test(engine: &dyn PipelineTestEngine, whole_file: bool) {
     let first_out = NamedTempFile::new().unwrap();
     let (pipeline, errors) = run(&first_out);
     pipeline.start();
-    wait(|| !errors.is_empty(), 60_000).expect("no fatal error");
+    wait("a fatal error", || !errors.is_empty()).unwrap();
     suspend_and_stop(pipeline);
     std::fs::write(&files[0], contents).unwrap();
 
     let second_out = NamedTempFile::new().unwrap();
     let (pipeline, _errors) = run(&second_out);
     pipeline.start();
-    wait(|| pipeline.pipeline_complete(), 60_000).expect("timed out resuming the snapshot");
+    wait("the resumed snapshot", || pipeline.pipeline_complete()).unwrap();
     pipeline.stop().unwrap();
     assert_eq!(
         output_zset(&lateness_relation(), second_out.path()),
@@ -1040,16 +1037,12 @@ fn snapshot_group_resume_test(engine: &dyn PipelineTestEngine, fatal: bool) {
     let (pipeline, errors) = run(&first_out);
     pipeline.start();
     let last_read = files[7].display().to_string();
-    wait(
-        || {
-            (!fatal || !errors.is_empty())
-                && snapshot_group_position(&pipeline).is_some_and(|position| {
-                    position["path"].as_str().unwrap().ends_with(&last_read)
-                })
-        },
-        60_000,
-    )
-    .expect("timed out waiting for the groups before the unreadable file");
+    wait("the groups before the unreadable file", || {
+        (!fatal || !errors.is_empty())
+            && snapshot_group_position(&pipeline)
+                .is_some_and(|position| position["path"].as_str().unwrap().ends_with(&last_read))
+    })
+    .unwrap();
     suspend_and_stop(pipeline);
     std::fs::write(unreadable, contents).unwrap();
 
@@ -1072,7 +1065,7 @@ fn snapshot_group_resume_test(engine: &dyn PipelineTestEngine, fatal: bool) {
     let second_out = NamedTempFile::new().unwrap();
     let (pipeline, _errors) = run(&second_out);
     pipeline.start();
-    wait(|| pipeline.pipeline_complete(), 60_000).expect("timed out resuming the snapshot");
+    wait("the resumed snapshot", || pipeline.pipeline_complete()).unwrap();
     let resumed = iceberg_connector_metrics(&pipeline)
         .get("input_connector_iceberg_snapshot_records_total")
         .copied();
@@ -1379,16 +1372,13 @@ fn iceberg_metric(pipeline: &Controller, name: &str) -> f64 {
 /// Wait for the catchup target gauge to reset. The connector clears it just
 /// after it queues the commit, so it can lag the output.
 fn wait_catchup_window_closed(pipeline: &Controller) {
-    wait(
-        || {
-            iceberg_metric(
-                pipeline,
-                "input_connector_iceberg_catchup_target_sequence_number",
-            ) == -1.0
-        },
-        10_000,
-    )
-    .expect("catchup target gauge never reset");
+    wait("the catchup target gauge to reset", || {
+        iceberg_metric(
+            pipeline,
+            "input_connector_iceberg_catchup_target_sequence_number",
+        ) == -1.0
+    })
+    .unwrap();
 }
 
 /// Sum of the records the connector has ingested so far (snapshot phase plus
@@ -1422,20 +1412,13 @@ where
         &json_file.path().display().to_string(),
     );
     pipeline.start();
-
-    // Surface connector errors promptly instead of hanging until a timeout.
-    let watch = err_receiver.clone();
-    let guard = std::thread::spawn(move || {
-        if let Ok(msg) = watch.recv() {
-            panic!("follow pipeline reported an error: {msg}");
-        }
-    });
-
     body(&pipeline, json_file.path());
-
-    assert!(err_receiver.is_empty(), "follow pipeline reported errors");
     pipeline.stop().unwrap();
-    drop(guard);
+    assert!(
+        err_receiver.is_empty(),
+        "follow pipeline reported an error: {:?}",
+        err_receiver.try_recv()
+    );
 }
 
 /// The Z-set of the follow pipeline's output file, ignoring a partly written last line.
@@ -1465,10 +1448,12 @@ pub fn rest_follow_snapshot_and_follow(engine: &dyn PipelineTestEngine) {
         table,
         "snapshot_and_follow",
         |pipeline, out_path| {
-            wait(|| ingested_records(pipeline) >= 10, 120_000)
-                .expect("timed out ingesting snapshot + follow");
+            wait("the snapshot and the later changes", || {
+                ingested_records(pipeline) >= 10
+            })
+            .unwrap();
             // Let the output connector flush the ingested rows.
-            wait(|| output_record_count(out_path) >= 10, 60_000).expect("timed out writing output");
+            wait("the output", || output_record_count(out_path) >= 10).unwrap();
 
             let zset = follow_output_zset(out_path);
             assert_eq!(zset.len(), 10);
@@ -1507,30 +1492,34 @@ pub fn rest_follow_resume_does_not_reread_snapshot(engine: &dyn PipelineTestEngi
     let first_out = NamedTempFile::new().unwrap();
     let (pipeline, _errors) = run(&first_out);
     pipeline.start();
-    wait(|| output_record_count(first_out.path()) >= 5, 120_000)
-        .expect("timed out reading the snapshot");
-    let (sender, receiver) = std::sync::mpsc::channel();
-    pipeline.start_suspend(Box::new(move |result| sender.send(result).unwrap()));
-    receiver
-        .recv_timeout(std::time::Duration::from_secs(100))
-        .expect("timed out suspending")
-        .expect("suspend failed");
-    pipeline.stop().unwrap();
+    wait("the snapshot", || {
+        output_record_count(first_out.path()) >= 5
+    })
+    .unwrap();
+    suspend_and_stop(pipeline);
 
     // Resume after another snapshot.  Only its rows are new.
     follow_table_op("append", table, &all[5..]);
     let second_out = NamedTempFile::new().unwrap();
     let (pipeline, _errors) = run(&second_out);
     pipeline.start();
-    wait(|| output_record_count(second_out.path()) >= 5, 120_000)
-        .expect("timed out following the table");
-    // Give a read of the snapshot time to show up.
-    std::thread::sleep(std::time::Duration::from_secs(5));
+    // The connector reads the snapshot before it follows the table, so the count of its records
+    // is final once the followed rows are counted.
+    wait("the pipeline to follow the table", || {
+        iceberg_metric(&pipeline, "input_connector_iceberg_follow_records_total") >= 5.0
+    })
+    .unwrap();
+    assert_eq!(
+        iceberg_metric(&pipeline, "input_connector_iceberg_snapshot_records_total"),
+        0.0,
+        "the snapshot was read again"
+    );
+    wait("the output", || output_record_count(second_out.path()) >= 5).unwrap();
     pipeline.stop().unwrap();
-
-    let zset = follow_output_zset(second_out.path());
-    assert_eq!(zset.len(), 5, "the snapshot was read again");
-    assert_eq!(zset, follow_expected_zset(&all[5..]));
+    assert_eq!(
+        follow_output_zset(second_out.path()),
+        follow_expected_zset(&all[5..])
+    );
 }
 
 /// `snapshot_and_follow`: a connector that resumes between two groups of the
@@ -1577,14 +1566,11 @@ pub fn rest_follow_resume_between_snapshot_groups(engine: &dyn PipelineTestEngin
     let first_out = NamedTempFile::new().unwrap();
     let (pipeline, _errors) = run(&first_out);
     pipeline.start();
-    wait(
-        || {
-            snapshot_group_position(&pipeline)
-                .is_some_and(|position| position["path"].as_str().unwrap() == files[7].as_str())
-        },
-        120_000,
-    )
-    .expect("timed out waiting for the groups before the broken file");
+    wait("the groups before the broken file", || {
+        snapshot_group_position(&pipeline)
+            .is_some_and(|position| position["path"].as_str().unwrap() == files[7].as_str())
+    })
+    .unwrap();
     suspend_and_stop(pipeline);
     follow_table_file_op("restore-file", table, &files[9]);
 
@@ -1602,11 +1588,10 @@ pub fn rest_follow_resume_between_snapshot_groups(engine: &dyn PipelineTestEngin
         .chain(all[FILES..].iter().cloned())
         .collect();
     let expected = follow_expected_zset(&unread);
-    wait(
-        || output_record_count(second_out.path()) >= expected.len(),
-        120_000,
-    )
-    .expect("timed out following the table");
+    wait("the pipeline to follow the table", || {
+        output_record_count(second_out.path()) >= expected.len()
+    })
+    .unwrap();
     // The connector reads the snapshot before it follows the table.
     let snapshot_records = iceberg_connector_metrics(&pipeline)
         .get("input_connector_iceberg_snapshot_records_total")
@@ -1655,38 +1640,30 @@ pub fn rest_follow_empty_table(engine: &dyn PipelineTestEngine) {
     let first_out = NamedTempFile::new().unwrap();
     let (pipeline, _errors) = run(&first_out);
     pipeline.start();
-    wait(
-        || iceberg_metric(&pipeline, "input_connector_iceberg_phase") > 0.0,
-        60_000,
-    )
-    .expect("timed out reaching follow mode");
-    wait(
-        || {
-            pipeline.api_status(false).global_metrics.transaction_status
-                == TransactionStatus::NoTransaction
-        },
-        10_000,
-    )
-    .expect("the empty snapshot's transaction stayed open");
-    let (sender, receiver) = std::sync::mpsc::channel();
-    pipeline.start_suspend(Box::new(move |result| sender.send(result).unwrap()));
-    receiver
-        .recv_timeout(std::time::Duration::from_secs(100))
-        .expect("timed out suspending")
-        .expect("suspend failed");
-    pipeline.stop().unwrap();
+    wait("follow mode", || {
+        iceberg_metric(&pipeline, "input_connector_iceberg_phase") > 0.0
+    })
+    .unwrap();
+    wait("the empty snapshot's transaction to end", || {
+        pipeline.api_status(false).global_metrics.transaction_status
+            == TransactionStatus::NoTransaction
+    })
+    .unwrap();
+    suspend_and_stop(pipeline);
 
     // The table gets its first snapshot.  The connector follows it.
     follow_table_op("append", table, &all);
     let second_out = NamedTempFile::new().unwrap();
     let (pipeline, _errors) = run(&second_out);
     pipeline.start();
-    wait(|| output_record_count(second_out.path()) >= 5, 120_000)
-        .expect("timed out following the table");
+    wait("the pipeline to follow the table", || {
+        output_record_count(second_out.path()) >= 5
+    })
+    .unwrap();
     // The connector counts the rows after it queues them, so the metric can lag the output.
     let follow_records =
         || iceberg_metric(&pipeline, "input_connector_iceberg_follow_records_total");
-    wait(|| follow_records() >= 5.0, 10_000).expect("the follow record count stayed below 5");
+    wait("five followed records", || follow_records() >= 5.0).unwrap();
     assert_eq!(follow_records(), 5.0);
     pipeline.stop().unwrap();
 
@@ -1711,9 +1688,8 @@ pub fn rest_follow_live_append(engine: &dyn PipelineTestEngine) {
         // Nothing to ingest until a new snapshot appears.
         follow_table_op("append", table, &all[5..]);
 
-        wait(|| ingested_records(pipeline) >= 5, 120_000)
-            .expect("timed out tailing the appended snapshot");
-        wait(|| output_record_count(out_path) >= 5, 60_000).expect("timed out writing output");
+        wait("the appended snapshot", || ingested_records(pipeline) >= 5).unwrap();
+        wait("the output", || output_record_count(out_path) >= 5).unwrap();
 
         let zset = follow_output_zset(out_path);
         assert_eq!(zset.len(), 5);
@@ -1736,9 +1712,11 @@ pub fn rest_follow_start_from_snapshot_id(engine: &dyn PipelineTestEngine) {
 
     let config = rest_follow_config_with(table, "follow", "snapshot_id", json!(snapshot_b));
     with_follow_pipeline_cfg(engine, config, |pipeline, out_path| {
-        wait(|| ingested_records(pipeline) >= 5, 120_000)
-            .expect("timed out following from the pinned snapshot");
-        wait(|| output_record_count(out_path) >= 5, 60_000).expect("timed out writing output");
+        wait("the changes after the pinned snapshot", || {
+            ingested_records(pipeline) >= 5
+        })
+        .unwrap();
+        wait("the output", || output_record_count(out_path) >= 5).unwrap();
 
         let zset = follow_output_zset(out_path);
         assert_eq!(zset.len(), 5);
@@ -1769,12 +1747,11 @@ pub fn rest_follow_end_snapshot_id(engine: &dyn PipelineTestEngine) {
 
     with_follow_pipeline_cfg(engine, config, |pipeline, out_path| {
         // Phase 2 = completed: only set once the end snapshot is reached.
-        wait(
-            || iceberg_metric(pipeline, "input_connector_iceberg_phase") == 2.0,
-            120_000,
-        )
-        .expect("timed out reaching the end snapshot");
-        wait(|| output_record_count(out_path) >= 5, 60_000).expect("timed out writing output");
+        wait("the end snapshot", || {
+            iceberg_metric(pipeline, "input_connector_iceberg_phase") == 2.0
+        })
+        .unwrap();
+        wait("the output", || output_record_count(out_path) >= 5).unwrap();
 
         // Stopped at B: C's rows are never ingested and exactly one follow
         // snapshot was processed.
@@ -1809,8 +1786,11 @@ pub fn rest_follow_transaction_always(engine: &dyn PipelineTestEngine) {
         .insert("transaction_mode".to_string(), json!("always"));
 
     with_follow_pipeline_cfg(engine, config, |pipeline, out_path| {
-        wait(|| ingested_records(pipeline) >= 10, 120_000).expect("timed out following B and C");
-        wait(|| output_record_count(out_path) >= 10, 60_000).expect("timed out writing output");
+        wait("the changes of B and C", || {
+            ingested_records(pipeline) >= 10
+        })
+        .unwrap();
+        wait("the output", || output_record_count(out_path) >= 10).unwrap();
 
         // One transaction per followed snapshot: B and C. (Reverting the
         // per-snapshot allocation drops this below 2.)
@@ -1847,8 +1827,11 @@ pub fn rest_follow_transaction_catchup(engine: &dyn PipelineTestEngine) {
         .insert("transaction_mode".to_string(), json!("catchup"));
 
     with_follow_pipeline_cfg(engine, config, |pipeline, out_path| {
-        wait(|| ingested_records(pipeline) >= 10, 120_000).expect("timed out following B and C");
-        wait(|| output_record_count(out_path) >= 10, 60_000).expect("timed out writing output");
+        wait("the changes of B and C", || {
+            ingested_records(pipeline) >= 10
+        })
+        .unwrap();
+        wait("the output", || output_record_count(out_path) >= 10).unwrap();
 
         // B and C are committed before startup, so the first catch-up poll sees
         // both and groups them into one transaction. (In `always` this is 2;
@@ -1892,12 +1875,11 @@ pub fn rest_follow_transaction_catchup_end_snapshot_id(engine: &dyn PipelineTest
 
     with_follow_pipeline_cfg(engine, config, |pipeline, out_path| {
         // Phase 2 = completed: only set once the end snapshot is reached.
-        wait(
-            || iceberg_metric(pipeline, "input_connector_iceberg_phase") == 2.0,
-            120_000,
-        )
-        .expect("timed out reaching the end snapshot");
-        wait(|| output_record_count(out_path) >= 5, 60_000).expect("timed out writing output");
+        wait("the end snapshot", || {
+            iceberg_metric(pipeline, "input_connector_iceberg_phase") == 2.0
+        })
+        .unwrap();
+        wait("the output", || output_record_count(out_path) >= 5).unwrap();
 
         // Only B ingested; C never read even though it shared the catch-up batch.
         assert_eq!(ingested_records(pipeline), 5);
@@ -1940,16 +1922,16 @@ pub fn rest_follow_copy_on_write_delete(engine: &dyn PipelineTestEngine) {
         table,
         "snapshot_and_follow",
         |pipeline, out_path| {
-            wait(|| ingested_records(pipeline) >= 5, 120_000)
-                .expect("timed out ingesting snapshot");
+            wait("the snapshot", || ingested_records(pipeline) >= 5).unwrap();
             follow_table_op("overwrite", table, &updated);
             // Overwrite reads 5 deletes + 4 inserts, so ingested reaches 14.
-            wait(|| ingested_records(pipeline) >= 14, 120_000)
-                .expect("timed out following the overwrite");
+            wait("the overwrite", || ingested_records(pipeline) >= 14).unwrap();
             // Deletes and inserts may reach the output in separate steps, so wait
             // for the final state, not a line count.
             let expected = follow_expected_zset(&updated);
-            let _ = wait(|| follow_output_zset(out_path) == expected, 60_000);
+            let _ = wait("the expected output rows", || {
+                follow_output_zset(out_path) == expected
+            });
             assert_eq!(follow_output_zset(out_path), expected);
         },
     );
@@ -1959,7 +1941,6 @@ pub fn rest_follow_copy_on_write_delete(engine: &dyn PipelineTestEngine) {
 /// One parser reads the files in order, so the broken last file fails last.
 #[engine_test(cfg(feature = "iceberg-tests-follow"), services(S3))]
 pub fn rest_follow_retry_does_not_repeat_rows(engine: &dyn PipelineTestEngine) {
-    const TIMEOUT_MS: u64 = 120_000;
     let all = data(10);
     let (before, appended) = all.split_at(2);
     let ns = env_or("FELDERA_ICEBERG_NAMESPACE", "follow_ns");
@@ -1979,19 +1960,22 @@ pub fn rest_follow_retry_does_not_repeat_rows(engine: &dyn PipelineTestEngine) {
     let mut config = rest_follow_config_with(table, "follow", "snapshot_id", json!(start));
     config["num_parsers"] = json!(1);
     with_follow_pipeline_cfg(engine, config, |pipeline, out_path| {
-        wait(|| input_is_unhealthy(pipeline), TIMEOUT_MS)
-            .expect("the read of the broken file never failed");
+        wait("the read of the broken file to fail", || {
+            input_is_unhealthy(pipeline)
+        })
+        .unwrap();
         follow_table_file_op("restore-file", table, last);
 
         // A repeated row shows up in the output before the last row does.
         let expected = follow_expected_zset(appended);
-        let _ = wait(|| follow_output_zset(out_path) == expected, TIMEOUT_MS);
+        let _ = wait("the expected output rows", || {
+            follow_output_zset(out_path) == expected
+        });
         assert_eq!(follow_output_zset(out_path), expected);
         // The connector counts the rows after it queues them, so the metric can lag the output.
-        let _ = wait(
-            || ingested_records(pipeline) >= appended.len() as u64,
-            10_000,
-        );
+        let _ = wait("the ingest of the appended rows", || {
+            ingested_records(pipeline) >= appended.len() as u64
+        });
         assert_eq!(ingested_records(pipeline), appended.len() as u64);
     });
 }
@@ -2068,6 +2052,15 @@ const SPARK_ENV: [(&str, &str); 2] = [
     ),
 ];
 
+/// Gives Maven Central time to recover after the failed `attempt`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the pause spaces the downloads of a public server, and no assertion depends on it"
+)]
+fn pause_before_next_download(attempt: u64) {
+    std::thread::sleep(std::time::Duration::from_secs(5 * attempt));
+}
+
 /// Build `names` in order and return the last. A retry builds them all again,
 /// because each one starts from the table that the one before it left.
 fn spark_tables(names: &[&str]) -> SparkTable {
@@ -2114,7 +2107,7 @@ fn spark_tables(names: &[&str]) -> SparkTable {
             "'{script}' failed (attempt {attempt}/3), retrying:\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        std::thread::sleep(std::time::Duration::from_secs(5 * attempt));
+        pause_before_next_download(attempt);
         attempt += 1;
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2161,11 +2154,10 @@ pub fn rest_follow_v3_reads_only_changed_rows(engine: &dyn PipelineTestEngine) {
         &json_file.path().display().to_string(),
     );
     pipeline.start();
-    wait(
-        || pipeline.status().pipeline_complete() || !err_receiver.is_empty(),
-        120_000,
-    )
-    .expect("timed out following the table");
+    wait("the pipeline to follow the table", || {
+        pipeline.status().pipeline_complete() || !err_receiver.is_empty()
+    })
+    .unwrap();
     assert!(err_receiver.is_empty(), "{:?}", err_receiver.try_recv());
 
     assert_eq!(
@@ -2247,11 +2239,10 @@ pub fn rest_follow_v3_reads_every_type(engine: &dyn PipelineTestEngine) {
         &json_file.path().display().to_string(),
     );
     pipeline.start();
-    wait(
-        || pipeline.status().pipeline_complete() || !err_receiver.is_empty(),
-        120_000,
-    )
-    .expect("timed out following the table");
+    wait("the pipeline to follow the table", || {
+        pipeline.status().pipeline_complete() || !err_receiver.is_empty()
+    })
+    .unwrap();
     assert!(err_receiver.is_empty(), "{:?}", err_receiver.try_recv());
     assert_eq!(
         iceberg_metric(&pipeline, "input_connector_iceberg_follow_records_total") as u64,
@@ -2345,11 +2336,10 @@ pub fn rest_follow_v3_reads_shredded_variant(engine: &dyn PipelineTestEngine) {
         &json_file.path().display().to_string(),
     );
     pipeline.start();
-    wait(
-        || pipeline.status().pipeline_complete() || !err_receiver.is_empty(),
-        120_000,
-    )
-    .expect("timed out following the table");
+    wait("the pipeline to follow the table", || {
+        pipeline.status().pipeline_complete() || !err_receiver.is_empty()
+    })
+    .unwrap();
     assert!(err_receiver.is_empty(), "{:?}", err_receiver.try_recv());
     assert_eq!(output_zset(&relation, json_file.path()), expected);
     pipeline.stop().unwrap();
@@ -2379,11 +2369,10 @@ pub fn rest_follow_v3_leftover_deletion_vector(engine: &dyn PipelineTestEngine) 
         &json_file.path().display().to_string(),
     );
     pipeline.start();
-    wait(
-        || pipeline.status().pipeline_complete() || !err_receiver.is_empty(),
-        120_000,
-    )
-    .expect("timed out following the table");
+    wait("the pipeline to follow the table", || {
+        pipeline.status().pipeline_complete() || !err_receiver.is_empty()
+    })
+    .unwrap();
     assert!(err_receiver.is_empty(), "{:?}", err_receiver.try_recv());
     assert_eq!(
         output_zset(&s3tables_relation(), json_file.path()),
@@ -2412,9 +2401,7 @@ pub fn rest_follow_rejects_v2_delete_files(engine: &dyn PipelineTestEngine) {
     );
     pipeline.start();
 
-    let error = err_receiver
-        .recv_timeout(std::time::Duration::from_secs(120))
-        .expect("the connector should reject the V2 delete file");
+    let error = next_error(&err_receiver);
     assert!(error.contains("has a V2 position delete file"), "{error}");
     // The append before the delete is read.
     assert_eq!(
@@ -2440,11 +2427,10 @@ pub fn rest_snapshot_groups_apply_deletes(engine: &dyn PipelineTestEngine) {
             &json_file.path().display().to_string(),
         );
         pipeline.start();
-        wait(
-            || pipeline.status().pipeline_complete() || !err_receiver.is_empty(),
-            120_000,
-        )
-        .expect("timed out reading the snapshot");
+        wait("the snapshot", || {
+            pipeline.status().pipeline_complete() || !err_receiver.is_empty()
+        })
+        .unwrap();
         assert!(err_receiver.is_empty(), "{:?}", err_receiver.try_recv());
         assert_eq!(
             output_zset(&s3tables_relation(), json_file.path()),
@@ -2528,8 +2514,10 @@ fn write_with_output_connector(
         )
         .unwrap();
     controller.start();
-    wait(|| controller.pipeline_complete(), 120_000)
-        .expect("timeout waiting for the output pipeline to complete");
+    wait("the output pipeline to complete", || {
+        controller.pipeline_complete()
+    })
+    .unwrap();
     controller.stop().unwrap();
 }
 
@@ -2549,10 +2537,14 @@ fn read_with_input_connector(
         &json_file.path().display().to_string(),
     );
     pipeline.start();
-    wait(|| pipeline.pipeline_complete(), 120_000)
-        .expect("timeout waiting for the input pipeline to complete");
-    wait(|| output_record_count(json_file.path()) >= rows, 60_000)
-        .expect("timed out writing output");
+    wait("the input pipeline to complete", || {
+        pipeline.pipeline_complete()
+    })
+    .unwrap();
+    wait("the output", || {
+        output_record_count(json_file.path()) >= rows
+    })
+    .unwrap();
     assert!(
         err_receiver.is_empty(),
         "the input pipeline reported errors"
@@ -2565,11 +2557,7 @@ fn read_with_input_connector(
 fn fresh_table(name: &str) -> String {
     let namespace = env_or("FELDERA_ICEBERG_NAMESPACE", "follow_ns");
     rest_create_namespace(&namespace);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{namespace}.{name}_{nanos}")
+    format!("{namespace}.{name}_{}", uuid::Uuid::new_v4().simple())
 }
 
 /// The output connector creates the table and writes every SQL type. The input connector
@@ -2690,11 +2678,12 @@ impl UnityTable {
     /// Deletes the tables of earlier runs that are older than a day: a cancelled run
     /// does not drop its table.
     fn delete_stale(host: &str, token: &str, schema: &str, prefix: &str) {
-        let day_ago_ms = (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            - std::time::Duration::from_secs(24 * 3600))
-        .as_millis() as i64;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the catalog dates a table by the wall clock, and no assertion reads the age"
+        )]
+        let day_ago_ms =
+            (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24)).as_millisecond();
         // Collect all pages first: a delete while listing can move tables between pages.
         let mut stale = Vec::new();
         let mut page_token = String::new();
@@ -2755,17 +2744,16 @@ pub fn unity_output_round_trip(engine: &dyn PipelineTestEngine) {
         );
         return;
     };
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
     let host = host.trim_end_matches('/').to_string();
     UnityTable::delete_stale(&host, &token, "iceberg_sink_test", "output_round_trip_");
     // The schema is shared by all CI runs, so the table name must be unique.
     let table = UnityTable {
         host,
         token,
-        name: format!("iceberg_sink_test.output_round_trip_{nanos}"),
+        name: format!(
+            "iceberg_sink_test.output_round_trip_{}",
+            uuid::Uuid::new_v4().simple()
+        ),
     };
     let relation = unity_relation();
     let all: Vec<Value> = data(5000)

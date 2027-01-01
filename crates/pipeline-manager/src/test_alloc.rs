@@ -1,16 +1,22 @@
-//! Global allocator of the unit tests that records the peak of live heap bytes, so that a test
-//! can check an upper bound on the memory that a request uses.
+//! Global allocator of the unit tests that records the peak of live heap bytes of each thread, so
+//! that a test can check an upper bound on the memory that a request uses.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
+use tokio::runtime::{Handle, RuntimeFlavor};
 
 struct PeakAlloc;
 
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// The bytes that this thread allocated, less the bytes that it freed. Negative if it frees
+    /// the blocks of other threads.
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+    /// The largest value of `LIVE` since the last call of `peak_growth`.
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
 
-// SAFETY: each method forwards to `System` with the same arguments, and only adds atomic
-// counter updates, which do not allocate.
+// SAFETY: each method forwards to `System` with the same arguments, and only updates counters of
+// the thread, which neither allocate nor have a destructor.
 unsafe impl GlobalAlloc for PeakAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller upholds the `GlobalAlloc::alloc` contract for `layout`.
@@ -33,7 +39,7 @@ unsafe impl GlobalAlloc for PeakAlloc {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: the caller passes a block that this allocator, and so `System`, returned.
         unsafe { System.dealloc(ptr, layout) };
-        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        subtract(layout.size());
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
@@ -41,32 +47,38 @@ unsafe impl GlobalAlloc for PeakAlloc {
         // from `System`.
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
         if !new_ptr.is_null() {
-            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+            subtract(layout.size());
             add(new_size);
         }
         new_ptr
     }
 }
 
+// The size of a block is at most `isize::MAX`, so the casts keep the value.
 fn add(size: usize) {
-    let live = LIVE.fetch_add(size, Ordering::Relaxed) + size;
-    PEAK.fetch_max(live, Ordering::Relaxed);
+    let live = LIVE.get() + size as isize;
+    LIVE.set(live);
+    PEAK.set(PEAK.get().max(live));
+}
+
+fn subtract(size: usize) {
+    LIVE.set(LIVE.get() - size as isize);
 }
 
 #[global_allocator]
 static GLOBAL: PeakAlloc = PeakAlloc;
 
-/// Held by a test that allocates many MiB around a call of [`peak_growth`], from its setup to
-/// its last measurement, so that two such tests do not move each other's counts.
-pub(crate) static LARGE_ALLOCATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// Runs `f` and returns its output with the largest growth of live heap bytes during the call.
 ///
-/// The count is for the whole process, so tests that run in parallel add noise. Use bounds
-/// that are far from the expected value.
+/// Counts this thread only, so that tests that run in parallel do not move the count. Panics in a
+/// multi-threaded runtime, where other threads can run a part of `f`.
 pub(crate) async fn peak_growth<T>(f: impl Future<Output = T>) -> (T, usize) {
-    let base = LIVE.load(Ordering::Relaxed);
-    PEAK.store(base, Ordering::Relaxed);
+    assert_eq!(
+        Handle::current().runtime_flavor(),
+        RuntimeFlavor::CurrentThread
+    );
+    let base = LIVE.get();
+    PEAK.set(base);
     let out = f.await;
-    (out, PEAK.load(Ordering::Relaxed).saturating_sub(base))
+    (out, (PEAK.get() - base) as usize)
 }

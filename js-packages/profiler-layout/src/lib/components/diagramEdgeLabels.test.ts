@@ -3,7 +3,8 @@
 // measures the labels only when it draws them.
 
 import { describe, expect, it } from 'vitest'
-import { mountDiagram, settle } from '../test-support/mountDiagram.js'
+import { mountDiagram } from '../test-support/mountDiagram.js'
+import { settle } from '../test-support/settle.js'
 
 /** The output statistics of an operator that wrote `records` rows in one batch on one worker. */
 const outputRows = (records: number) => [

@@ -597,6 +597,7 @@ impl UniformDecimal {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::{DynamicDecimal, OutOfRange, ParseDecimalError};
     use num_traits::CheckedMul;

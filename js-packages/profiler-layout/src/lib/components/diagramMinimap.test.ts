@@ -9,10 +9,10 @@ import {
   colorDistance,
   MANY,
   mountDiagram,
-  settle,
   WITH_SOURCE,
   type Rgba
 } from '../test-support/mountDiagram.js'
+import { settle } from '../test-support/settle.js'
 
 /** A palette color as a pixel, the palette holding them as `#rrggbb`. */
 const hex = (color: string): Rgba => ({

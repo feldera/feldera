@@ -139,6 +139,7 @@ impl Edge {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{ClusterNode, Edge, Graph, Node, SimpleNode};
 

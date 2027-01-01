@@ -794,6 +794,7 @@ impl Display for OperatorName {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use crate::circuit::{GlobalNodeId, NodeId, operator_traits::OperatorName};
 

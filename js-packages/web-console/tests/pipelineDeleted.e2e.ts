@@ -3,18 +3,16 @@ import { deletePipeline, putPipeline } from '#lib/services/pipelineManager.ts'
 import {
   cleanupPipeline,
   TEST_COMPILATION_PROFILE,
+  uniquePipelineName,
   waitForPipeline
 } from '#lib/services/testPipelineHelpers.ts'
 
-const PREFIX = `test-deleted-${Date.now()}`
+const PREFIX = uniquePipelineName('test-deleted')
 const PIPELINE_A = `${PREFIX}-a`
 const PIPELINE_B = `${PREFIX}-b`
 
 test.describe('Pipeline deleted state', () => {
-  test.setTimeout(300_000)
-
-  test.beforeAll(async ({}, testInfo) => {
-    testInfo.setTimeout(240_000)
+  test.beforeAll(async () => {
     for (const name of [PIPELINE_A, PIPELINE_B]) {
       await putPipeline(name, {
         name,
@@ -22,7 +20,7 @@ test.describe('Pipeline deleted state', () => {
         program_code: 'create view v as (select 1)',
         program_config: { profile: TEST_COMPILATION_PROFILE }
       })
-      await waitForPipeline(name, (p) => p.status === 'Stopped', 240_000)
+      await waitForPipeline(name, (p) => p.status === 'Stopped')
     }
   })
 
@@ -44,7 +42,7 @@ test.describe('Pipeline deleted state', () => {
     await deletePipeline(PIPELINE_A)
 
     // The page should enter the frozen "Deleted" state.
-    await expect(statusChip).toHaveText(/deleted/i, { timeout: 10_000 })
+    await expect(statusChip).toHaveText(/deleted/i)
 
     // Navigate to the other (still-existing) pipeline via client-side nav
     // (sidebar link). page.goto() would do a full reload which masks the
@@ -54,6 +52,6 @@ test.describe('Pipeline deleted state', () => {
     await expect(page).toHaveURL(new RegExp(`/pipelines/${PIPELINE_B}/?$`))
 
     await expect(statusChip).toBeVisible()
-    await expect(statusChip).not.toHaveText(/deleted/i, { timeout: 10_000 })
+    await expect(statusChip).not.toHaveText(/deleted/i)
   })
 })

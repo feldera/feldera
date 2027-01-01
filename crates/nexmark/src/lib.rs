@@ -185,6 +185,7 @@ impl Iterator for NexmarkSource {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub mod tests {
     use self::{
         config::GeneratorOptions,

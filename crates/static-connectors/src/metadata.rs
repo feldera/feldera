@@ -38,6 +38,7 @@ impl MetadataVariant {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::collections::BTreeMap;
 

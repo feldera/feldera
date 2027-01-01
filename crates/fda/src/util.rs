@@ -81,6 +81,7 @@ pub fn time_with_age(time: DateTime, now: Timestamp) -> String {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{
         HeaderName, Timestamp, is_sensitive_header, parse_header, terminal_safe, time_with_age,

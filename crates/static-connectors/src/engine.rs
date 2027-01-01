@@ -529,6 +529,7 @@ impl EngineRuntime for StaticRuntime {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};

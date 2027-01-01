@@ -73,6 +73,12 @@ FELDERA_REQUESTS_VERIFY = requests_verify_from_env()
 FELDERA_TEST_NUM_WORKERS = int(os.environ.get("FELDERA_TEST_NUM_WORKERS", "8"))
 FELDERA_TEST_NUM_HOSTS = int(os.environ.get("FELDERA_TEST_NUM_HOSTS", "1"))
 
+# How long a test pipeline may take to get its node. CI's ci-pipeline nodes come from
+# GKE node auto-provisioning: a fresh spot VM per pod, no warm pool by design. Under
+# concurrent merge-queue load, pods took about 9 minutes: node boot, image pull, and a
+# CSI driver topology-cache race on brand-new nodes that retries and recovers.
+PROVISIONING_TIMEOUT_S = 900
+
 
 class _LazyClient:
     "Construct the FelderaClient only when accessed as opposed to when imported."
@@ -466,14 +472,11 @@ def build_pipeline(
     with warnings.catch_warnings():
         # The older spelling of the timeout, so that a deployment from before
         # the current names reads it too; it warns, and the warning is noise
-        # here. TODO: write `provisioning_timeout="5m"` once no such
+        # here. TODO: write `provisioning_timeout` once no such
         # deployment is tested against any more.
         warnings.simplefilter("ignore", DeprecationWarning)
         runtime_config = RuntimeConfig(
-            # Covers node auto-provisioning: a pipeline that needs a fresh
-            # node shape waits for node boot plus image pull, and parallel
-            # test workers can request several fresh nodes at once.
-            provisioning_timeout_secs=300,
+            provisioning_timeout_secs=PROVISIONING_TIMEOUT_S,
             resources=resources,
             workers=FELDERA_TEST_NUM_WORKERS,
             hosts=FELDERA_TEST_NUM_HOSTS,
@@ -660,9 +663,9 @@ def run_workload(
                 log(f"Error starting transaction: {e}")
 
         if transaction:
-            wait_end_of_input(pipeline, timeout_s=3600)
+            wait_end_of_input(pipeline)
         else:
-            pipeline.wait_for_completion(force_stop=False, timeout_s=3600)
+            pipeline.wait_for_completion()
 
         elapsed = time.monotonic() - start_time
         log(f"Data ingested in {elapsed}")
@@ -679,7 +682,7 @@ def run_workload(
 
             log("Waiting for outputs to flush")
             start_time = time.monotonic()
-            pipeline.wait_for_completion(force_stop=False, timeout_s=3600)
+            pipeline.wait_for_completion()
             log(f"Flushing outputs took {time.monotonic() - start_time}")
 
         validate_outputs(pipeline, tables, views)

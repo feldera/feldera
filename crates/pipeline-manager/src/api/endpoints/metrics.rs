@@ -14,6 +14,7 @@ use awc::body::MessageBody as _;
 use feldera_types::runtime_status::RuntimeStatus;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
+use std::time::Duration;
 use tracing::debug;
 
 const STATUS_METRIC: &str = "pipeline_status";
@@ -84,12 +85,13 @@ pub(crate) fn status_metrics_json(pipelines: &[ExtendedPipelineDescrMonitoring])
 }
 
 /// Returns the metrics that `pipeline` exports itself, or `None` when it is not
-/// running or does not answer.
+/// running or does not answer within `request_timeout`.
 pub(crate) async fn fetch_pipeline_metrics(
     state: &ServerState,
     client: &awc::Client,
     pipeline: &ExtendedPipelineDescrMonitoring,
     query_string: &str,
+    request_timeout: Duration,
 ) -> Option<Bytes> {
     if pipeline.deployment_runtime_status != Some(RuntimeStatus::Running)
         && pipeline.deployment_runtime_status != Some(RuntimeStatus::Paused)
@@ -109,7 +111,7 @@ pub(crate) async fn fetch_pipeline_metrics(
             Method::GET,
             "metrics",
             query_string,
-            None,
+            Some(request_timeout),
             None,
             None,
         )
@@ -162,7 +164,10 @@ pub(crate) async fn get_metrics(
     let mut result = status_metrics(&pipelines).into_bytes();
 
     for pipeline in &pipelines {
-        if let Some(bytes) = fetch_pipeline_metrics(&state, client.as_ref(), pipeline, "").await {
+        let request_timeout = RunnerInteraction::PIPELINE_HTTP_REQUEST_TIMEOUT;
+        let metrics =
+            fetch_pipeline_metrics(&state, client.as_ref(), pipeline, "", request_timeout).await;
+        if let Some(bytes) = metrics {
             result.extend(bytes);
             result.push(NEWLINE);
         }
@@ -172,6 +177,7 @@ pub(crate) async fn get_metrics(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{
         STATUS_HELP, STATUS_METRIC, family_header, status_metrics, status_metrics_json,
@@ -431,6 +437,7 @@ pipeline_status{pipeline="pipeline-00000000-0000-0000-0000-000000000001",pipelin
         use super::fetch_pipeline_metrics;
         use crate::api::main::ServerState;
         use crate::db::test::setup_pg;
+        use crate::test_server::{test_client, test_timeout};
         use std::sync::Arc;
 
         use wiremock::matchers::{method, path, query_param};
@@ -453,8 +460,14 @@ pipeline_status{pipeline="pipeline-00000000-0000-0000-0000-000000000001",pipelin
         pipeline.deployment_runtime_status = Some(RuntimeStatus::Running);
         pipeline.deployment_location = Some(mock_server.address().to_string());
 
-        let bytes =
-            fetch_pipeline_metrics(&state, &awc::Client::default(), &pipeline, "format=json").await;
+        let bytes = fetch_pipeline_metrics(
+            &state,
+            &test_client(None),
+            &pipeline,
+            "format=json",
+            test_timeout(),
+        )
+        .await;
         assert_eq!(bytes.as_deref(), Some(&b"from the pipeline"[..]));
     }
 }

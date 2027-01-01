@@ -185,10 +185,11 @@ impl PreprocessorStalls {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use feldera_adapterlib::ConnectorMetadata;
     use feldera_adapterlib::catalog::StagedBuffers;
@@ -203,6 +204,7 @@ mod test {
     use super::PreprocessorStalls;
     use crate::controller::EndpointId;
     use crate::controller::stats::InputEndpointStatus;
+    use crate::controller::test::some_instant;
     use crate::format::{LineSplitter, ParseError, Splitter};
 
     type Endpoints = BTreeMap<EndpointId, InputEndpointStatus>;
@@ -320,7 +322,7 @@ mod test {
 
         // While the call is in progress, check at 0 s, 9 s, and 10 s after
         // the first check, and record the endpoint's health after each check.
-        let start = Instant::now();
+        let start = some_instant();
         let during_call = Arc::new(Mutex::new(Vec::new()));
         let callback = {
             let stalls = stalls.clone();
@@ -400,7 +402,7 @@ mod test {
         let (watchdog, endpoints) = endpoints(json!("10s"));
         let mut counter = watchdog.new_counter();
         let mut stalls = PreprocessorStalls::default();
-        let start = Instant::now();
+        let start = some_instant();
 
         // Each check runs during a different call.
         for secs in [0, 10, 20] {
@@ -417,7 +419,7 @@ mod test {
         let mut first = watchdog.new_counter();
         let mut second = watchdog.new_counter();
         let mut stalls = PreprocessorStalls::default();
-        let start = Instant::now();
+        let start = some_instant();
         let mut check = |secs| {
             stalls.check_at(start + Duration::from_secs(secs), &endpoints, None);
             unhealthy_description(endpoints[&0].health())
@@ -450,7 +452,7 @@ mod test {
         let (watchdog, endpoints) = endpoints(json!("0s"));
         let mut counter = watchdog.new_counter();
         let mut stalls = PreprocessorStalls::default();
-        let start = Instant::now();
+        let start = some_instant();
         let mut check = |secs| {
             stalls.check_at(start + Duration::from_secs(secs), &endpoints, None);
             unhealthy_description(endpoints[&0].health())
@@ -473,7 +475,7 @@ mod test {
         let (watchdog, endpoints) = endpoints(json!(null));
         let mut counter = watchdog.new_counter();
         let mut stalls = PreprocessorStalls::default();
-        let start = Instant::now();
+        let start = some_instant();
 
         counter.count(|| {
             for secs in [0, 100] {

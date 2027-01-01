@@ -34,11 +34,14 @@ const saveButton = () => page.getByRole('button', { name: 'Save' })
 const cancelButton = () => page.getByTestId('btn-dialog-cancel')
 const savedMessage = () => page.getByTestId('box-dialog-saved')
 
+const isRuntimeConfig = (model: editor.ITextModel | null) =>
+  model?.uri.path.endsWith('RuntimeConfig.json')
+
 /** Puts the cursor in the runtime config editor. */
 const focusEditor = async () => {
-  const editorLines = () => document.querySelector<HTMLElement>('.monaco-editor .view-lines')
-  await expect.poll(editorLines).toBeTruthy()
-  await userEvent.click(editorLines()!)
+  const runtimeEditor = () => editor.getEditors().find((e) => isRuntimeConfig(e.getModel()))
+  await expect.poll(runtimeEditor).toBeDefined()
+  runtimeEditor()!.focus()
 }
 
 /** Changes `"a": 1` to `"a": 12`, a valid JSON with a different value. */
@@ -50,11 +53,7 @@ const changeValue = async () => {
 const pressCtrlS = () => userEvent.keyboard('{Control>}s{/Control}')
 
 /** The text in the runtime config editor. */
-const runtimeEditorText = () =>
-  editor
-    .getModels()
-    .find((model) => model.uri.path.endsWith('RuntimeConfig.json'))
-    ?.getValue()
+const runtimeEditorText = () => editor.getModels().find(isRuntimeConfig)?.getValue()
 
 /** A promise that the test settles by hand. */
 const deferred = () => {

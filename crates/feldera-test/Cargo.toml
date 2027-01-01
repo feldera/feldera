@@ -1,0 +1,24 @@
+[package]
+name = "feldera-test"
+description = "Waits for tests that do not depend on the speed of the machine"
+categories = ["development-tools::testing"]
+readme = { workspace = true }
+keywords = { workspace = true }
+publish = true
+edition = "2024"
+version = { workspace = true }
+homepage = { workspace = true }
+repository = { workspace = true }
+license = { workspace = true }
+authors = { workspace = true }
+rust-version = { workspace = true }
+
+# Any crate can use this one in its tests, so it depends on no other Feldera crate.
+[dependencies]
+tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+
+[lints]
+workspace = true

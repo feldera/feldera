@@ -4,7 +4,8 @@
 
 import { clearLayoutCache } from 'profiler-lib'
 import { beforeEach, describe, expect, it } from 'vitest'
-import { mountDiagram, settle } from '../test-support/mountDiagram.js'
+import { mountDiagram } from '../test-support/mountDiagram.js'
+import { settle } from '../test-support/settle.js'
 
 const simple = (id: string, label: string) => ({ Simple: { id, label } })
 
@@ -149,9 +150,16 @@ describe('a running layout', () => {
       event.preventDefault()
     }
     window.addEventListener('error', onError)
-    cy.$id('region').emit('dblclick')
-    unmount()
-    await settle()
+    await new Promise<void>((resolve) => {
+      expandRegion(cy, () => {
+        unmount()
+        resolve()
+      })
+    })
+    // The page runs the same layout again. It starts later, so the abandoned one ends first.
+    const next = await mountDiagram('light', LARGE_REGION)
+    await next.toggle('region')
+    next.cleanup()
     window.removeEventListener('error', onError)
     expect(errors).toEqual([])
   })

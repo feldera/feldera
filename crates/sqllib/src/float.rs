@@ -580,6 +580,7 @@ pub fn to_string_d_(value: F64) -> SqlString {
 some_function1!(to_string_d, F64, SqlString);
 
 #[test]
+#[deny(clippy::disallowed_methods)]
 pub fn check() {
     assert_eq!("1.2", to_string_f_(1.2f32.into()).str());
     assert_eq!("1.2", to_string_d_(1.2f64.into()).str());
@@ -613,6 +614,7 @@ pub fn finite_or_null_f(value: F32) -> Option<F32> {
 some_polymorphic_null_function1!(finite_or_null, f, F32, F32);
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{
         ln_d_saturating, log_d_d_saturating, log_d_saturating, log10_d_saturating, round_d_i32,

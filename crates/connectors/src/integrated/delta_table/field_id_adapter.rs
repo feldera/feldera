@@ -274,6 +274,7 @@ impl PhysicalExpr for RealignExpr {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use arrow::datatypes::{Field, Fields};

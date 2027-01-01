@@ -1,6 +1,6 @@
 use super::super::ConnectorError;
 use crate::transport::input_transport_config_to_endpoint;
-use crate::transport::nats::input::test::util;
+use crate::transport::nats::input::test::util::{NatsFixture, STREAM_NAME};
 use async_nats::jetstream;
 use feldera_types::config::InputEndpointConfig;
 use feldera_types::secret_resolver::default_secrets_directory;
@@ -148,8 +148,10 @@ fn runtime_connect_error_redacts_server_url() {
                 .iter()
                 .find_map(|health| health.description.clone())
         };
-        wait(|| description().is_some(), 30_000)
-            .expect("NATS did not report the connection failure");
+        wait("NATS to report the connection failure", || {
+            description().is_some()
+        })
+        .unwrap();
         description().unwrap()
     };
     for url in [
@@ -225,73 +227,18 @@ fn test_nats_retry_interval_below_one_second_rejected() {
 //   - Logical failures (out of bounds)   → ConnectorError::Fatal
 //   - Valid inputs                        → Ok
 
-const STREAM: &str = "validation_test_stream";
-const SUBJECT: &str = "validation_test_subject";
-
-/// Lightweight test harness for validation functions.
-///
-/// Manages a NATS server, JetStream context, and tokio runtime. The context
-/// is created once during `start()` and survives `kill_server()`, so tests
-/// can verify behavior against a dead server.
-struct NatsTestFixture {
-    _guard: Option<util::ProcessKillGuard>,
-    url: String,
-    js: jetstream::Context,
-    rt: tokio::runtime::Runtime,
+/// Starts a server with a stream that holds `count` records.
+fn nats_with_records(count: usize) -> NatsFixture {
+    let nats = NatsFixture::start().unwrap();
+    nats.create_stream().unwrap();
+    publish(&nats, count);
+    nats
 }
 
-impl NatsTestFixture {
-    /// Start a NATS server, create the test stream, and connect a JetStream context.
-    fn start() -> Self {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let (guard, url) = util::start_nats_and_get_address().unwrap();
-        let js = rt.block_on(async {
-            util::create_stream(&url, STREAM, SUBJECT).await.unwrap();
-            let client = util::wait_for_nats_ready(&url, Duration::from_secs(5))
-                .await
-                .unwrap();
-            jetstream::new(client)
-        });
-        Self {
-            _guard: Some(guard),
-            url,
-            js,
-            rt,
-        }
-    }
-
-    /// Publish `n` dummy JSON messages to the test subject.
-    fn publish(&self, n: usize) {
-        let msgs: Vec<_> = (0..n).map(|i| serde_json::json!({"x": i})).collect();
-        self.rt.block_on(async {
-            for msg in &msgs {
-                let ack = self
-                    .js
-                    .publish(
-                        SUBJECT.to_string(),
-                        serde_json::to_string(msg).unwrap().into(),
-                    )
-                    .await
-                    .unwrap();
-                ack.await.unwrap();
-            }
-        });
-    }
-
-    /// Purge all messages from the test stream.
-    fn purge(&self) {
-        self.rt.block_on(async {
-            let stream = self.js.get_stream(STREAM).await.unwrap();
-            stream.purge().await.unwrap();
-        });
-    }
-
-    /// Kill the NATS server. The JetStream context remains usable for
-    /// testing — subsequent operations will fail with transient I/O errors.
-    fn kill_server(&mut self) {
-        self._guard.take();
-        std::thread::sleep(Duration::from_millis(200));
-    }
+/// Publishes `count` dummy JSON messages.
+fn publish(nats: &NatsFixture, count: usize) {
+    let records: Vec<_> = (0..count).map(|i| json!({"x": i})).collect();
+    nats.publish(&records).unwrap();
 }
 
 /// A replay whose record fails to flush reports one fatal error and stops: it
@@ -351,11 +298,10 @@ fn replay_flush_failure_is_fatal() {
         }
     }
 
-    let nats = NatsTestFixture::start();
-    nats.publish(3);
+    let nats = nats_with_records(3);
     let config = serde_json::from_value(json!({
-        "connection_config": {"server_url": nats.url},
-        "stream_name": STREAM,
+        "connection_config": {"server_url": nats.server_url()},
+        "stream_name": STREAM_NAME,
         "consumer_config": {"deliver_policy": "All"},
     }))
     .unwrap();
@@ -379,9 +325,9 @@ fn replay_flush_failure_is_fatal() {
         json!({"sequence_numbers": {"start": 1, "end": 4}}),
         rmpv::Value::Nil,
     );
-    wait(|| !errors.lock().unwrap().is_empty(), 30_000).expect("the replay reported no error");
-    // Give a replay that goes on time to parse the other messages.
-    std::thread::sleep(Duration::from_secs(1));
+    // A worker that ends its replay with a fatal error exits, and then parses
+    // nothing more.
+    wait("the worker to exit", || reader.is_closed()).unwrap();
     let errors = errors.lock().unwrap().clone();
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].0, "the error is not fatal: {errors:?}");
@@ -389,18 +335,29 @@ fn replay_flush_failure_is_fatal() {
     assert_eq!(*parser.0.lock().unwrap(), 1);
 }
 
-fn validate_resume(nats: &NatsTestFixture, cursor: u64) -> Result<(), ConnectorError> {
-    nats.rt.block_on(super::super::validate_resume_position(
-        &nats.js, STREAM, cursor,
+/// Kills a server, and returns a connection to it. A second is enough for its
+/// requests, because nothing can answer them.
+fn nats_with_dead_connection() -> (NatsFixture, jetstream::Context) {
+    let mut nats = nats_with_records(1);
+    let mut js = nats.js().clone();
+    js.set_timeout(Duration::from_secs(1));
+    nats.kill_server();
+    (nats, js)
+}
+
+fn validate_resume(nats: &NatsFixture, cursor: u64) -> Result<(), ConnectorError> {
+    nats.block_on(super::super::validate_resume_position(
+        nats.js(),
+        STREAM_NAME,
+        cursor,
     ))
 }
 
-fn validate_replay(
-    nats: &NatsTestFixture,
-    range: std::ops::Range<u64>,
-) -> Result<(), ConnectorError> {
-    nats.rt.block_on(super::super::validate_replay_range(
-        &nats.js, STREAM, &range,
+fn validate_replay(nats: &NatsFixture, range: std::ops::Range<u64>) -> Result<(), ConnectorError> {
+    nats.block_on(super::super::validate_replay_range(
+        nats.js(),
+        STREAM_NAME,
+        &range,
     ))
 }
 
@@ -408,21 +365,16 @@ fn validate_replay(
 
 #[test]
 fn test_nats_validate_resume_server_down_is_retryable() {
-    let mut nats = NatsTestFixture::start();
-    nats.publish(1);
-    nats.kill_server();
-    assert!(matches!(
-        validate_resume(&nats, 1),
-        Err(ConnectorError::Retryable(_))
-    ));
+    let (nats, js) = nats_with_dead_connection();
+    let result = nats.block_on(super::super::validate_resume_position(&js, STREAM_NAME, 1));
+    assert!(matches!(result, Err(ConnectorError::Retryable(_))));
 }
 
 #[test]
 fn test_nats_validate_resume_before_head_is_fatal() {
-    let nats = NatsTestFixture::start();
-    nats.publish(5);
-    nats.purge();
-    nats.publish(3);
+    let nats = nats_with_records(5);
+    nats.purge_stream().unwrap();
+    publish(&nats, 3);
     // Stream first_sequence is now 6; cursor 2 is before that.
     assert!(matches!(
         validate_resume(&nats, 2),
@@ -432,8 +384,7 @@ fn test_nats_validate_resume_before_head_is_fatal() {
 
 #[test]
 fn test_nats_validate_resume_with_gap_from_tail_is_fatal() {
-    let nats = NatsTestFixture::start();
-    nats.publish(3);
+    let nats = nats_with_records(3);
     // Message 1,2,3 in stream, try resume from 5, so a gap.
     assert!(matches!(
         validate_resume(&nats, 5),
@@ -445,14 +396,13 @@ fn test_nats_validate_resume_with_gap_from_tail_is_fatal() {
 /// and should succeeds on an empty stream.
 #[test]
 fn test_nats_validate_resume_fresh_start_is_ok() {
-    let nats = NatsTestFixture::start();
+    let nats = nats_with_records(0);
     assert!(validate_resume(&nats, 0).is_ok());
 }
 
 #[test]
 fn test_nats_validate_resume_continue_is_ok() {
-    let nats = NatsTestFixture::start();
-    nats.publish(3);
+    let nats = nats_with_records(3);
     assert!(validate_resume(&nats, 3).is_ok());
 }
 
@@ -460,19 +410,18 @@ fn test_nats_validate_resume_continue_is_ok() {
 
 #[test]
 fn test_nats_validate_replay_server_down_is_retryable() {
-    let mut nats = NatsTestFixture::start();
-    nats.publish(1);
-    nats.kill_server();
-    assert!(matches!(
-        validate_replay(&nats, 1..2),
-        Err(ConnectorError::Retryable(_))
+    let (nats, js) = nats_with_dead_connection();
+    let result = nats.block_on(super::super::validate_replay_range(
+        &js,
+        STREAM_NAME,
+        &(1..2),
     ));
+    assert!(matches!(result, Err(ConnectorError::Retryable(_))));
 }
 
 #[test]
 fn test_nats_validate_replay_range_exceeds_tail_is_fatal() {
-    let nats = NatsTestFixture::start();
-    nats.publish(3);
+    let nats = nats_with_records(3);
     // last_sequence=3; requesting [1, 100) exceeds tail.
     assert!(matches!(
         validate_replay(&nats, 1..100),
@@ -482,10 +431,9 @@ fn test_nats_validate_replay_range_exceeds_tail_is_fatal() {
 
 #[test]
 fn test_nats_validate_replay_range_precedes_head_is_fatal() {
-    let nats = NatsTestFixture::start();
-    nats.publish(3);
-    nats.purge();
-    nats.publish(4);
+    let nats = nats_with_records(3);
+    nats.purge_stream().unwrap();
+    publish(&nats, 4);
     // Sequence in stream 4,5,6,7. Missing 1,2,3.
     assert!(matches!(
         validate_replay(&nats, 1..8),
@@ -495,13 +443,12 @@ fn test_nats_validate_replay_range_precedes_head_is_fatal() {
 
 #[test]
 fn test_nats_validate_replay_empty_range_is_ok() {
-    let nats = NatsTestFixture::start();
+    let nats = nats_with_records(0);
     assert!(validate_replay(&nats, 5..5).is_ok());
 }
 
 #[test]
 fn test_nats_validate_replay_range_is_ok() {
-    let nats = NatsTestFixture::start();
-    nats.publish(6);
+    let nats = nats_with_records(6);
     assert!(validate_replay(&nats, 3..7).is_ok());
 }

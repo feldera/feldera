@@ -18,6 +18,9 @@ use std::thread;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+/// How long deliveries stop before a test's sink reports a stall.
+const STALL_TIMEOUT: Duration = Duration::from_millis(100);
+
 /// An error an endpoint reported: whether it was fatal, its tag, its text.
 pub(crate) type RecordedError = (bool, Option<&'static str>, String);
 
@@ -215,6 +218,7 @@ fn a_broker_outage_stalls_the_sink_and_loses_nothing() {
             .unwrap();
     let callbacks = Arc::new(RecordingCallbacks::default());
     endpoint.connect(callbacks.clone()).unwrap();
+    endpoint.set_stall_timeout(STALL_TIMEOUT);
 
     cluster.broker_down(1).unwrap();
 
@@ -239,30 +243,31 @@ fn a_broker_outage_stalls_the_sink_and_loses_nothing() {
     };
 
     // The queue fills to its bound and the sink stalls on the next message.
-    // The stall is reported once the send has retried for a while.
-    wait(
-        || {
-            callbacks
-                .health_status()
-                .is_some_and(|s| matches!(s, ConnectorHealthStatus::Unhealthy))
-        },
-        60_000,
-    )
-    .expect("the stalled sink must report itself unhealthy");
+    wait("the message after the queue bound to wait", || {
+        callbacks.metric("kafka_output_queue_full_wait_seconds_total") > 0.0
+    })
+    .unwrap();
     assert_eq!(pushed.load(Ordering::Acquire), QUEUE_BOUND);
-    assert_eq!(
-        callbacks.metric("kafka_output_queue_messages"),
-        QUEUE_BOUND as f64
-    );
-    assert_eq!(
-        callbacks.metric("kafka_output_queue_max_messages"),
-        QUEUE_BOUND as f64
-    );
+    wait("the stalled sink to report itself unhealthy", || {
+        callbacks
+            .health_status()
+            .is_some_and(|s| matches!(s, ConnectorHealthStatus::Unhealthy))
+    })
+    .unwrap();
+    // A statistics callback reports the full queue.
+    wait("the gauges to show the full queue", || {
+        [
+            "kafka_output_queue_messages",
+            "kafka_output_queue_max_messages",
+        ]
+        .iter()
+        .all(|gauge| callbacks.metric(gauge) == QUEUE_BOUND as f64)
+    })
+    .unwrap();
     assert_eq!(
         callbacks.metric("kafka_output_delivered_messages_total"),
         0.0
     );
-    assert!(callbacks.metric("kafka_output_queue_full_wait_seconds_total") > 0.0);
     let description = callbacks
         .health
         .lock()
@@ -281,32 +286,28 @@ fn a_broker_outage_stalls_the_sink_and_loses_nothing() {
     // The broker comes back: the queue drains, the pusher finishes, and every
     // message reaches the broker.
     cluster.broker_up(1).unwrap();
-    wait(|| pushed.load(Ordering::Acquire) == MESSAGES, 60_000)
-        .expect("the pusher must finish after broker recovery");
-    assert_eq!(pushed.load(Ordering::Acquire), MESSAGES);
+    wait("the pusher to finish after broker recovery", || {
+        pushed.load(Ordering::Acquire) == MESSAGES
+    })
+    .unwrap();
     wait(
+        "every message to be delivered once the broker is back",
         || callbacks.metric("kafka_output_delivered_messages_total") == MESSAGES as f64,
-        60_000,
     )
-    .expect("every message must be delivered once the broker is back");
-    wait(
-        || {
-            callbacks
-                .health_status()
-                .is_some_and(|s| matches!(s, ConnectorHealthStatus::Healthy))
-        },
-        10_000,
-    )
-    .expect("the sink must report itself healthy again");
+    .unwrap();
+    wait("the sink to report itself healthy again", || {
+        callbacks
+            .health_status()
+            .is_some_and(|s| matches!(s, ConnectorHealthStatus::Healthy))
+    })
+    .unwrap();
     assert_eq!(callbacks.metric("kafka_output_delivery_errors_total"), 0.0);
-    assert!(callbacks.metric("kafka_output_queue_full_wait_seconds_total") > 0.0);
     assert!(callbacks.errors().is_empty(), "{:?}", callbacks.errors());
     // Let a statistics callback report the drained queue.
-    wait(
-        || callbacks.metric("kafka_output_queue_messages") == 0.0,
-        10_000,
-    )
-    .expect("the queue gauge must show the drained queue");
+    wait("the queue gauge to show the drained queue", || {
+        callbacks.metric("kafka_output_queue_messages") == 0.0
+    })
+    .unwrap();
 
     let consumer: BaseConsumer = ClientConfig::new()
         .set("bootstrap.servers", cluster.bootstrap_servers())
@@ -319,23 +320,20 @@ fn a_broker_outage_stalls_the_sink_and_loses_nothing() {
         .unwrap();
     consumer.assign(&partitions).unwrap();
     let mut received = Vec::new();
-    wait(
-        || {
-            if let Some(message) = consumer.poll(Duration::from_millis(100)) {
-                received.push(
-                    message
-                        .unwrap()
-                        .payload_view::<str>()
-                        .unwrap()
-                        .unwrap()
-                        .to_owned(),
-                );
-            }
-            received.len() == MESSAGES
-        },
-        60_000,
-    )
-    .expect("every payload must be readable from the broker");
+    wait("every payload to be readable from the broker", || {
+        if let Some(message) = consumer.poll(Duration::from_millis(100)) {
+            received.push(
+                message
+                    .unwrap()
+                    .payload_view::<str>()
+                    .unwrap()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+        received.len() == MESSAGES
+    })
+    .unwrap();
     assert_eq!(
         received,
         (0..MESSAGES)
@@ -356,34 +354,31 @@ fn a_quiet_sink_detects_stalled_delivery_without_statistics() {
                 "statistics.interval.ms": statistics,
             }),
         );
+        endpoint.set_stall_timeout(STALL_TIMEOUT);
         cluster.broker_down(1).unwrap();
         endpoint.push_buffer(b"one pending message").unwrap();
         wait(
+            "a pending delivery to make the sink unhealthy without a full queue or more pushes",
             || {
                 matches!(
                     callbacks.health_status(),
                     Some(ConnectorHealthStatus::Unhealthy)
                 )
             },
-            30_000,
         )
-        .expect("a pending delivery must turn unhealthy without filling the queue or more pushes");
+        .unwrap();
         assert_eq!(callbacks.metric("kafka_output_delivery_errors_total"), 0.0);
         cluster.broker_up(1).unwrap();
-        wait(
-            || callbacks.metric("kafka_output_delivered_messages_total") == 1.0,
-            60_000,
-        )
-        .expect("the pending record must be delivered after recovery");
-        wait(
-            || {
-                matches!(
-                    callbacks.health_status(),
-                    Some(ConnectorHealthStatus::Healthy)
-                )
-            },
-            10_000,
-        )
-        .expect("delivery must restore health");
+        wait("the pending record to be delivered after recovery", || {
+            callbacks.metric("kafka_output_delivered_messages_total") == 1.0
+        })
+        .unwrap();
+        wait("a delivery to restore the health", || {
+            matches!(
+                callbacks.health_status(),
+                Some(ConnectorHealthStatus::Healthy)
+            )
+        })
+        .unwrap();
     }
 }

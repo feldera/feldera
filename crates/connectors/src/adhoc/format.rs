@@ -46,6 +46,7 @@ pub(crate) fn create_table(results: &[RecordBatch]) -> Result<Table, ArrowError>
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use arrow::array::{RecordBatch, StringArray};
     use std::sync::Arc;

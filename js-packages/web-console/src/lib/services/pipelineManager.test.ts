@@ -64,13 +64,13 @@ describe('pipelineManager connector status with special characters', () => {
       runtime_config: {}
     })
 
-    await waitForCompilation(PIPELINE_NAME, 120_000)
-    await startPipelineAndWaitForRunning(PIPELINE_NAME, 60_000)
-  }, 180_000)
+    await waitForCompilation(PIPELINE_NAME)
+    await startPipelineAndWaitForRunning(PIPELINE_NAME)
+  })
 
   afterAll(async () => {
     await cleanupPipeline(PIPELINE_NAME)
-  }, 60_000)
+  })
 
   it('getInputConnectorStatus succeeds with dot and URL-unsafe characters in table and connector name', async () => {
     const body = await getInputConnectorStatus(PIPELINE_NAME, TABLE_NAME, INPUT_CONNECTOR_NAME)

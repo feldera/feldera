@@ -231,6 +231,7 @@ fn checked_int_overflow() -> ! {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod checked_integer_ring_tests {
     use super::{AddAssignByRef, AddByRef, CheckedInt, HasOne, HasZero, MulByRef, NegByRef};
 

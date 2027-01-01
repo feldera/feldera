@@ -174,8 +174,6 @@ describe('ProfileButton', () => {
   })
 
   describe('screenshots', () => {
-    // The browser is slow while the other test files run. Thus, the screenshot can take longer.
-    const screenshotOptions = { timeout: 15_000 }
     // Makes each screenshot stable:
     // - A desktop viewport is wide enough for the `xl:` breakpoint of the app header.
     // - The theme is the one of `src/app.html`.
@@ -196,18 +194,18 @@ describe('ProfileButton', () => {
 
     it('shows a short tenant name in full', async () => {
       const button = await renderButton('acme')
-      await expect.element(button).toMatchScreenshot('tenant-name-short', screenshotOptions)
+      await expect.element(button).toMatchScreenshot('tenant-name-short')
     })
 
     it('truncates a long tenant name', async () => {
       const button = await renderButton('feldera-engineering-analytics-production-europe-west')
-      await expect.element(button).toMatchScreenshot('tenant-name-long', screenshotOptions)
+      await expect.element(button).toMatchScreenshot('tenant-name-long')
     })
 
     // A per-user personal tenant is named after the OIDC `sub`, a UUID on AWS Cognito.
     it('truncates a UUID tenant name', async () => {
       const button = await renderButton('3f2c9a6e-8b1d-4c57-9e0a-2d7f1b6c4e93')
-      await expect.element(button).toMatchScreenshot('tenant-name-uuid', screenshotOptions)
+      await expect.element(button).toMatchScreenshot('tenant-name-uuid')
     })
   })
 })

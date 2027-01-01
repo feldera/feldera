@@ -93,6 +93,7 @@ fn convert_bootstrap_info(info: &DbspBootstrapInfo, inputs: &InputOperators) -> 
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::collections::{BTreeMap, BTreeSet};
 

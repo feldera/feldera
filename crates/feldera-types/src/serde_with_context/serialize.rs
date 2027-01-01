@@ -468,6 +468,7 @@ macro_rules! serialize_table_record {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::sync::LazyLock;
 

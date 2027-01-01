@@ -6,6 +6,7 @@ from feldera.enums import BootstrapPolicy, PipelineStatus
 from feldera.pipeline_builder import PipelineBuilder
 from feldera.rest.errors import FelderaAPIError
 from tests import TEST_CLIENT, enterprise_only
+from tests.utils import settled_status
 
 from .helper import api_url, gen_pipeline_name, get, wait_for_condition
 
@@ -49,9 +50,9 @@ def _single_output_status(pipeline: Pipeline, view_name: str) -> Any | None:
 
 def _start_with_bootstrap_approval(pipeline: Pipeline) -> None:
     pipeline.start(bootstrap_policy=BootstrapPolicy.AWAIT_APPROVAL)
-    if pipeline.status() == PipelineStatus.AWAITINGAPPROVAL:
+    if settled_status(pipeline) == PipelineStatus.AWAITINGAPPROVAL:
         pipeline.approve()
-        pipeline.wait_for_status(PipelineStatus.RUNNING, timeout=300)
+        pipeline.wait_for_status(PipelineStatus.RUNNING)
 
 
 @enterprise_only
@@ -117,8 +118,6 @@ def test_http_connector_status_restart_sql_changes(pipeline_name):
             and _single_input_status(pipeline, "input_t").metrics.num_parse_errors == 1
             and _single_output_status(pipeline, "output_v") is not None
         ),
-        timeout_s=60.0,
-        poll_interval_s=1.0,
     )
 
     # Keep an explicit reference until test end to ensure the listener isn't GC'd early.
@@ -135,8 +134,6 @@ def test_http_connector_status_restart_sql_changes(pipeline_name):
             and _single_input_status(pipeline, "input_t").metrics.num_parse_errors == 1
             and len(_http_connector_names(pipeline)[1]) == 0
         ),
-        timeout_s=60.0,
-        poll_interval_s=1.0,
     )
 
     valid_records_2 = [{"c1": i} for i in range(5, 10)]
@@ -149,8 +146,6 @@ def test_http_connector_status_restart_sql_changes(pipeline_name):
             and _single_input_status(pipeline, "input_t").metrics.total_records == 10
             and _single_input_status(pipeline, "input_t").metrics.num_parse_errors == 1
         ),
-        timeout_s=60.0,
-        poll_interval_s=1.0,
     )
 
     pipeline.stop(force=False)
@@ -169,8 +164,6 @@ def test_http_connector_status_restart_sql_changes(pipeline_name):
             and _single_input_status(pipeline, "input_t").metrics.total_records == 10
             and _single_input_status(pipeline, "input_t").metrics.num_parse_errors == 1
         ),
-        timeout_s=60.0,
-        poll_interval_s=1.0,
     )
 
     valid_records_3 = [{"c1": i} for i in range(10, 15)]
@@ -182,8 +175,6 @@ def test_http_connector_status_restart_sql_changes(pipeline_name):
             and _single_input_status(pipeline, "input_t").metrics.total_records == 15
             and _single_input_status(pipeline, "input_t").metrics.num_parse_errors == 1
         ),
-        timeout_s=60.0,
-        poll_interval_s=1.0,
     )
 
     pipeline.stop(force=False)
@@ -201,8 +192,6 @@ def test_http_connector_status_restart_sql_changes(pipeline_name):
             len(_http_connector_names(pipeline)[0]) == 0
             and len(_http_connector_names(pipeline)[1]) == 0
         ),
-        timeout_s=60.0,
-        poll_interval_s=1.0,
     )
 
 
@@ -281,8 +270,6 @@ def test_parse_error_messages_survive_restart(pipeline_name):
     wait_for_condition(
         "two parse errors with messages recorded before restart",
         two_parse_errors_with_messages,
-        timeout_s=60.0,
-        poll_interval_s=1.0,
     )
 
     # Snapshot messages before restart so we can assert exact-match survival.
@@ -312,8 +299,6 @@ def test_parse_error_messages_survive_restart(pipeline_name):
     wait_for_condition(
         "parse-error messages restored from checkpoint after restart",
         errors_restored,
-        timeout_s=60.0,
-        poll_interval_s=1.0,
     )
 
     # Guardrail for the non-selector path: without the query param, the

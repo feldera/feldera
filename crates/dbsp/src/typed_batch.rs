@@ -716,6 +716,7 @@ where
 
 #[cfg(test)]
 #[test]
+#[deny(clippy::disallowed_methods)]
 fn test_typedbox_rkyv() {
     use rkyv::archived_value;
 

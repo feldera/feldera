@@ -569,6 +569,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use crate::{algebra::PartialOrder, time::Antichain};
     use std::collections::HashSet;

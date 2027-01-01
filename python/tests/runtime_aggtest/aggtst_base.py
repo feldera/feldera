@@ -16,9 +16,11 @@ from feldera.runtime_config import Resources, RuntimeConfig
 from feldera.testutils import (
     FELDERA_TEST_NUM_WORKERS,
     FELDERA_TEST_NUM_HOSTS,
+    PROVISIONING_TIMEOUT_S,
     reclaim_pipeline,
 )
 from tests import TEST_CLIENT, unique_pipeline_name
+from tests.wait import WAIT_LIMIT_S
 
 JSON: TypeAlias = dict[str, "JSON"] | list["JSON"] | str | int | float | bool | None
 
@@ -403,15 +405,7 @@ class TstAccumulator:
                 runtime_config = RuntimeConfig(
                     workers=FELDERA_TEST_NUM_WORKERS,
                     hosts=FELDERA_TEST_NUM_HOSTS,
-                    # CI's ci-pipeline nodes come from GKE node auto-provisioning
-                    # (fresh spot VM per pod, no warm pool by design since pipeline
-                    # sizes vary per test). Under concurrent merge-queue load we've
-                    # traced pods taking ~9 minutes end to end: node cold start
-                    # plus a CSI driver topology-cache race on brand-new nodes
-                    # that retries and recovers, but adds several more minutes.
-                    # 180s was too tight and failed real merges (feldera#6650);
-                    # 900s leaves real margin over the worst case we've observed.
-                    provisioning_timeout_secs=900,
+                    provisioning_timeout_secs=PROVISIONING_TIMEOUT_S,
                     logging="debug",
                     # Honest request so k8s does not pack aggtest pipelines
                     # onto nodes without headroom and evict them mid-test.
@@ -434,7 +428,8 @@ class TstAccumulator:
                         table.name, table.get_data(), update_format="insert_delete"
                     )
 
-                pipeline.wait_for_completion(force_stop=False, timeout_s=320)
+                # No pytest timeout bounds these tests.
+                pipeline.wait_for_completion(timeout_s=WAIT_LIMIT_S)
 
             for view in views:
                 try:

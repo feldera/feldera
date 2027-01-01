@@ -46,6 +46,8 @@ use deltalake::{
     protocol::{DeltaOperation, SaveMode},
 };
 #[cfg(test)]
+use feldera_adapterlib::test::async_wait;
+#[cfg(test)]
 use feldera_types::program_schema::{ColumnType, Field, Relation, SqlType};
 #[cfg(test)]
 use std::collections::HashMap;
@@ -55,7 +57,6 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 use tempfile::TempDir;
 
@@ -848,7 +849,7 @@ pub(in crate::integrated::delta_table) struct FlakyStore {
     pub(crate) fail_deletes: AtomicUsize,
     pub(crate) injected: AtomicUsize,
     /// Data-file reads wait while this is set; `hung_reads` counts those waiting now.
-    pub(crate) hang_reads: std::sync::atomic::AtomicBool,
+    pub(crate) hang_reads: tokio::sync::watch::Sender<bool>,
     pub(crate) hung_reads: AtomicUsize,
 }
 
@@ -872,11 +873,11 @@ impl FlakyStore {
 
     /// Make data-file reads wait until `release_data_reads`, to hold a reader mid-run.
     pub(in crate::integrated::delta_table) fn hang_data_reads(&self) {
-        self.hang_reads.store(true, Ordering::Relaxed);
+        self.hang_reads.send_replace(true);
     }
 
     pub(in crate::integrated::delta_table) fn release_data_reads(&self) {
-        self.hang_reads.store(false, Ordering::Relaxed);
+        self.hang_reads.send_replace(false);
     }
 
     /// Data-file reads waiting now. A reader that gives up, or is dropped, is no longer counted.
@@ -946,7 +947,7 @@ impl deltalake::ObjectStore for FlakyStore {
         // Data files only: a log checkpoint is Parquet too, and a reload may read it.
         if location.as_ref().ends_with(".parquet")
             && !location.as_ref().contains("_delta_log")
-            && self.hang_reads.load(Ordering::Relaxed)
+            && *self.hang_reads.borrow()
         {
             struct Waiting<'a>(&'a AtomicUsize);
             impl Drop for Waiting<'_> {
@@ -956,9 +957,8 @@ impl deltalake::ObjectStore for FlakyStore {
             }
             self.hung_reads.fetch_add(1, Ordering::Relaxed);
             let _waiting = Waiting(&self.hung_reads);
-            while self.hang_reads.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            let mut hang_reads = self.hang_reads.subscribe();
+            hang_reads.wait_for(|hang| !hang).await.unwrap();
         }
         self.inner.get_opts(location, options).await
     }
@@ -1331,8 +1331,8 @@ impl deltalake::ObjectStore for StallingStore {
             });
         }
         if path.ends_with(".parquet") {
-            // Longer than the test will wait, so only an abort ends this probe.
-            tokio::time::sleep(Duration::from_secs(600)).await;
+            // Only an abort ends this probe.
+            std::future::pending::<()>().await;
         }
         self.inner.get_opts(location, options).await
     }
@@ -1421,16 +1421,13 @@ async fn a_failed_lookup_does_not_leave_its_probes_running() {
     .await;
     assert!(result.is_err(), "the doomed file should have failed");
 
-    // The abort is a request, not an immediate drop, so give the runtime a moment to run it.
-    for _ in 0..40 {
-        if Arc::strong_count(&chunk) == 1 {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!(
-        "{} probe(s) still hold the lookup chunk after the lookup failed",
-        Arc::strong_count(&chunk) - 1
+    // The abort is a request: the runtime drops an aborted probe when it gets to it.
+    let probes = || Arc::strong_count(&chunk) - 1;
+    let _ = async_wait("the probes to end", || async { probes() == 0 }).await;
+    assert_eq!(
+        probes(),
+        0,
+        "probes still hold the lookup chunk after the lookup failed"
     );
 }
 

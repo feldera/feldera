@@ -1,4 +1,5 @@
 #![cfg(test)]
+#![deny(clippy::disallowed_methods)]
 
 use crate::{
     DBData, DBWeight,

@@ -630,6 +630,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::from_json_string;
     use crate::SqlString;

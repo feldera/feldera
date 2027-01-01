@@ -95,6 +95,7 @@ pub fn text_without_url(text: &str, url: &str) -> String {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{REDACTED, text_without_url, url_without_credentials};
 

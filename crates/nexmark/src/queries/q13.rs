@@ -24,7 +24,10 @@ fn read_side_input<R: Read>(reader: R) -> Result<Vec<(u64, String)>> {
 }
 
 pub fn q13_side_input() -> Vec<Tup2<Tup3<u64, String, u64>, ZWeight>> {
-    let p_time = process_time();
+    q13_side_input_at(process_time())
+}
+
+fn q13_side_input_at(p_time: u64) -> Vec<Tup2<Tup3<u64, String, u64>, ZWeight>> {
     read_side_input(File::open(Q13_SIDE_INPUT_CSV).unwrap())
         .unwrap()
         .into_iter()
@@ -85,11 +88,23 @@ pub fn q13_side_input() -> Vec<Tup2<Tup3<u64, String, u64>, ZWeight>> {
 /// simple static file is used for this bounded side-input for the Nexmark tests
 /// and that is also what is tested here.
 pub fn q13(circuit: &mut RootCircuit, input: NexmarkStream) -> Q13Stream {
+    q13_for_process_time(circuit, input, process_time)
+}
+
+// Lets a test choose the process time.
+fn q13_for_process_time<F>(
+    circuit: &mut RootCircuit,
+    input: NexmarkStream,
+    process_time: F,
+) -> Q13Stream
+where
+    F: Fn() -> u64 + 'static,
+{
     let (side_input, side_input_handle) = circuit.add_input_zset::<Tup3<u64, String, u64>>();
 
     // Ensure the side-input is loaded here so we can return a single input
     // handle like the other queries.
-    side_input_handle.append(&mut q13_side_input());
+    side_input_handle.append(&mut q13_side_input_at(process_time()));
 
     // Index bids by the modulo value.
     let bids_by_auction_mod = input.flat_map_index(move |event| match event {
@@ -139,6 +154,7 @@ pub fn q13(circuit: &mut RootCircuit, input: NexmarkStream) -> Q13Stream {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::{generator::tests::make_bid, model::Bid};
@@ -173,7 +189,7 @@ mod tests {
             ]]
             .into_iter();
 
-            let output = q13(circuit, stream);
+            let output = q13_for_process_time(circuit, stream, || 1_000);
 
             output.inspect(move |batch| assert_eq!(batch, &expected_output.next().unwrap()));
 

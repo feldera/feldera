@@ -536,6 +536,7 @@ fn decide_gen2_udf_cleanup(name: &str, existing_crates: &HashSet<String>) -> Cle
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{
         calculate_gen2_udf_source_checksum, cleanup_gen2_udf_compilation, decide_gen2_udf_cleanup,

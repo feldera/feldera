@@ -9,7 +9,8 @@ use crate::circuit::dbsp_handle::StepSize;
 use crate::circuit::fd_growth::{FdGrowth, max_fds, open_fds};
 use crate::circuit::metrics::FILES_OPEN;
 use crate::error::Error as DbspError;
-use crate::operator::communication::{Exchange, ExchangeActivity, ExchangeTls};
+use crate::operator::communication::{Exchange, ExchangeActivity, ExchangeTimes, ExchangeTls};
+use crate::profile::clock::{SystemClock, ThreadClock};
 use crate::storage::backend::StorageBackend;
 use crate::storage::bloom_filter_manager::{
     BloomFilterManager, Hold as BloomHold, Memory as BloomMemory, Tick as BloomTick,
@@ -17,7 +18,7 @@ use crate::storage::bloom_filter_manager::{
 use crate::storage::file::format::Compression;
 use crate::storage::file::writer::Parameters;
 use crate::trace::BatchLayout;
-use crate::utils::{available_memory_bytes, process_rss_bytes};
+use crate::utils::ProcessMemory;
 use crate::{
     DetailedError,
     storage::{
@@ -468,6 +469,12 @@ struct RuntimeInner {
     /// Part of the budget used outside the circuit.
     reserved_memory: u64,
 
+    /// See [CircuitConfig::process_memory].
+    process_memory: ProcessMemory,
+
+    /// See [CircuitConfig::thread_clock].
+    thread_clock: Arc<dyn ThreadClock>,
+
     /// Current process RSS.
     process_rss: AtomicU64,
 
@@ -521,6 +528,9 @@ struct RuntimeInner {
 
     /// See [CircuitConfig::exchange_uuid].
     exchange_uuid: Uuid,
+
+    /// See [CircuitConfig::exchange_times].
+    exchange_times: ExchangeTimes,
 }
 
 impl Drop for RuntimeInner {
@@ -927,7 +937,9 @@ impl RuntimeInner {
                 page_cache: None,
             }),
             reserved_memory: config.reserved_memory_bytes,
-            process_rss: AtomicU64::new(process_rss_bytes().unwrap_or_default()),
+            process_rss: AtomicU64::new(config.process_memory.rss_bytes().unwrap_or_default()),
+            process_memory: config.process_memory,
+            thread_clock: config.thread_clock,
             memory_pressure: Atomic::new(MemoryPressure::Low),
             memory_pressure_epoch: AtomicU64::new(0),
             memory_pressure_notify: Arc::new(Notify::new()),
@@ -947,6 +959,7 @@ impl RuntimeInner {
             exchange_listener: Mutex::new(exchange_listener),
             exchange_tls,
             exchange_uuid: config.exchange_uuid,
+            exchange_times: config.exchange_times,
         })
     }
 
@@ -1043,9 +1056,10 @@ impl RuntimeInner {
         );
     }
 
-    /// Recomputes the circuit's memory limit from `available_memory`, and
-    /// logs the new limit if it changed.
-    fn update_max_rss(&self, available_memory: Option<u64>) {
+    /// Recomputes the circuit's memory limit from the memory available to the
+    /// process, and logs the new limit if it changed.
+    fn update_max_rss(&self) {
+        let available_memory = self.process_memory.available_bytes();
         let mut memory_limit = self.memory_limit();
         // The memory available to the process caps the configured budget.
         let budget = memory_limit
@@ -1283,8 +1297,12 @@ impl Runtime {
                     }
                 }
 
-                runtime.inner().update_max_rss(available_memory_bytes());
-                let process_rss = process_rss_bytes().unwrap_or_default();
+                runtime.inner().update_max_rss();
+                let process_rss = runtime
+                    .inner()
+                    .process_memory
+                    .rss_bytes()
+                    .unwrap_or_default();
                 runtime
                     .inner()
                     .process_rss
@@ -1740,6 +1758,14 @@ impl Runtime {
             })
     }
 
+    /// Returns the clock that the CPU profile of the current thread reads.
+    pub(crate) fn thread_clock() -> Arc<dyn ThreadClock> {
+        RUNTIME.with(|rt| match rt.borrow().as_ref() {
+            Some(runtime) => runtime.inner().thread_clock.clone(),
+            None => Arc::new(SystemClock),
+        })
+    }
+
     pub fn memory_pressure() -> Option<MemoryPressure> {
         RUNTIME.with(|rt| Some(rt.borrow().as_ref()?.inner().memory_pressure()))
     }
@@ -1771,7 +1797,7 @@ impl Runtime {
             memory_limit.page_cache = Some(page_cache::Target::new(bytes));
         }
         drop(memory_limit);
-        inner.update_max_rss(available_memory_bytes());
+        inner.update_max_rss();
     }
 
     pub fn memory_pressure_epoch(&self) -> u64 {
@@ -2142,6 +2168,11 @@ impl Runtime {
     /// hosts (see [CircuitConfig::exchange_uuid]).
     pub fn exchange_uuid(&self) -> Uuid {
         self.inner().exchange_uuid
+    }
+
+    /// Returns how long exchange connections wait.
+    pub(crate) fn exchange_times(&self) -> ExchangeTimes {
+        self.inner().exchange_times
     }
 
     /// Returns [DevTweaks] for this `Runtime`.
@@ -2535,6 +2566,7 @@ impl Iterator for WorkerLocations {
 impl ExactSizeIterator for WorkerLocations {}
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub(crate) mod tests {
     use super::{Parker, Runtime, RuntimeInner};
     use crate::{
@@ -2548,10 +2580,12 @@ pub(crate) mod tests {
         operator::Generator,
         profile::DbspProfile,
         storage::backend::FileId,
+        utils::ProcessMemory,
     };
     use enum_map::Enum;
     use feldera_buffer_cache::{CacheEntry, ThreadType};
     use feldera_storage::fbuf::{FBuf, slab::set_thread_slab_pool};
+    use feldera_test::{default_timeout, recv, wait};
     use feldera_types::config::{
         StorageCacheConfig, StorageConfig, StorageOptions,
         dev_tweaks::{BufferCacheAllocationStrategy, BufferCacheStrategy},
@@ -2562,11 +2596,9 @@ pub(crate) mod tests {
         cell::RefCell,
         rc::Rc,
         sync::{
-            Arc, LazyLock, Mutex,
+            Arc,
             atomic::{AtomicBool, Ordering},
         },
-        thread::sleep,
-        time::{Duration, Instant},
     };
 
     #[test]
@@ -2597,47 +2629,12 @@ pub(crate) mod tests {
         }
     }
 
-    // Serialize all tests that use MOCK_PROCESS_RSS_BYTES so they don't race with each other.
-    static MOCK_RSS_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
-    /// Changes the pinned process size. Call it only inside
-    /// [`with_mock_process_rss`], which holds the lock and clears it after.
-    pub(crate) fn set_mock_process_rss_bytes(bytes: u64) {
-        // Safety: We assume that only DBSP code accesses the environment variables.
-        unsafe {
-            std::env::set_var("MOCK_PROCESS_RSS_BYTES", bytes.to_string());
-        }
-    }
-
-    fn set_mock_available_memory_bytes(bytes: Option<u64>) {
-        // Safety: We assume that only DBSP code accesses the environment variables.
-        unsafe {
-            match bytes {
-                Some(bytes) => std::env::set_var("MOCK_AVAILABLE_MEMORY_BYTES", bytes.to_string()),
-                None => std::env::remove_var("MOCK_AVAILABLE_MEMORY_BYTES"),
-            }
-        }
-    }
-
-    struct MockRssVarGuard;
-
-    impl Drop for MockRssVarGuard {
-        fn drop(&mut self) {
-            // Safety: We assume that only DBSP code accesses the environment variables.
-            unsafe {
-                std::env::remove_var("MOCK_PROCESS_RSS_BYTES");
-                std::env::remove_var("MOCK_AVAILABLE_MEMORY_BYTES");
-            }
-        }
-    }
-
-    /// Runs `f` with the runtime's view of the process size pinned at `bytes`,
-    /// serialized against the other tests that pin it.
-    pub(crate) fn with_mock_process_rss<R>(bytes: u64, f: impl FnOnce() -> R) -> R {
-        let _lock = MOCK_RSS_LOCK.lock().unwrap();
-        let _clear = MockRssVarGuard;
-        set_mock_process_rss_bytes(bytes);
-        f()
+    /// Waits until the RSS monitor of `runtime` reports at least `pressure`.
+    pub(crate) fn wait_for_memory_pressure(runtime: &Runtime, pressure: MemoryPressure) {
+        wait(&format!("memory pressure {pressure}"), || {
+            runtime.current_memory_pressure() >= pressure
+        })
+        .unwrap_or_else(|timeout| panic!("{timeout}; it is {}", runtime.current_memory_pressure()));
     }
 
     fn query_runtime_memory_state(runtime: &Runtime) -> (MemoryPressure, usize, usize, usize) {
@@ -2660,9 +2657,7 @@ pub(crate) mod tests {
                 },
             )
             .unwrap();
-        receiver
-            .recv_timeout(Duration::from_secs(5))
-            .expect("failed to query memory state from runtime thread")
+        recv("the memory state", &receiver)
     }
 
     fn count_metric(
@@ -3053,9 +3048,9 @@ pub(crate) mod tests {
     /// itself the one that would have set.
     #[test]
     fn kill_releases_an_aux_thread_waiting_on_a_helper_thread() {
-        let hruntime = Runtime::run(2, |_parker| {
+        let hruntime = Runtime::run(2, |parker| {
             while !Runtime::kill_in_progress() {
-                sleep(Duration::from_millis(1));
+                parker.park();
             }
         })
         .expect("failed to start runtime");
@@ -3067,14 +3062,12 @@ pub(crate) mod tests {
         let helper_runtime = runtime.clone();
         let lied = kill_in_progress_lied.clone();
         let helper = std::thread::spawn(move || {
-            while !helper_runtime.kill_requested() {
-                sleep(Duration::from_millis(1));
-            }
+            wait("the kill request", || helper_runtime.kill_requested()).unwrap();
 
             // The trap this test guards, sampled with the kill already under
             // way: the runtime did not spawn this thread, so the thread-local
             // query does not report the kill even now.  Sampling before the
-            // loop would find the flag false whatever it answers on a foreign
+            // wait would find the flag false whatever it answers on a foreign
             // thread, and assert nothing.
             lied.store(!Runtime::kill_in_progress(), Ordering::SeqCst);
 
@@ -3097,9 +3090,10 @@ pub(crate) mod tests {
             let _ = killed.send(());
         });
 
-        kill_returned
-            .recv_timeout(Duration::from_secs(30))
-            .expect("`kill` must not wait for a thread that only the kill signal releases");
+        recv(
+            "the end of `kill`, which must release the helper thread",
+            &kill_returned,
+        );
         helper.join().unwrap();
 
         assert!(
@@ -3114,7 +3108,10 @@ pub(crate) mod tests {
     where
         S: Scheduler + 'static,
     {
-        let hruntime = Runtime::run(16, |_parker| {
+        const WORKERS: usize = 16;
+
+        let (started, iterating) = std::sync::mpsc::channel();
+        let hruntime = Runtime::run(WORKERS, move |_parker| {
             // Create a nested circuit that iterates forever.
             let root = RootCircuit::build_with_scheduler::<_, _, S>(move |circuit| {
                 circuit
@@ -3123,6 +3120,9 @@ pub(crate) mod tests {
                         child
                             .add_source(Generator::new(move || {
                                 n += 1;
+                                if n == 1 {
+                                    started.send(()).unwrap();
+                                }
                                 n
                             }))
                             .inspect(|_: &usize| {});
@@ -3142,23 +3142,26 @@ pub(crate) mod tests {
         })
         .expect("failed to start runtime");
 
-        sleep(Duration::from_millis(100));
+        for _ in 0..WORKERS {
+            recv("each worker to iterate", &iterating);
+        }
         hruntime.kill().unwrap();
     }
 
     /// Waits for the runtime's memory limit and memory pressure to reach the
     /// expected values.
     fn wait_for_max_rss(runtime: &Runtime, max_rss: Option<u64>, pressure: MemoryPressure) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while runtime.max_rss_bytes() != max_rss || runtime.current_memory_pressure() != pressure {
-            assert!(
-                Instant::now() < deadline,
-                "expected memory limit {max_rss:?} and pressure {pressure:?}, got {:?} and {:?}",
+        wait(
+            &format!("memory limit {max_rss:?} and pressure {pressure:?}"),
+            || runtime.max_rss_bytes() == max_rss && runtime.current_memory_pressure() == pressure,
+        )
+        .unwrap_or_else(|timeout| {
+            panic!(
+                "{timeout}; got {:?} and {:?}",
                 runtime.max_rss_bytes(),
                 runtime.current_memory_pressure()
-            );
-            sleep(Duration::from_millis(100));
-        }
+            )
+        });
     }
 
     /// The memory limit tracks the memory available to the process, for
@@ -3167,11 +3170,11 @@ pub(crate) mod tests {
     fn max_rss_follows_available_memory() {
         const GIB: u64 = 1024 * 1024 * 1024;
 
-        let _mock_guard = MOCK_RSS_LOCK.lock().unwrap();
-        let _clear_mock_rss = MockRssVarGuard;
-        set_mock_process_rss_bytes(4 * GIB);
+        let memory = ProcessMemory::with_rss_bytes(4 * GIB);
 
-        let config = CircuitConfig::with_workers(1).with_max_rss_bytes(Some(10 * GIB));
+        let config = CircuitConfig::with_workers(1)
+            .with_process_memory(&memory)
+            .with_max_rss_bytes(Some(10 * GIB));
         let (circuit, _input_handle) =
             Runtime::init_circuit(config, |circuit| Ok(circuit.add_input_zset::<u64>().1)).unwrap();
         let runtime = circuit.runtime();
@@ -3179,12 +3182,12 @@ pub(crate) mod tests {
 
         // Available memory drops below the configured limit and becomes the
         // new limit. Using 4 GiB out of 4.3 GiB is high pressure.
-        set_mock_available_memory_bytes(Some(43 * GIB / 10));
+        memory.set_available_bytes(43 * GIB / 10);
         wait_for_max_rss(runtime, Some(43 * GIB / 10), MemoryPressure::High);
 
         // Available memory rises above the configured limit, so the
         // configured limit applies again.
-        set_mock_available_memory_bytes(Some(20 * GIB));
+        memory.set_available_bytes(20 * GIB);
         wait_for_max_rss(runtime, Some(10 * GIB), MemoryPressure::Low);
     }
 
@@ -3194,17 +3197,15 @@ pub(crate) mod tests {
     fn max_rss_defaults_to_available_memory() {
         const GIB: u64 = 1024 * 1024 * 1024;
 
-        let _mock_guard = MOCK_RSS_LOCK.lock().unwrap();
-        let _clear_mock_rss = MockRssVarGuard;
-        set_mock_process_rss_bytes(4 * GIB);
+        let memory = ProcessMemory::with_rss_bytes(4 * GIB);
 
-        let config = CircuitConfig::with_workers(1);
+        let config = CircuitConfig::with_workers(1).with_process_memory(&memory);
         let (circuit, _input_handle) =
             Runtime::init_circuit(config, |circuit| Ok(circuit.add_input_zset::<u64>().1)).unwrap();
         let runtime = circuit.runtime();
         wait_for_max_rss(runtime, None, MemoryPressure::Low);
 
-        set_mock_available_memory_bytes(Some(43 * GIB / 10));
+        memory.set_available_bytes(43 * GIB / 10);
         wait_for_max_rss(runtime, Some(43 * GIB / 10), MemoryPressure::High);
     }
 
@@ -3214,13 +3215,12 @@ pub(crate) mod tests {
     fn max_rss_excludes_reserved_memory() {
         const GIB: u64 = 1024 * 1024 * 1024;
 
-        let _mock_guard = MOCK_RSS_LOCK.lock().unwrap();
-        let _clear_mock_rss = MockRssVarGuard;
-        set_mock_process_rss_bytes(GIB / 10);
-        set_mock_available_memory_bytes(Some(20 * GIB));
+        let memory = ProcessMemory::with_rss_bytes(GIB / 10);
+        memory.set_available_bytes(20 * GIB);
 
         // A 10 GiB budget with 2 GiB reserved leaves 8 GiB for the circuit.
         let config = CircuitConfig::with_workers(1)
+            .with_process_memory(&memory)
             .with_max_rss_bytes(Some(10 * GIB))
             .with_reserved_memory_bytes(2 * GIB);
         let (circuit, _input_handle) =
@@ -3229,16 +3229,16 @@ pub(crate) mod tests {
         wait_for_max_rss(runtime, Some(8 * GIB), MemoryPressure::Low);
 
         // The container shrinks to 6 GiB, and the 2 GiB stay reserved.
-        set_mock_available_memory_bytes(Some(6 * GIB));
+        memory.set_available_bytes(6 * GIB);
         wait_for_max_rss(runtime, Some(4 * GIB), MemoryPressure::Low);
 
         // The container shrinks below the reservation. The reservation takes
         // at most half, so the circuit keeps a limit and pressure stays low.
-        set_mock_available_memory_bytes(Some(GIB));
+        memory.set_available_bytes(GIB);
         wait_for_max_rss(runtime, Some(GIB / 2), MemoryPressure::Low);
 
         // The same holds for a configured budget below the reservation.
-        set_mock_available_memory_bytes(Some(20 * GIB));
+        memory.set_available_bytes(20 * GIB);
         runtime.set_memory_limit(Some(GIB), None);
         assert_eq!(runtime.max_rss_bytes(), Some(GIB / 2));
     }
@@ -3249,12 +3249,12 @@ pub(crate) mod tests {
     fn max_rss_follows_budget_changes() {
         const GIB: u64 = 1024 * 1024 * 1024;
 
-        let _mock_guard = MOCK_RSS_LOCK.lock().unwrap();
-        let _clear_mock_rss = MockRssVarGuard;
-        set_mock_process_rss_bytes(GIB);
-        set_mock_available_memory_bytes(Some(8 * GIB));
+        let memory = ProcessMemory::with_rss_bytes(GIB);
+        memory.set_available_bytes(8 * GIB);
 
-        let config = CircuitConfig::with_workers(1).with_max_rss_bytes(Some(6 * GIB));
+        let config = CircuitConfig::with_workers(1)
+            .with_process_memory(&memory)
+            .with_max_rss_bytes(Some(6 * GIB));
         let (circuit, _input_handle) =
             Runtime::init_circuit(config, |circuit| Ok(circuit.add_input_zset::<u64>().1)).unwrap();
         let runtime = circuit.runtime();
@@ -3269,7 +3269,7 @@ pub(crate) mod tests {
         // A budget larger than the container waits until the container grows.
         runtime.set_memory_limit(Some(12 * GIB), None);
         wait_for_max_rss(runtime, Some(8 * GIB), MemoryPressure::Low);
-        set_mock_available_memory_bytes(Some(16 * GIB));
+        memory.set_available_bytes(16 * GIB);
         wait_for_max_rss(runtime, Some(12 * GIB), MemoryPressure::Low);
 
         // Without a budget, the available memory is the limit.
@@ -3286,16 +3286,12 @@ pub(crate) mod tests {
 
         const GIB: u64 = 1024 * 1024 * 1024;
 
-        let _mock_guard = MOCK_RSS_LOCK.lock().unwrap();
-        let _clear_mock_rss = MockRssVarGuard;
-        set_mock_process_rss_bytes(GIB);
-        set_mock_available_memory_bytes(Some(8 * GIB));
+        let memory = ProcessMemory::with_rss_bytes(GIB);
+        memory.set_available_bytes(8 * GIB);
 
+        let config = CircuitConfig::with_workers(1).with_process_memory(&memory);
         let (circuit, _input_handle) =
-            Runtime::init_circuit(CircuitConfig::with_workers(1), |circuit| {
-                Ok(circuit.add_input_zset::<u64>().1)
-            })
-            .unwrap();
+            Runtime::init_circuit(config, |circuit| Ok(circuit.add_input_zset::<u64>().1)).unwrap();
         let inner = circuit.runtime().inner();
         let cgroup_dir = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
@@ -3328,12 +3324,11 @@ pub(crate) mod tests {
         const MIB: u64 = 1024 * 1024;
         const TEN_MIB: usize = 10 * 1024 * 1024;
 
-        let _mock_guard = MOCK_RSS_LOCK.lock().unwrap();
-        let _clear_mock_rss = MockRssVarGuard;
-        set_mock_process_rss_bytes(0);
+        let memory = ProcessMemory::with_rss_bytes(0);
 
         let storage_dir = tempfile::tempdir().unwrap();
         let config = CircuitConfig::with_workers(1)
+            .with_process_memory(&memory)
             .with_temporary_storage(storage_dir.path())
             .with_max_rss_bytes(Some(10 * GIB));
 
@@ -3368,8 +3363,8 @@ pub(crate) mod tests {
         assert!(in_memory_spine_records(&profile) == 7);
 
         // Moderate pressure (8.8/10 GiB): merge threshold drops to 0, insert/step stay unchanged.
-        set_mock_process_rss_bytes(8800 * MIB);
-        sleep(Duration::from_secs(5));
+        memory.set_rss_bytes(8800 * MIB);
+        wait_for_memory_pressure(circuit.runtime(), MemoryPressure::Moderate);
 
         let (pressure, min_merge, min_insert, min_step) =
             query_runtime_memory_state(circuit.runtime());
@@ -3379,8 +3374,8 @@ pub(crate) mod tests {
         assert_eq!(min_step, usize::MAX);
 
         // High pressure (9.4/10 GiB): insert threshold drops to 0 as well.
-        set_mock_process_rss_bytes(9400 * MIB);
-        sleep(Duration::from_secs(5));
+        memory.set_rss_bytes(9400 * MIB);
+        wait_for_memory_pressure(circuit.runtime(), MemoryPressure::High);
 
         let (pressure, min_merge, min_insert, min_step) =
             query_runtime_memory_state(circuit.runtime());
@@ -3390,23 +3385,15 @@ pub(crate) mod tests {
         assert_eq!(min_step, usize::MAX);
 
         // Under high pressure, merges should eventually spill all in-memory tuples to storage.
-        // Poll profile until this converges to 0.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let profile = circuit.retrieve_profile().unwrap();
-            if in_memory_spine_records(&profile) == 0 {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "in-memory spine records did not drain to zero under high memory pressure"
-            );
-            sleep(Duration::from_millis(250));
-        }
+        wait(
+            "in-memory spine records to drain to zero under high memory pressure",
+            || in_memory_spine_records(&circuit.retrieve_profile().unwrap()) == 0,
+        )
+        .unwrap();
 
         // Critical pressure (9.8/10 GiB): all spill thresholds must be 0.
-        set_mock_process_rss_bytes(9800 * MIB);
-        sleep(Duration::from_secs(3));
+        memory.set_rss_bytes(9800 * MIB);
+        wait_for_memory_pressure(circuit.runtime(), MemoryPressure::Critical);
 
         let (pressure, min_merge, min_insert, min_step) =
             query_runtime_memory_state(circuit.runtime());
@@ -3527,7 +3514,7 @@ pub(crate) mod tests {
     /// instead of waiting in the socket's backlog.
     #[test]
     fn exchange_closes_connections_until_it_starts() {
-        use std::io::Read;
+        use std::io::{ErrorKind, Read};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -3535,12 +3522,14 @@ pub(crate) mod tests {
             .with_exchange_listener(listener);
         let hruntime = Runtime::run(config, |_parker| {}).expect("failed to start runtime");
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        stream
-            .read_to_end(&mut Vec::new())
-            .expect("the runtime should close the connection");
+        stream.set_read_timeout(Some(default_timeout())).unwrap();
+        match stream.read_to_end(&mut Vec::new()) {
+            Ok(_) => (),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                panic!("timed out waiting for the runtime to close the connection")
+            }
+            Err(error) => panic!("the runtime should close the connection: {error}"),
+        }
         hruntime.join().unwrap();
     }
 
@@ -3571,6 +3560,7 @@ pub(crate) mod tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod log_message_test {
     use super::{Error, PanicLocation, WorkerPanicInfo};
     use feldera_buffer_cache::ThreadType;

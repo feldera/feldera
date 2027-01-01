@@ -678,6 +678,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::{
         dynamic::{DowncastTrait, DynData, DynVec, LeanVec, WithFactory},

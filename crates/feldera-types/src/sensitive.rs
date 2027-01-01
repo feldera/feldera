@@ -199,6 +199,7 @@ pub(crate) fn credential_header(name: &str) -> bool {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};

@@ -555,12 +555,12 @@ def test_runtime_upgrade_round_trip(pipeline_name: str) -> None:
                 f"phase 1: starting pipeline at runtime {legacy_version}",
                 file=sys.stderr,
             )
-            legacy_pipeline.start(timeout_s=600)
+            legacy_pipeline.start()
 
             # Wait until every record from the Delta snapshot has been
             # ingested and processed end-to-end.  A completion token only
             # covers the records received so far, so wait for end-of-input.
-            legacy_pipeline.wait_for_completion(timeout_s=600)
+            legacy_pipeline.wait_for_completion()
 
             legacy_pipeline.checkpoint(wait=True)
             synced_uuid = legacy_pipeline.sync_checkpoint(wait=True)
@@ -607,11 +607,11 @@ def test_runtime_upgrade_round_trip(pipeline_name: str) -> None:
         # The runtime change typically marks the program as modified in
         # the bootstrap diff (the DBSP IR shifts even with the same
         # SQL); allow the diff to apply.
-        current_pipeline.start(bootstrap_policy=BootstrapPolicy.ALLOW, timeout_s=600)
+        current_pipeline.start(bootstrap_policy=BootstrapPolicy.ALLOW)
 
         # A modified table loses its state and the connector reads the Delta
         # snapshot again after `start` returns, so wait for end-of-input.
-        current_pipeline.wait_for_completion(timeout_s=600)
+        current_pipeline.wait_for_completion()
 
         # Phase 1 runs the previous release, which can hash rows differently.
         _assert_view_hashes(current_pipeline)
@@ -738,7 +738,7 @@ CREATE MATERIALIZED VIEW closure AS
         f"phase 1: starting pipeline at legacy runtime {legacy_version}",
         file=sys.stderr,
     )
-    legacy_pipeline.start(timeout_s=600)
+    legacy_pipeline.start()
 
     # Insert 20 rows across 4 buckets (id 0..19, bucket = id % 4).
     values = ", ".join(f"({i}, {i % 4})" for i in range(20))
@@ -768,7 +768,7 @@ CREATE MATERIALIZED VIEW closure AS
     try:
         legacy_pipeline.update_runtime()
         wait_until_compiled(legacy_pipeline)
-        legacy_pipeline.start(bootstrap_policy=BootstrapPolicy.ALLOW, timeout_s=600)
+        legacy_pipeline.start(bootstrap_policy=BootstrapPolicy.ALLOW)
 
         # Phase 2 injects no new input.  Without loading the on-disk
         # checkpoint written in phase 1, every view would be empty and this
@@ -780,8 +780,6 @@ CREATE MATERIALIZED VIEW closure AS
                 list(legacy_pipeline.query("SELECT COUNT(*) AS n FROM t;"))
                 == [{"n": 20}]
             ),
-            timeout_s=120.0,
-            poll_interval_s=0.25,
         )
         result_after = list(legacy_pipeline.query("SELECT COUNT(*) AS n FROM t;"))
         assert result_after == [{"n": 20}], (

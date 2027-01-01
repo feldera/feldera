@@ -18,7 +18,6 @@ the Spark/JVM wheels are only fetched on cache miss.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from typing import NamedTuple
 
 from feldera import PipelineBuilder
@@ -30,7 +29,8 @@ from feldera.testutils import (
 )
 
 from tests import TEST_CLIENT
-from tests.utils import DeltaTestLocation, ensure_delta_spark_fixture
+from tests.delta_spark import DeltaSparkFixture
+from tests.utils import DeltaTestLocation
 
 
 TABLE = "dv_data"
@@ -53,24 +53,7 @@ DV_DELETED_ROWS = TOTAL_ROWS - EXPECTED_ROWS_AFTER_DV
 # so these totals were ~500 and ~400 -- the amplification these bounds catch.
 FOLLOW_DV_DELETE_INPUT_RECORDS = TOTAL_ROWS + DV_DELETED_ROWS
 FOLLOW_RESTORE_INPUT_RECORDS = EXPECTED_ROWS_AFTER_DV + DV_DELETED_ROWS
-# Bump to invalidate cached MinIO copies when the fixture definition changes.
-FIXTURE_VERSION = "dv_snapshot_v2"
-# Separate fixture: partitioned by `grp`, otherwise the same two commits.
-PARTITIONED_FIXTURE_VERSION = "dv_partitioned_v1"
-# CDC-shaped fixture (see fixtures/deletion_vectors.py --cdc): v0 inserts
-# TOTAL_ROWS events, v1 DV-deletes the even ids, v2 restores them (shrinking
-# the DVs away), v3 appends one event.
-CDC_FIXTURE_VERSION = "dv_cdc_v1"
 CDC_EXPECTED_ACTIVE = TOTAL_ROWS + 1
-# Overwrite-shaped fixture (see fixtures/deletion_vectors.py --overwrite): v0
-# inserts TOTAL_ROWS events, v1 DV-deletes the even ids, v2 re-inserts exactly
-# those even events via INSERT OVERWRITE. After v2 only the EXPECTED_ROWS_AFTER_DV
-# even events remain.
-OVERWRITE_FIXTURE_VERSION = "dv_cdc_overwrite_v1"
-
-# Spark builder that writes the DV-enabled table. It runs in a subprocess
-# (see ensure_delta_spark_fixture) rather than being imported here.
-_FIXTURE_BUILDER = Path(__file__).parent / "fixtures" / "deletion_vectors.py"
 
 # The fixture's ids. The DV commit soft-deletes the even ones.
 _ODD_IDS = [i for i in range(1, TOTAL_ROWS + 1) if i % 2 == 1]
@@ -113,6 +96,31 @@ def _log_has_dv_entries(loc: DeltaTestLocation) -> bool:
             if (action.get("add") or {}).get("deletionVector"):
                 return True
     return False
+
+
+def _fixture(subpath: str, expected_active: int, *flags: str) -> DeltaSparkFixture:
+    return DeltaSparkFixture(
+        subpath,
+        "deletion_vectors.py",
+        (TOTAL_ROWS, expected_active, *flags),
+        is_present=_log_has_dv_entries,
+    )
+
+
+PLAIN_FIXTURE = _fixture("dv_snapshot_v2", EXPECTED_ROWS_AFTER_DV)
+# Partitioned by `grp`, otherwise the same two commits.
+PARTITIONED_FIXTURE = _fixture(
+    "dv_partitioned_v1", EXPECTED_ROWS_AFTER_DV, "--partitioned"
+)
+# CDC-shaped: v0 inserts TOTAL_ROWS events, v1 DV-deletes the even ids, v2
+# restores them (shrinking the DVs away), v3 appends one event.
+CDC_FIXTURE = _fixture("dv_cdc_v1", CDC_EXPECTED_ACTIVE, "--cdc")
+# Overwrite-shaped: v0 inserts TOTAL_ROWS events, v1 DV-deletes the even ids, v2
+# re-inserts exactly those even events via INSERT OVERWRITE. After v2 only the
+# EXPECTED_ROWS_AFTER_DV even events remain.
+OVERWRITE_FIXTURE = _fixture(
+    "dv_cdc_overwrite_v1", EXPECTED_ROWS_AFTER_DV, "--overwrite"
+)
 
 
 def _build_sql(
@@ -175,7 +183,7 @@ def _run_to_completion(pipeline_name: str, sql: str) -> DvIngest:
         ),
     ).create_or_replace()
     pipeline.start()
-    pipeline.wait_for_completion(force_stop=False, timeout_s=600)
+    pipeline.wait_for_completion()
 
     # Every row, not just a count: a wrong-rows-right-count read (a shifted or
     # misapplied deletion vector) is invisible to COUNT(*). Sorted here rather
@@ -194,11 +202,7 @@ def _ingest_dv_fixture(
     pipeline_name: str,
     *,
     mode: str,
-    fixture_version: str = FIXTURE_VERSION,
-    expected_active: int = EXPECTED_ROWS_AFTER_DV,
-    cdc: bool = False,
-    overwrite: bool = False,
-    partitioned: bool = False,
+    fixture: DeltaSparkFixture = PLAIN_FIXTURE,
     columns: str = "id INT NOT NULL, name VARCHAR, value DOUBLE",
     extra_config: dict | None = None,
 ) -> DvIngest:
@@ -207,23 +211,8 @@ def _ingest_dv_fixture(
     Owns the location's lifecycle (create/cleanup); the tests reduce to a
     call plus their assertions. Returns ``_run_to_completion``'s [`DvIngest`].
     """
-    builder_flags = (
-        (["--cdc"] if cdc else [])
-        + (["--overwrite"] if overwrite else [])
-        + (["--partitioned"] if partitioned else [])
-    )
-    loc = DeltaTestLocation.create(
-        pipeline_name,
-        mode=mode,
-        stable_subpath=fixture_version,
-    )
+    loc = fixture.location(mode)
     try:
-        ensure_delta_spark_fixture(
-            loc,
-            _FIXTURE_BUILDER,
-            [TOTAL_ROWS, expected_active, *builder_flags],
-            is_present=_log_has_dv_entries,
-        )
         return _run_to_completion(
             pipeline_name,
             _build_sql(loc, columns=columns, extra_config=extra_config),
@@ -291,8 +280,7 @@ def test_delta_input_follow_partitioned_with_dv(pipeline_name):
     result = _ingest_dv_fixture(
         pipeline_name,
         mode="snapshot_and_follow",
-        fixture_version=PARTITIONED_FIXTURE_VERSION,
-        partitioned=True,
+        fixture=PARTITIONED_FIXTURE,
         columns="id INT NOT NULL, name VARCHAR, value DOUBLE, grp VARCHAR",
         extra_config={"version": 0, "end_version": 1, "filter": "grp = '1'"},
     )
@@ -324,9 +312,7 @@ def test_delta_input_follow_restore_with_dv(pipeline_name):
     result = _ingest_dv_fixture(
         pipeline_name,
         mode="snapshot_and_follow",
-        fixture_version=CDC_FIXTURE_VERSION,
-        expected_active=CDC_EXPECTED_ACTIVE,
-        cdc=True,
+        fixture=CDC_FIXTURE,
         columns="id BIGINT NOT NULL",
         extra_config={"version": 1, "end_version": 2},
     )
@@ -367,9 +353,7 @@ def test_delta_input_cdc_overwrite_masks_dv_rows(pipeline_name):
     result = _ingest_dv_fixture(
         pipeline_name,
         mode="cdc",
-        fixture_version=OVERWRITE_FIXTURE_VERSION,
-        expected_active=EXPECTED_ROWS_AFTER_DV,
-        overwrite=True,
+        fixture=OVERWRITE_FIXTURE,
         columns="id BIGINT NOT NULL",
         extra_config={
             "version": 1,
@@ -400,9 +384,7 @@ def test_delta_input_cdc_with_deletion_vectors(pipeline_name):
     result = _ingest_dv_fixture(
         pipeline_name,
         mode="cdc",
-        fixture_version=CDC_FIXTURE_VERSION,
-        expected_active=CDC_EXPECTED_ACTIVE,
-        cdc=True,
+        fixture=CDC_FIXTURE,
         columns="id BIGINT NOT NULL",
         extra_config={
             "version": 0,

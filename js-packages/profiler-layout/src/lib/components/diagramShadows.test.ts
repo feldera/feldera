@@ -5,7 +5,8 @@
 // is painted around any other node in either palette.
 
 import { describe, expect, it } from 'vitest'
-import { mountDiagram, settle } from '../test-support/mountDiagram.js'
+import { mountDiagram } from '../test-support/mountDiagram.js'
+import { settle } from '../test-support/settle.js'
 
 describe('the selection glow', () => {
   it('paints nothing around a node until it is the one on display', async () => {

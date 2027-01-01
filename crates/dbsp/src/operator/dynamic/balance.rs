@@ -5,6 +5,7 @@ mod maxsat;
 mod rebalancing_accumulator;
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test;
 
 pub use accumulate_trace_balanced::FlushState;

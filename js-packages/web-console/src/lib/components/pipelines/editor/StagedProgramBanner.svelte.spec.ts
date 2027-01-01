@@ -2,7 +2,7 @@
  * The banner over the code editor while the code differs from the code that runs:
  * its text, its diff toggle and the buttons that discard or apply the changes.
  */
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
 import type { StagedProgramBannerState } from '#lib/functions/pipelines/stagedProgram.ts'
@@ -119,12 +119,25 @@ describe('StagedProgramBanner.svelte', () => {
     }
   })
 
-  it('has no tooltip on Restart', async () => {
-    renderBanner()
-    await userEvent.hover(applyButton().element().parentElement!)
-    // Waits until a tooltip can open, because a check for an absent element passes at once
-    await new Promise((resolve) => setTimeout(resolve, 500))
-    expect(document.querySelector('[role="tooltip"]')).toBeNull()
+  it('has a tooltip on Restart only while the changes compile', async () => {
+    // A tooltip measures its delay after the hover on animation frames
+    vi.useFakeTimers({
+      toFake: ['requestAnimationFrame', 'cancelAnimationFrame', 'performance']
+    })
+    onTestFinished(() => {
+      vi.useRealTimers()
+    })
+    const tooltipsOnRestart = async (state: StagedProgramBannerState) => {
+      const { unmount } = renderBanner({ state })
+      await userEvent.hover(applyButton().element().parentElement!)
+      await vi.advanceTimersByTimeAsync(1_000)
+      const tooltipCount = document.querySelectorAll('[role="tooltip"]').length
+      await userEvent.unhover(applyButton().element().parentElement!)
+      await unmount()
+      return tooltipCount
+    }
+    expect(await tooltipsOnRestart(compiling)).toBe(1)
+    expect(await tooltipsOnRestart(compiled)).toBe(0)
   })
 
   it('disables Discard and the apply button without the permission', async () => {

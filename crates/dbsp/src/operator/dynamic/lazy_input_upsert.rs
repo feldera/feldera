@@ -1130,6 +1130,7 @@ impl RootCircuit {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod stamp_tests {
     use super::*;
     use crate::dynamic::LeanVec;
@@ -1578,6 +1579,7 @@ mod stamp_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod remove_stamp_tests {
     use super::*;
     use crate::circuit::mkconfig;
@@ -1856,6 +1858,7 @@ mod remove_stamp_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod lazy_upsert_tests {
     use super::*;
     use crate::circuit::{CircuitConfig, mkconfig};
@@ -2389,4 +2392,5 @@ mod lazy_upsert_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test;

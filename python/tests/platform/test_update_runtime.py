@@ -8,6 +8,7 @@ from feldera.testutils import (
 )
 from tests import TEST_CLIENT
 from tests.platform.helper import PipelineTestCase
+from tests.utils import settled_status
 from feldera.enums import PipelineStatus
 
 
@@ -41,7 +42,7 @@ CREATE MATERIALIZED VIEW v0 AS SELECT * FROM tbl;
         # Make sure the pipeline gets compiled, so we can set its platform version
         # without having it overwriten by the compiler.
         pipeline.start()
-        assert pipeline.status() == PipelineStatus.RUNNING
+        assert settled_status(pipeline) == PipelineStatus.RUNNING
         pipeline.stop(force=True)
 
         pipeline.testing_force_update_platform_version("0.0.1")
@@ -50,7 +51,7 @@ CREATE MATERIALIZED VIEW v0 AS SELECT * FROM tbl;
         # Run pipeline compiled by a previous version of the platform without triggering recompilation.
         pipeline.start()
 
-        assert pipeline.status() == PipelineStatus.RUNNING
+        assert settled_status(pipeline) == PipelineStatus.RUNNING
         assert pipeline.platform_version() == "0.0.1"
 
         # update_runtime fails while the pipeline is running
@@ -64,7 +65,7 @@ CREATE MATERIALIZED VIEW v0 AS SELECT * FROM tbl;
         assert pipeline.platform_version() != "0.0.1"
 
         pipeline.start()
-        assert pipeline.status() == PipelineStatus.RUNNING
+        assert settled_status(pipeline) == PipelineStatus.RUNNING
 
         pipeline.stop(force=True)
 
@@ -74,7 +75,7 @@ CREATE MATERIALIZED VIEW v0 AS SELECT * FROM tbl;
 
         pipeline.modify(sql=sql + "\nCREATE MATERIALIZED VIEW v1 AS SELECT * FROM tbl;")
         pipeline.start()
-        assert pipeline.status() == PipelineStatus.RUNNING
+        assert settled_status(pipeline) == PipelineStatus.RUNNING
         assert pipeline.platform_version() != "0.0.1"
 
         pipeline.stop(force=True)

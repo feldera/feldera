@@ -2049,6 +2049,7 @@ impl OutputEndpoint for PostgresOutputEndpoint {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod sqlstate_test {
     use super::{BackoffError, sqlstate};
     use anyhow::anyhow;
@@ -2064,10 +2065,11 @@ mod sqlstate_test {
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod tests {
     #[cfg(test)]
     use std::sync::Weak;
-    use std::{collections::BTreeMap, sync::Arc};
+    use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
     #[cfg(test)]
     use super::PostgresOutputEndpoint;
@@ -2166,6 +2168,15 @@ pub mod tests {
     }
 
     pub(super) const TEST_TABLE: &str = "test_parallel_pg_output";
+
+    /// Returns the start of a batch, for an endpoint that the test builds itself.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`Instant` has no fixed value, and no test depends on this one"
+    )]
+    pub(super) fn any_instant() -> Instant {
+        Instant::now()
+    }
 
     /// Returns `rows` of [`value_relation`] in the default JSON flavor, each with its weight, as an
     /// output batch of its index.
@@ -2392,7 +2403,6 @@ pub mod tests {
             .unwrap()
     }
 
-    #[cfg(test)]
     fn query_count(client: &mut postgres::Client, query: &str) -> i64 {
         client.query_one(query, &[]).unwrap().get(0)
     }
@@ -2609,18 +2619,17 @@ pub mod tests {
             catalog::{RecordFormat, SerBatch, SerBatchReader, SerCursor, SerKeyRange},
             controller::EndpointId,
             format::Encoder,
-            integrated::postgres::output::tests::{
-                TEST_TABLE, build_batch, id, key_relation, numbered_record, record, value_relation,
-                with_extra_columns,
+            integrated::postgres::{
+                output::tests::{
+                    TEST_TABLE, any_instant, build_batch, id, key_relation, numbered_record,
+                    query_count, record, value_relation, with_extra_columns,
+                },
+                test::{terminate_backend, wait_for_blocked_writers},
             },
-            test::{
-                engine_test,
-                pipeline::PipelineTestEngine,
-                postgres::{SELECT_BLOCKED_PIDS, postgres_url},
-            },
+            test::{engine_test, pipeline::PipelineTestEngine, postgres::postgres_url},
         };
         use feldera_adapterlib::{
-            test::{ConnectorTestEngine, wait},
+            test::{ConnectorTestEngine, recv, wait},
             transport::{OutputBatchType, OutputEndpoint},
         };
         use feldera_datetime::DateTime;
@@ -2979,27 +2988,26 @@ pub mod tests {
 
             let mut endpoint = make_endpoint(1);
 
-            // Wait for PostgreSQL to close the connection before the worker tries to use it.
-            let terminated = client
-                .query(
-                    "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
+            // The worker prepared its statements on the table, and waits for a batch.
+            let worker: i32 = client
+                .query_one(
+                    "SELECT pid FROM pg_stat_activity
                      WHERE pid <> pg_backend_pid() AND datname = current_database()
                      AND query LIKE $1",
                     &[&format!("%{TEST_TABLE}%")],
                 )
-                .unwrap();
-            assert!(terminated.iter().any(|row| row.get::<_, bool>(0)));
+                .unwrap()
+                .get(0);
+            terminate_backend(&mut client, worker);
 
             let batch = build_insert_batch(engine, &make_records(1));
-            let (returned_tx, returned) = crossbeam::channel::bounded(1);
+            let (done, returned) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 encode_batch(&mut endpoint, &batch);
                 drop(endpoint);
-                let _ = returned_tx.send(());
+                let _ = done.send(());
             });
-            returned
-                .recv_timeout(std::time::Duration::from_secs(20))
-                .expect("the worker did not stop after it lost its connection");
+            recv("the end of a worker with no connection", &returned);
             assert!(query_all(&mut client).is_empty());
         }
 
@@ -3034,7 +3042,7 @@ pub mod tests {
                     super::super::SLOW_CALL_REPORT_AFTER,
                     |_| {},
                 ))),
-                txn_start: std::time::Instant::now(),
+                txn_start: any_instant(),
                 num_bytes: 0,
                 num_rows: 0,
                 records_written: Default::default(),
@@ -3066,7 +3074,7 @@ pub mod tests {
             use crate::ControllerError;
             use crate::integrated::postgres::test::{
                 pg::{TempPgTable, test_circuit},
-                terminate_batch_backends, unique_pg_name,
+                terminate_idle_writer, unique_pg_name,
             };
             use anyhow::Result as AnyResult;
             #[cfg(feature = "with-avro")]
@@ -3467,9 +3475,11 @@ pub mod tests {
                 );
                 endpoint.consumer().batch_start(0, OutputBatchType::Delta);
                 endpoint.encode(batch.clone()).unwrap();
-                wait(|| records_written(&endpoint) == 1, 20_000)
-                    .expect("the worker did not write the first row");
-                assert!(terminate_batch_backends(&mut client, TEST_TABLE));
+                wait("the worker to write the first row", || {
+                    records_written(&endpoint) == 1
+                })
+                .unwrap();
+                terminate_idle_writer(&mut client, TEST_TABLE);
                 let error = endpoint.finish_batch().unwrap_err();
                 assert_eq!(error.to_string(), "injected encode failure at row 2");
                 assert_eq!(batch.cursors_opened.load(Ordering::Relaxed), 2);
@@ -3515,12 +3525,13 @@ pub mod tests {
                 );
                 endpoint.consumer().batch_start(0, OutputBatchType::Delta);
                 endpoint.encode(batch.clone()).unwrap();
-                let timeout = std::time::Duration::from_secs(20);
                 // The lock timeout (55P03) is retried, so it loses nothing and
                 // is not an error.  The encode failure drops rows, so it is.
-                let error = errors
-                    .recv_timeout(timeout)
-                    .expect("the worker did not report the encode failure");
+                wait("the worker to report the encode failure", || {
+                    !errors.is_empty()
+                })
+                .unwrap();
+                let error = errors.recv().unwrap();
                 assert!(
                     error.contains("worker-thread-0: injected encode failure at row 3"),
                     "{error}"
@@ -3616,14 +3627,12 @@ pub mod tests {
                 1,
                 encode_failure::Failure::OpenCursor,
             );
-            let (done_tx, done) = crossbeam::channel::bounded(1);
+            let (done, returned) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 encode_batch(&mut endpoint, &batch);
-                let _ = done_tx.send(endpoint);
+                let _ = done.send(endpoint);
             });
-            let mut endpoint = done
-                .recv_timeout(std::time::Duration::from_secs(20))
-                .expect("batch_end did not return after the cursor failed to open");
+            let mut endpoint = recv("the end of a batch with a failed cursor", &returned);
             assert_eq!(query_all(&mut client), records[1..2]);
             encode_batch(&mut endpoint, &build_insert_batch(engine, &records[2..]));
             drop(endpoint);
@@ -3974,14 +3983,12 @@ pub mod tests {
             // Hold the command until the column value changes.
             let (hold, queued) = crossbeam::channel::bounded(1);
             let worker = std::mem::replace(&mut endpoint.handles[0].cmd_tx, hold);
-            let (accepted, returned) = crossbeam::channel::bounded(1);
+            let (accepted, returned) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 endpoint.encode(batch).unwrap();
                 let _ = accepted.send(endpoint);
             });
-            let mut endpoint = returned
-                .recv_timeout(std::time::Duration::from_secs(20))
-                .expect("encode did not return with the command in the queue");
+            let mut endpoint = recv("the return of encode with a full queue", &returned);
             handler
                 .command(json!({"set_extra_columns": {"extra_column3": 20}}))
                 .unwrap();
@@ -4386,7 +4393,6 @@ pub mod tests {
             engine: &dyn crate::test::pipeline::PipelineTestEngine,
         ) {
             use crate::integrated::postgres::test::pg::test_circuit;
-            use feldera_adapterlib::test::wait;
             use feldera_types::adapter_stats::ConnectorHealthStatus;
             use std::time::Duration;
 
@@ -4432,31 +4438,22 @@ pub mod tests {
             )
             .unwrap();
 
-            let (tx, finished) = crossbeam::channel::bounded(1);
-            let thread = std::thread::spawn(move || {
-                encode_batch(&mut endpoint, &batch);
-                tx.send(()).unwrap();
+            let writer = std::thread::spawn(move || encode_batch(&mut endpoint, &batch));
+            let reported = wait("the health status that names the statement", || {
+                let outputs = controller.status().output_status();
+                let health = outputs[&id].health.lock().unwrap();
+                health.as_ref().is_some_and(|h| {
+                    matches!(h.status, ConnectorHealthStatus::Unhealthy)
+                        && h.description.as_deref().is_some_and(|text| {
+                            text.contains("worker-thread-0")
+                                && text.contains("PostgreSQL to answer (insert), with no error")
+                        })
+                })
             });
-            let reported = wait(
-                || {
-                    let outputs = controller.status().output_status();
-                    let health = outputs[&id].health.lock().unwrap();
-                    health.as_ref().is_some_and(|h| {
-                        matches!(h.status, ConnectorHealthStatus::Unhealthy)
-                            && h.description.as_deref().is_some_and(|text| {
-                                text.contains("worker-thread-0")
-                                    && text.contains("PostgreSQL to answer (insert), with no error")
-                            })
-                    })
-                },
-                10_000,
-            );
             lock.rollback().unwrap();
             reported.expect("the blocked INSERT did not report its wait");
-            finished
-                .recv_timeout(Duration::from_secs(10))
-                .expect("the batch did not finish");
-            thread.join().unwrap();
+            wait("the batch to finish", || writer.is_finished()).unwrap();
+            writer.join().unwrap();
             let outputs = controller.status().output_status();
             let status = &outputs[&id];
             assert!(
@@ -4520,27 +4517,24 @@ pub mod tests {
             .unwrap();
 
             let writer = std::thread::spawn(move || encode_batch(&mut endpoint, &batch));
-            // The limit is shorter than the default `lock_timeout` of 30 s, so only the
-            // configured value can end the wait in time.
-            let retried = wait(
-                || {
-                    let outputs = controller.status().output_status();
-                    let health = outputs[&id].health.lock().unwrap();
-                    health
-                        .as_ref()
-                        .and_then(|health| health.description.as_deref())
-                        .is_some_and(|text| {
-                            text.contains("tries again")
-                                && text.contains("canceling statement due to lock timeout")
-                        })
-                },
-                10_000,
-            );
+            // `transaction_settings_follow_the_configuration` checks that the server gets the
+            // configured value and not the default.
+            let retried = wait("the lock timeout to end the wait for the lock", || {
+                let outputs = controller.status().output_status();
+                let health = outputs[&id].health.lock().unwrap();
+                health
+                    .as_ref()
+                    .and_then(|health| health.description.as_deref())
+                    .is_some_and(|text| {
+                        text.contains("tries again")
+                            && text.contains("canceling statement due to lock timeout")
+                    })
+            });
             // Release the lock and wait for the writer before a check can fail, so that the
             // writer cannot write into the table of the next test.
             lock.rollback().unwrap();
             writer.join().unwrap();
-            retried.expect("the configured `lock_timeout` did not end the wait for the lock");
+            retried.unwrap();
 
             let status = controller.status().output_status()[&id].to_api_type(true);
             controller.stop().unwrap();
@@ -4592,47 +4586,40 @@ pub mod tests {
             // yet, so no idle timer runs. Read the session now, so that nothing below
             // depends on how long the test thread runs.
             let mut dead_pid = None;
-            wait(
-                || {
-                    dead_pid = client
-                        .query_opt(
-                            "SELECT pid FROM pg_stat_activity WHERE application_name = 'dead_writer'",
-                            &[],
-                        )
-                        .unwrap()
-                        .map(|row| row.get::<_, i32>(0));
-                    dead_pid.is_some()
-                },
-                10_000,
-            )
-            .expect("the first writer did not connect");
+            wait("the first writer to connect", || {
+                dead_pid = client
+                    .query_opt(
+                        "SELECT pid FROM pg_stat_activity WHERE application_name = 'dead_writer'",
+                        &[],
+                    )
+                    .unwrap()
+                    .map(|row| row.get::<_, i32>(0));
+                dead_pid.is_some()
+            })
+            .unwrap();
             let dead_pid = dead_pid.unwrap();
 
             dead.consumer().batch_start(0, OutputBatchType::Delta);
             dead.encode(build_insert_batch(engine, &records)).unwrap();
             // The last buffer is flushed only at the end of the batch, so the counter
             // stops one record short of the batch.
-            wait(
-                || records_written(&dead) >= records.len() as u64 - 1,
-                10_000,
-            )
-            .expect("the first writer did not flush its rows");
+            wait("the first writer to flush its rows", || {
+                records_written(&dead) >= records.len() as u64 - 1
+            })
+            .unwrap();
 
             // The server ends the session after the idle limit and rolls back its rows.
-            wait(
-                || {
-                    let sessions: i64 = client
-                        .query_one(
-                            "SELECT count(*) FROM pg_stat_activity WHERE pid = $1",
-                            &[&dead_pid],
-                        )
-                        .unwrap()
-                        .get(0);
-                    sessions == 0
-                },
-                30_000,
-            )
-            .expect("the server did not end the dead session after its idle limit");
+            wait("the server to end the idle session", || {
+                let sessions: i64 = client
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity WHERE pid = $1",
+                        &[&dead_pid],
+                    )
+                    .unwrap()
+                    .get(0);
+                sessions == 0
+            })
+            .unwrap();
             assert!(
                 query_all(&mut client).is_empty(),
                 "the dead session's rows must be rolled back"
@@ -4640,12 +4627,12 @@ pub mod tests {
 
             // The restarted writer sends the same keys, with the default settings.
             let writer = std::thread::spawn(move || encode_batch(&mut restarted, &batch));
-            if wait(|| writer.is_finished(), 30_000).is_err() {
+            if let Err(timeout) = wait("the restarted writer to commit", || writer.is_finished()) {
                 // Release anything that still blocks the writer, and wait for it, so that
                 // it cannot write into the table of the next test.
                 drop(dead);
                 let _ = writer.join();
-                panic!("the restarted writer did not commit");
+                panic!("{timeout}");
             }
             writer.join().unwrap();
 
@@ -4664,7 +4651,6 @@ pub mod tests {
         #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
         pub fn workers_commit_with_a_shared_row_lock(engine: &dyn ConnectorTestEngine) {
             let mut client = pg_client();
-            client.batch_execute("SET lock_timeout = '5s'").unwrap();
             setup_table(&mut client);
             client
                 .batch_execute(&format!(
@@ -4673,7 +4659,7 @@ pub mod tests {
                      CREATE TABLE test_pg_insert_count (n int NOT NULL);
                      INSERT INTO test_pg_insert_count VALUES (0);
                      CREATE FUNCTION test_pg_count_insert() RETURNS trigger
-                       LANGUAGE plpgsql SET lock_timeout = '30s' AS $$
+                       LANGUAGE plpgsql AS $$
                        BEGIN
                          UPDATE test_pg_insert_count SET n = n + 1;
                          RETURN NEW;
@@ -4686,13 +4672,13 @@ pub mod tests {
             let records = make_records(20);
             let batch = build_insert_batch(engine, &records);
             let mut endpoint = make_endpoint_flush_every(2, 1);
-            let (done_tx, done) = crossbeam::channel::bounded(1);
-            std::thread::spawn(move || {
-                encode_batch(&mut endpoint, &batch);
-                let _ = done_tx.send(());
-            });
-            done.recv_timeout(std::time::Duration::from_secs(20))
-                .expect("the batch did not finish while both workers updated the counter");
+            let writer = std::thread::spawn(move || encode_batch(&mut endpoint, &batch));
+            wait(
+                "the batch to finish while both workers updated the counter",
+                || writer.is_finished(),
+            )
+            .unwrap();
+            writer.join().unwrap();
             client
                 .batch_execute("DROP FUNCTION test_pg_count_insert() CASCADE")
                 .unwrap();
@@ -4759,8 +4745,10 @@ pub mod tests {
 
             endpoint.consumer().batch_start(0, OutputBatchType::Delta);
             endpoint.encode(batch.clone()).unwrap();
-            wait(|| records_written(&endpoint) >= 40, 20_000)
-                .expect("the worker did not flush 40 records before commit");
+            wait("the worker to flush 40 records before commit", || {
+                records_written(&endpoint) >= 40
+            })
+            .unwrap();
 
             endpoint.consumer().batch_end();
             assert_eq!(records_written(&endpoint), 0);
@@ -4773,7 +4761,6 @@ pub mod tests {
             engine: &dyn ConnectorTestEngine,
         ) {
             use super::super::{JsonFlavor, PendingBatch, RecordFormat, WorkerCommand};
-            use feldera_adapterlib::test::wait;
 
             let mut client = pg_client();
             setup_table(&mut client);
@@ -4804,27 +4791,17 @@ pub mod tests {
                 handle.cmd_tx.send(command).unwrap();
             }
 
-            let mut waiters = Vec::new();
-            wait(
-                || {
-                    waiters = lock.query(SELECT_BLOCKED_PIDS, &[]).unwrap();
-                    waiters.len() == 2
-                },
-                60_000,
-            )
-            .expect("both writers must reach their locked keys");
+            let writers = wait_for_blocked_writers(&mut lock, 2);
             assert_eq!(records_written(&endpoint), 2);
-            let pid: i32 = waiters[0].get(0);
-            let terminated: bool = lock
-                .query_one("SELECT pg_terminate_backend($1, 5000)", &[&pid])
-                .unwrap()
-                .get(0);
-            assert!(terminated);
+            terminate_backend(&mut lock, writers[0]);
 
             // No worker got the end of the batch, and the other writer still
             // waits for its lock.
-            wait(|| records_written(&endpoint) == 1, 60_000)
-                .expect("the rows of the lost transaction stayed in the live count");
+            wait(
+                "the rows of the lost transaction to leave the live count",
+                || records_written(&endpoint) == 1,
+            )
+            .unwrap();
             lock.rollback().unwrap();
         }
 
@@ -4833,13 +4810,7 @@ pub mod tests {
         pub fn progress_counter_discards_rejected_attempt_before_batch_end(
             engine: &dyn ConnectorTestEngine,
         ) {
-            use feldera_adapterlib::test::wait;
-            use std::time::Duration;
-
             let mut client = pg_client();
-            client
-                .batch_execute("SET statement_timeout = '10s'")
-                .unwrap();
             setup_table(&mut client);
             // Each new row flushes the previous row. Row 2 flushes row 1 and triggers the check.
             let batch = build_insert_batch(engine, &make_records(3));
@@ -4849,40 +4820,31 @@ pub mod tests {
                 ))
                 .unwrap();
 
-            let (sender, receiver) = crossbeam::channel::bounded(1);
-            std::thread::spawn(move || {
-                let mut observer = pg_client();
-                let mut endpoint = make_endpoint_flush_every(1, 1);
-                endpoint.consumer().batch_start(0, OutputBatchType::Delta);
-                endpoint.encode(batch).unwrap();
-                // Row 0 is in the count when the session of the writer shows
-                // that PostgreSQL rejected row 1.
-                let aborted = format!(
-                    "SELECT count(*) FROM pg_stat_activity \
-                     WHERE state = 'idle in transaction (aborted)' \
-                     AND datname = current_database() \
-                     AND pid <> pg_backend_pid() AND query LIKE '%{TEST_TABLE}%'"
-                );
-                let rejected = wait(
-                    || observer.query_one(&aborted, &[]).unwrap().get::<_, i64>(0) == 1,
-                    30_000,
-                )
-                .is_ok();
-                let discarded = wait(|| records_written(&endpoint) == 0, 10_000).is_ok();
-                let result = endpoint.finish_batch();
-                drop(endpoint);
-                let _ = sender.send((rejected, discarded, result));
-            });
+            let mut endpoint = make_endpoint_flush_every(1, 1);
+            endpoint.consumer().batch_start(0, OutputBatchType::Delta);
+            endpoint.encode(batch).unwrap();
+            // Row 0 is in the count when the session of the writer shows
+            // that PostgreSQL rejected row 1.
+            let aborted = format!(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE state = 'idle in transaction (aborted)' \
+                 AND datname = current_database() \
+                 AND pid <> pg_backend_pid() AND query LIKE '%{TEST_TABLE}%'"
+            );
+            wait("PostgreSQL to reject row 1", || {
+                query_count(&mut client, &aborted) == 1
+            })
+            .unwrap();
+            wait("the rejected rows to leave the live count", || {
+                records_written(&endpoint) == 0
+            })
+            .unwrap();
 
-            let reply = receiver.recv_timeout(Duration::from_secs(60));
-            client
-                .batch_execute(&format!(
-                    r#"ALTER TABLE "{TEST_TABLE}" DROP CONSTRAINT reject_id_one"#
-                ))
-                .unwrap();
-            let (rejected, discarded, result) = reply.expect("the writer did not finish the batch");
-            assert!(rejected, "PostgreSQL did not reject row 1");
-            assert!(discarded, "the rejected rows stayed in the live count");
+            let (done, finished) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(endpoint.finish_batch());
+            });
+            let result = recv("the end of the rejected batch", &finished);
             let error = result.expect_err("the batch must fail after PostgreSQL rejects row 1");
             assert!(error.to_string().contains("PostgreSQL rejected"), "{error}");
         }
@@ -4943,8 +4905,10 @@ pub mod tests {
             endpoint.encode(batch.clone()).unwrap();
 
             // Each worker can keep at most five of the 100 records in its buffer.
-            wait(|| records_written(&endpoint) >= 80, 20_000)
-                .expect("the workers did not flush 80 records before commit");
+            wait("the workers to flush 80 records before commit", || {
+                records_written(&endpoint) >= 80
+            })
+            .unwrap();
             let mid = records_written(&endpoint);
             assert!(mid <= 100, "counter exceeds total records: {mid}");
 
@@ -4959,6 +4923,7 @@ pub mod tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod record_tests {
     use super::*;
 
@@ -5056,10 +5021,13 @@ mod record_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod health_tests {
-    use super::*;
-    use crossbeam::channel::{Receiver, Sender, bounded, unbounded};
+    use super::{tests::any_instant, *};
+    use crossbeam::channel::{Receiver, Select, Sender, bounded, unbounded};
+    use feldera_adapterlib::test::{recv, wait};
     use feldera_types::adapter_stats::ConnectorHealthStatus;
+    use std::sync::{atomic::AtomicBool, mpsc};
 
     /// A health state for two workers that sends each published description
     /// to the returned channel.
@@ -5082,7 +5050,7 @@ mod health_tests {
     fn slow_call_clears_when_it_returns() {
         let (state, events) = recorder();
         let mut health = state.lock();
-        let start = Instant::now();
+        let start = any_instant();
         health.slow_after = SLOW_CALL_REPORT_AFTER;
         health.calls[1] = Some(("COMMIT", start));
         health.evaluate(start + Duration::from_secs(29));
@@ -5109,7 +5077,7 @@ mod health_tests {
     fn latest_failure_wins_until_batch_end() {
         let (state, events) = recorder();
         let mut health = state.lock();
-        let start = Instant::now();
+        let start = any_instant();
         health.calls[0] = Some(("insert", start));
         health.evaluate(start + Duration::from_secs(1));
         assert!(events.try_recv().unwrap().unwrap().contains("insert"));
@@ -5155,7 +5123,7 @@ mod health_tests {
             shutdown_token,
             handles: vec![handle],
             health,
-            txn_start: Instant::now(),
+            txn_start: any_instant(),
             num_bytes: 0,
             num_rows: 0,
             records_written: Default::default(),
@@ -5163,16 +5131,24 @@ mod health_tests {
     }
 
     /// Drops an endpoint whose worker thread does not end until the test
-    /// releases it. The second channel tells when the drop returned.
+    /// releases it. When the drop returned, the second channel tells whether
+    /// the worker had ended.
     fn drop_with_a_blocked_worker(
         shutdown_token: Option<CancellationToken>,
-    ) -> (Sender<()>, Receiver<()>) {
+    ) -> (Sender<()>, mpsc::Receiver<bool>) {
         let (release, blocked) = bounded::<()>(0);
         let (cmd_tx, commands) = bounded(1);
         cmd_tx.try_send(WorkerCommand::BatchEnd).unwrap();
+        let worker_ended = Arc::new(AtomicBool::new(false));
+        let ended = worker_ended.clone();
         let thread = std::thread::spawn(move || {
             let _ = blocked.recv();
             drop(commands);
+            // Let a drop that does not wait for this thread return first.
+            for _ in 0..1000 {
+                std::thread::yield_now();
+            }
+            ended.store(true, Ordering::Release);
         });
         let handle = WorkerHandle {
             cmd_tx,
@@ -5180,10 +5156,10 @@ mod health_tests {
             thread: Some(thread),
         };
         let endpoint = test_endpoint(handle, recorder().0, shutdown_token);
-        let (done, dropped) = bounded(0);
+        let (done, dropped) = mpsc::channel();
         std::thread::spawn(move || {
             drop(endpoint);
-            let _ = done.send(());
+            let _ = done.send(worker_ended.load(Ordering::Acquire));
         });
         (release, dropped)
     }
@@ -5193,9 +5169,7 @@ mod health_tests {
     #[test]
     fn drop_returns_with_a_blocked_worker() {
         let (release, dropped) = drop_with_a_blocked_worker(Some(CancellationToken::new()));
-        dropped
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the endpoint did not drop within 5 seconds");
+        assert!(!recv("the drop of the endpoint", &dropped));
         drop(release);
     }
 
@@ -5204,14 +5178,18 @@ mod health_tests {
     #[test]
     fn drop_without_a_controller_joins_the_worker() {
         let (release, dropped) = drop_with_a_blocked_worker(None);
-        assert_eq!(
-            dropped.recv_timeout(2 * WORKER_SHUTDOWN_TIMEOUT),
-            Err(RecvTimeoutError::Timeout)
-        );
         drop(release);
-        dropped
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the endpoint did not drop after the worker finished");
+        assert!(
+            recv("the drop of the endpoint", &dropped),
+            "the drop returned before the worker ended"
+        );
+    }
+
+    /// Returns the next message of `receiver`, which `what` names.
+    #[track_caller]
+    fn next<T>(what: &str, receiver: &Receiver<T>) -> T {
+        wait(what, || !receiver.is_empty()).unwrap();
+        receiver.recv().unwrap()
     }
 
     /// A stop ends the wait for a worker that does not reply, and a later
@@ -5232,24 +5210,20 @@ mod health_tests {
         };
         let token = CancellationToken::new();
         let mut endpoint = test_endpoint(handle, state, Some(token.clone()));
-        let (done, returned) = bounded(1);
+        let (done, returned) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
             let _ = done.send(endpoint.finish_batch());
             endpoint
         });
-        let timeout = Duration::from_secs(5);
         assert!(matches!(
-            commands.recv_timeout(timeout),
-            Ok(WorkerCommand::BatchEnd)
+            next("the end of the batch", &commands),
+            WorkerCommand::BatchEnd
         ));
         let _call = worker.call("insert");
         // The slow call report shows that the endpoint has waited for the reply.
-        events.recv_timeout(timeout).expect("no slow call report");
+        next("the slow call report", &events);
         token.cancel();
-        returned
-            .recv_timeout(timeout)
-            .expect("the wait did not end")
-            .unwrap_err();
+        recv("the end of the wait", &returned).unwrap_err();
 
         result_tx.send(Ok((1, 1))).unwrap();
         let endpoint = waiter.join().unwrap();
@@ -5264,8 +5238,7 @@ mod health_tests {
     /// A stop ends a send to a worker that takes no commands.
     #[test]
     fn wait_for_a_full_command_channel_ends_on_shutdown() {
-        let (cmd_tx, commands) = bounded(1);
-        cmd_tx.try_send(WorkerCommand::BatchEnd).unwrap();
+        let (cmd_tx, commands) = bounded(0);
         let handle = WorkerHandle {
             cmd_tx,
             result_rx: bounded(1).1,
@@ -5273,19 +5246,19 @@ mod health_tests {
         };
         let token = CancellationToken::new();
         let mut endpoint = test_endpoint(handle, recorder().0, Some(token.clone()));
-        let (done, returned) = bounded(1);
+        let (done, returned) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = done.send(endpoint.finish_batch());
         });
-        assert!(matches!(
-            returned.recv_timeout(2 * SHUTDOWN_POLL_INTERVAL),
-            Err(RecvTimeoutError::Timeout)
-        ));
+        // The channel has no buffer, so it is ready for the worker while a send waits.
+        let mut taken = Select::new();
+        taken.recv(&commands);
+        wait("the endpoint to send the command", || {
+            taken.try_ready().is_ok()
+        })
+        .unwrap();
         token.cancel();
-        returned
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the send did not end")
-            .unwrap_err();
+        recv("the end of the send", &returned).unwrap_err();
         drop(commands);
     }
 
@@ -5308,13 +5281,11 @@ mod health_tests {
         let mut endpoint = test_endpoint(handle, state, None);
         let thread = std::thread::spawn(move || {
             assert!(matches!(
-                commands.recv_timeout(Duration::from_secs(5)),
-                Ok(WorkerCommand::BatchEnd)
+                next("the end of the batch", &commands),
+                WorkerCommand::BatchEnd
             ));
             let call = worker.call("COMMIT");
-            let slow = events
-                .recv_timeout(Duration::from_secs(5))
-                .expect("no slow call report");
+            let slow = next("the slow call report", &events);
             assert!(slow.unwrap().contains("PostgreSQL to answer (COMMIT)"));
             drop(call);
             assert!(events.try_recv().unwrap().is_none());
@@ -5327,6 +5298,7 @@ mod health_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod library_error_tests {
     use super::{
         Arc, ConnectionPhase, EndpointHealth, Mutex, SLOW_CALL_REPORT_AFTER, WorkerHealth,

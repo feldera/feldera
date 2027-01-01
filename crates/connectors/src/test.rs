@@ -32,9 +32,11 @@ pub mod avro;
 #[cfg(feature = "with-deltalake")]
 pub mod delta;
 mod harness;
+pub(crate) mod held_backfill;
 #[cfg(feature = "with-kafka")]
 pub mod kafka;
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub(crate) mod log_capture;
 pub mod pipeline;
 pub mod postgres;

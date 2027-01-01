@@ -536,6 +536,7 @@ fn i128_mul_pow10_round_even_dropped(value: i128, exponent: i32, dropped: Droppe
 fn _invalid_constant_test() {}
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::{DynamicDecimal, Fixed, ParseDecimalError};
     use std::fmt::Write;

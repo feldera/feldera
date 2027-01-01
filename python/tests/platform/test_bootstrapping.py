@@ -9,6 +9,7 @@ from feldera.rest.errors import TableReloadNotAllowedError
 from feldera.pipeline_builder import PipelineBuilder
 from feldera.runtime_config import RuntimeConfig
 from tests import TEST_CLIENT, enterprise_only
+from tests.utils import settled_status
 from .helper import (
     gen_pipeline_name,
     wait_for_condition,
@@ -42,15 +43,11 @@ def wait_for_output_progress(
             (pipeline.stats().global_metrics.total_processed_records or 0)
             >= min_processed_records
         ),
-        timeout_s=120.0,
-        poll_interval_s=1.0,
     )
     initiated_steps = pipeline.stats().global_metrics.total_initiated_steps or 0
     wait_for_condition(
         f"output connector processes {initiated_steps} steps",
         lambda: (output_metrics().total_processed_steps or 0) >= initiated_steps,
-        timeout_s=120.0,
-        poll_interval_s=1.0,
     )
     assert (output_metrics().transmitted_records or 0) == expected_transmitted_records
 
@@ -112,14 +109,14 @@ CREATE MATERIALIZED VIEW v1 AS SELECT COUNT(*) AS c FROM t1;
         print(f"Expected exception caught: {e}")
         # Reject triggers async stopping.
         # This only guarantees deployment_status is Stopped
-        pipeline.wait_for_status(PipelineStatus.STOPPED, timeout=30)
+        pipeline.wait_for_status(PipelineStatus.STOPPED)
         pass
 
     print(
         "Starting pipeline with bootstrap_policy='allow' and dismissing deployment error from previous reject start"
     )
     pipeline.start(bootstrap_policy=BootstrapPolicy.ALLOW, dismiss_error=True)
-    assert pipeline.status() == PipelineStatus.RUNNING
+    assert settled_status(pipeline) == PipelineStatus.RUNNING
 
     pipeline.execute("INSERT INTO t1 VALUES (4), (5), (6);", wait=True)
 
@@ -130,12 +127,12 @@ CREATE MATERIALIZED VIEW v1 AS SELECT COUNT(*) AS c FROM t1;
     assert result == [{"c": 6}]
 
     pipeline.stop(force=True)
-    pipeline.wait_for_status(PipelineStatus.STOPPED, timeout=30)
+    pipeline.wait_for_status(PipelineStatus.STOPPED)
 
     # Since we didn't make a checkpoint during the previous run, the pipeline should be in the AWAITINGAPPROVAL state.
     print("Starting pipeline with bootstrap_policy='await_approval'")
     pipeline.start(bootstrap_policy=BootstrapPolicy.AWAIT_APPROVAL)
-    assert pipeline.status() == PipelineStatus.AWAITINGAPPROVAL
+    assert settled_status(pipeline) == PipelineStatus.AWAITINGAPPROVAL
 
     diff = pipeline.deployment_runtime_status_details()["approval_diff"]
     print(f"Pipeline diff: {diff}")
@@ -153,8 +150,8 @@ CREATE MATERIALIZED VIEW v1 AS SELECT COUNT(*) AS c FROM t1;
 
     pipeline.approve()
 
-    # Wait for the pipeline to reach RUNNING status (up to 300 seconds)
-    pipeline.wait_for_status(PipelineStatus.RUNNING, timeout=300)
+    # Wait for the pipeline to reach RUNNING status
+    pipeline.wait_for_status(PipelineStatus.RUNNING)
     pipeline.execute("INSERT INTO t1 VALUES (4), (5), (6);", wait=True)
 
     result = list(pipeline.query("SELECT * FROM v1;"))
@@ -182,7 +179,7 @@ CREATE MATERIALIZED VIEW v3 AS SELECT MAX(y) AS m FROM t2;
     pipeline.modify(sql=sql_with_new_table)
 
     pipeline.start(bootstrap_policy=BootstrapPolicy.AWAIT_APPROVAL)
-    assert pipeline.status() == PipelineStatus.AWAITINGAPPROVAL
+    assert settled_status(pipeline) == PipelineStatus.AWAITINGAPPROVAL
     diff = pipeline.deployment_runtime_status_details()["approval_diff"]
     print(f"Pipeline diff: {diff}")
     assert diff["program_diff"] == {
@@ -199,8 +196,8 @@ CREATE MATERIALIZED VIEW v3 AS SELECT MAX(y) AS m FROM t2;
 
     pipeline.approve()
 
-    # Wait for the pipeline to reach RUNNING status (up to 300 seconds)
-    pipeline.wait_for_status(PipelineStatus.RUNNING, timeout=300)
+    # Wait for the pipeline to reach RUNNING status
+    pipeline.wait_for_status(PipelineStatus.RUNNING)
     pipeline.execute("INSERT INTO t2 VALUES (10), (20), (30);", wait=True)
 
     result = list(pipeline.query("SELECT * FROM v3;"))
@@ -228,7 +225,7 @@ CREATE MATERIALIZED VIEW v3 AS SELECT MAX(y) AS m FROM t2;
     pipeline.modify(sql=sql_with_new_table)
 
     pipeline.start(bootstrap_policy=BootstrapPolicy.AWAIT_APPROVAL)
-    assert pipeline.status() == PipelineStatus.AWAITINGAPPROVAL
+    assert settled_status(pipeline) == PipelineStatus.AWAITINGAPPROVAL
     diff = pipeline.deployment_runtime_status_details()["approval_diff"]
     print(f"Pipeline diff: {diff}")
     assert diff["program_diff"] == {
@@ -245,8 +242,8 @@ CREATE MATERIALIZED VIEW v3 AS SELECT MAX(y) AS m FROM t2;
 
     pipeline.approve()
 
-    # Wait for the pipeline to reach RUNNING status (up to 300 seconds)
-    pipeline.wait_for_status(PipelineStatus.RUNNING, timeout=300)
+    # Wait for the pipeline to reach RUNNING status
+    pipeline.wait_for_status(PipelineStatus.RUNNING)
     result = list(pipeline.query("SELECT * FROM v3;"))
     assert result == [{"m": None}]
 
@@ -279,7 +276,7 @@ CREATE MATERIALIZED VIEW v3 AS SELECT MAX(y) AS m FROM t2;
     pipeline.modify(sql=sql_with_new_table)
 
     pipeline.start(bootstrap_policy=BootstrapPolicy.AWAIT_APPROVAL)
-    assert pipeline.status() == PipelineStatus.AWAITINGAPPROVAL
+    assert settled_status(pipeline) == PipelineStatus.AWAITINGAPPROVAL
     diff = pipeline.deployment_runtime_status_details()["approval_diff"]
     print(f"Pipeline diff: {diff}")
     assert diff["program_diff"] == {
@@ -296,8 +293,8 @@ CREATE MATERIALIZED VIEW v3 AS SELECT MAX(y) AS m FROM t2;
 
     pipeline.approve()
 
-    # Wait for the pipeline to reach RUNNING status (up to 300 seconds)
-    pipeline.wait_for_status(PipelineStatus.RUNNING, timeout=300)
+    # Wait for the pipeline to reach RUNNING status
+    pipeline.wait_for_status(PipelineStatus.RUNNING)
     pipeline.execute("INSERT INTO t2 (y) VALUES (70), (80), (90);", wait=True)
 
     # The table hasn't changed, so the previous 3 rows should still be there.
@@ -318,7 +315,7 @@ CREATE MATERIALIZED VIEW v3 AS SELECT MAX(y) AS m FROM t2;
     pipeline.modify(sql=sql_with_new_table)
 
     pipeline.start(bootstrap_policy=BootstrapPolicy.AWAIT_APPROVAL)
-    assert pipeline.status() == PipelineStatus.AWAITINGAPPROVAL
+    assert settled_status(pipeline) == PipelineStatus.AWAITINGAPPROVAL
     diff = pipeline.deployment_runtime_status_details()["approval_diff"]
     print(f"Pipeline diff: {diff}")
     assert diff["program_diff"] == {
@@ -335,8 +332,8 @@ CREATE MATERIALIZED VIEW v3 AS SELECT MAX(y) AS m FROM t2;
 
     pipeline.approve()
 
-    # Wait for the pipeline to reach RUNNING status (up to 300 seconds)
-    pipeline.wait_for_status(PipelineStatus.RUNNING, timeout=300)
+    # Wait for the pipeline to reach RUNNING status
+    pipeline.wait_for_status(PipelineStatus.RUNNING)
 
     result = list(pipeline.query("SELECT count(*) as c FROM t1;"))
     assert result == [{"c": 6}]
@@ -404,7 +401,6 @@ AS SELECT {view_expr} AS x FROM t1;
     pipeline.start(
         bootstrap_policy=BootstrapPolicy.ALLOW,
         silent_bootstrap=True,
-        timeout_s=300,
     )
     # Modified connector keeps its transmitted record count and doesn't send any new records
     # in silent mode.
@@ -431,7 +427,6 @@ AS SELECT {view_expr} AS x FROM t1;
     pipeline.start(
         bootstrap_policy=BootstrapPolicy.ALLOW,
         silent_bootstrap=True,
-        timeout_s=300,
     )
     # Modified connector keeps its transmitted record count and doesn't send any new records
     wait_for_output_progress(
@@ -457,7 +452,6 @@ AS SELECT {view_expr} AS x FROM t1;
     pipeline.start(
         bootstrap_policy=BootstrapPolicy.ALLOW,
         silent_bootstrap=False,
-        timeout_s=300,
     )
 
     # Non-silent bootstrap should send all accumulated records again.
@@ -551,7 +545,6 @@ AS SELECT {view_expr} AS x FROM t1;
     pipeline.start(
         bootstrap_policy=BootstrapPolicy.ALLOW,
         concurrent_bootstrap=True,
-        timeout_s=300,
     )
     # At cutover the modified view re-emits its full contents (all backfilled
     # rows), unlike silent bootstrap which suppresses them.
@@ -588,7 +581,6 @@ AS SELECT {view_expr} AS x FROM t1;
     pipeline.start(
         bootstrap_policy=BootstrapPolicy.ALLOW,
         concurrent_bootstrap=True,
-        timeout_s=300,
     )
     expected_transmitted_records += backfilled_records
     wait_for_output_progress(
@@ -781,7 +773,7 @@ CREATE MATERIALIZED VIEW v1 AS SELECT COUNT(*) AS c FROM t1;
     ).create_or_replace()
 
     pipeline.start()
-    assert pipeline.status() == PipelineStatus.RUNNING
+    assert settled_status(pipeline) == PipelineStatus.RUNNING
 
     pipeline.execute("INSERT INTO t1 VALUES (1), (2), (3);", wait=True)
     result = list(pipeline.query("SELECT * FROM v1;"))
@@ -816,7 +808,7 @@ CREATE MATERIALIZED VIEW v1 AS SELECT COUNT(*) AS c FROM t1;
     )
 
     pipeline.start(bootstrap_policy=BootstrapPolicy.AWAIT_APPROVAL)
-    assert pipeline.status() == PipelineStatus.AWAITINGAPPROVAL
+    assert settled_status(pipeline) == PipelineStatus.AWAITINGAPPROVAL
 
     diff = pipeline.deployment_runtime_status_details()["approval_diff"]
     print(f"Pipeline diff: {diff}")
@@ -840,9 +832,9 @@ CREATE MATERIALIZED VIEW v1 AS SELECT COUNT(*) AS c FROM t1;
 
     pipeline.approve()
 
-    pipeline.wait_for_status(PipelineStatus.RUNNING, timeout=300)
+    pipeline.wait_for_status(PipelineStatus.RUNNING)
 
-    pipeline.wait_for_completion(timeout_s=300)
+    pipeline.wait_for_completion()
     result = list(pipeline.query("SELECT * FROM v1;"))
     assert result == [{"c": 23}]
 
@@ -865,7 +857,7 @@ CREATE MATERIALIZED VIEW v1 AS SELECT COUNT(*) AS c FROM t1;
     )
 
     pipeline.start(bootstrap_policy=BootstrapPolicy.AWAIT_APPROVAL)
-    assert pipeline.status() == PipelineStatus.AWAITINGAPPROVAL
+    assert settled_status(pipeline) == PipelineStatus.AWAITINGAPPROVAL
 
     diff = pipeline.deployment_runtime_status_details()["approval_diff"]
     print(f"Pipeline diff: {diff}")
@@ -889,8 +881,8 @@ CREATE MATERIALIZED VIEW v1 AS SELECT COUNT(*) AS c FROM t1;
 
     pipeline.approve()
 
-    pipeline.wait_for_status(PipelineStatus.RUNNING, timeout=300)
-    pipeline.wait_for_completion(timeout_s=300)
+    pipeline.wait_for_status(PipelineStatus.RUNNING)
+    pipeline.wait_for_completion()
     result = list(pipeline.query("SELECT * FROM v1;"))
     assert result == [{"c": 23}]
 
@@ -941,9 +933,9 @@ CREATE MATERIALIZED VIEW v1 AS SELECT COUNT(*) AS c FROM t1;
     ).create_or_replace()
 
     pipeline.start()
-    assert pipeline.status() == PipelineStatus.RUNNING
+    assert settled_status(pipeline) == PipelineStatus.RUNNING
 
-    pipeline.wait_for_completion(timeout_s=300)
+    pipeline.wait_for_completion()
     result = list(pipeline.query("SELECT * FROM v1;"))
     assert result == [{"c": 10}]
 
@@ -952,8 +944,8 @@ CREATE MATERIALIZED VIEW v1 AS SELECT COUNT(*) AS c FROM t1;
 
     pipeline.modify(sql=gen_sql(200))
     wait_until_compiled(pipeline)
-    pipeline.start(bootstrap_policy=BootstrapPolicy.REJECT, timeout_s=300)
-    assert pipeline.status() == PipelineStatus.RUNNING
+    pipeline.start(bootstrap_policy=BootstrapPolicy.REJECT)
+    assert settled_status(pipeline) == PipelineStatus.RUNNING
 
     result = list(pipeline.query("SELECT * FROM v1;"))
     assert result == [{"c": 10}]
@@ -1000,13 +992,13 @@ CREATE MATERIALIZED VIEW v2 AS SELECT COUNT(*) AS c FROM t2;
     with pytest.raises(TableReloadNotAllowedError) as e:
         pipeline.start(bootstrap_policy=BootstrapPolicy.ALLOW, reloadable_tables=["t1"])
     assert e.value.blocked_tables == ["t2"]
-    assert pipeline.status() == PipelineStatus.AWAITINGAPPROVAL
+    assert settled_status(pipeline) == PipelineStatus.AWAITINGAPPROVAL
 
     # Reject. A force stop makes no checkpoint, so the next start sees the same diff.
     pipeline.stop(force=True)
 
     pipeline.start(bootstrap_policy=BootstrapPolicy.ALLOW, reloadable_tables=["t2"])
-    assert pipeline.status() == PipelineStatus.RUNNING
+    assert settled_status(pipeline) == PipelineStatus.RUNNING
 
     # t2 was reloaded: bootstrapping truncated it. t1 kept its state.
     assert list(pipeline.query("SELECT * FROM v1;")) == [{"c": 3}]
@@ -1074,7 +1066,7 @@ def test_bootstrap_reloadable_tables_names(pipeline_name):
     assert e.value.approval_diff["program_diff"]["modified_tables"] == sorted(
         diff_name for _, diff_name, _ in tables
     )
-    assert pipeline.status() == PipelineStatus.AWAITINGAPPROVAL
+    assert settled_status(pipeline) == PipelineStatus.AWAITINGAPPROVAL
 
     # Names as written in SQL do not match, except where they equal the diff name.
     # restart() force-stops without a checkpoint, so the same diff comes back.
@@ -1084,14 +1076,14 @@ def test_bootstrap_reloadable_tables_names(pipeline_name):
             reloadable_tables=[sql_name for sql_name, _, _ in tables],
         )
     assert e.value.blocked_tables == ["MixedCase", 'esc"aped', "upper_t"]
-    assert pipeline.status() == PipelineStatus.AWAITINGAPPROVAL
+    assert settled_status(pipeline) == PipelineStatus.AWAITINGAPPROVAL
 
     # The names in blocked_tables can be passed back.
     pipeline.restart(
         bootstrap_policy=BootstrapPolicy.ALLOW,
         reloadable_tables=["lower_t", *e.value.blocked_tables],
     )
-    assert pipeline.status() == PipelineStatus.RUNNING
+    assert settled_status(pipeline) == PipelineStatus.RUNNING
 
     # The modified tables were reloaded: bootstrapping truncated them.
     for _, _, view in tables:

@@ -4073,6 +4073,7 @@ async fn wait_running(receiver: &mut Receiver<PipelineState>) {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use datafusion::arrow::datatypes::{DataType, Field as ArrowField};
@@ -4372,6 +4373,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod deletion_vector_tests {
     use super::*;
     use iceberg::spec::DataFileBuilder;
@@ -4956,6 +4958,7 @@ mod deletion_vector_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod variant_tests {
     use crate::iceberg_input_serde_config;
     use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
@@ -5680,6 +5683,7 @@ mod variant_tests {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod distributed_tests {
     use super::{validate_distributed, IcebergInputEndpointInner, QueueEntry};
     use anyhow::{Error as AnyError, Result as AnyResult};
@@ -5695,13 +5699,14 @@ mod distributed_tests {
     use feldera_adapterlib::transport::InputQueueEntry;
     use feldera_adapterlib::transport::{DistributedInput, InputConsumer, Resume, Watermark};
     use feldera_adapterlib::{ConnectorMetadata, PipelineState};
+    use feldera_test::{async_wait, completes};
     use feldera_types::adapter_stats::ConnectorHealth;
     use feldera_types::config::{FtModel, PipelineConfig};
     use feldera_types::coordination::{Completion, InputDistribution, InputShard};
+    use futures_util::FutureExt;
     use jiff::Timestamp;
     use serde_json::{json, Value as JsonValue};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
     use tokio::sync::watch::channel;
 
     /// Records the transactions that a connector starts and commits.
@@ -5913,11 +5918,7 @@ mod distributed_tests {
         block_on(async {
             let request = distributed.start_distributed_snapshot_transaction(true, &mut receiver);
             let mut request = std::pin::pin!(request);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), request.as_mut())
-                    .await
-                    .is_err()
-            );
+            assert!(request.as_mut().now_or_never().is_none());
             assert_eq!(distributed.queue.len(), 0);
             sender.send_replace(PipelineState::Running);
             request.await;
@@ -6073,11 +6074,12 @@ mod distributed_tests {
     fn flush_stops_after_a_snapshot_group() {
         let consumer = Consumer::default();
         let endpoint = endpoint(json!({"mode": "snapshot"}), None, None, consumer.clone());
-        let data = || InputQueueEntry::new_with_aux(Timestamp::now(), QueueEntry::ResumeInfo(None));
+        let data =
+            || InputQueueEntry::new_with_aux(Timestamp::UNIX_EPOCH, QueueEntry::ResumeInfo(None));
         endpoint.queue.push_entry(data(), Vec::new());
         endpoint.queue.push_entry(
             InputQueueEntry::new_with_aux(
-                Timestamp::now(),
+                Timestamp::UNIX_EPOCH,
                 QueueEntry::ResumeInfo(Some(group_position("f1", None))),
             ),
             Vec::new(),
@@ -6114,17 +6116,18 @@ mod distributed_tests {
             None,
             consumer.clone(),
         );
-        let data = || InputQueueEntry::new_with_aux(Timestamp::now(), QueueEntry::ResumeInfo(None));
+        let data =
+            || InputQueueEntry::new_with_aux(Timestamp::UNIX_EPOCH, QueueEntry::ResumeInfo(None));
         endpoint.queue.push_entry(
             InputQueueEntry::new_with_aux(
-                Timestamp::now(),
+                Timestamp::UNIX_EPOCH,
                 QueueEntry::ResumeInfo(Some(group_position("f1", Some("snapshot-0")))),
             ),
             Vec::new(),
         );
         endpoint.queue.push_entry(data(), Vec::new());
         endpoint.queue.push_entry(
-            InputQueueEntry::new_with_aux(Timestamp::now(), QueueEntry::Rollback)
+            InputQueueEntry::new_with_aux(Timestamp::UNIX_EPOCH, QueueEntry::Rollback)
                 .with_commit_transaction(true),
             Vec::new(),
         );
@@ -6431,8 +6434,8 @@ mod distributed_tests {
                     };
                     let before = records();
                     // A read that waits for a delete file load that never ends hangs.
-                    let read = tokio::time::timeout(
-                        std::time::Duration::from_secs(30),
+                    let read = completes(
+                        "the group read",
                         endpoint.read_snapshot_groups(
                             0,
                             &groups,
@@ -6442,8 +6445,7 @@ mod distributed_tests {
                             &mut receiver,
                         ),
                     )
-                    .await
-                    .expect("the group read hangs");
+                    .await;
                     read.then(|| records() - before)
                 };
 
@@ -6548,48 +6550,41 @@ mod distributed_tests {
     }
 
     /// A paused pipeline does not plan the snapshot files.
-    #[test]
-    fn snapshot_groups_plan_only_when_running() {
+    #[tokio::test(start_paused = true)]
+    async fn snapshot_groups_plan_only_when_running() {
         use iceberg_datafusion::IcebergTableProvider;
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
+        let endpoint = endpoint(
+            json!({"mode": "snapshot", "snapshot_chunk_size": "1"}),
+            None,
+            None,
+            Consumer::default(),
+        );
+        let files = 2 * endpoint.datafusion.copied_config().target_partitions() as i64;
+        let table = table_of_files(files).await;
+        endpoint
+            .datafusion
+            .register_table(
+                "snapshot",
+                Arc::new(IcebergTableProvider::from_table(table.clone(), None).unwrap()),
+            )
             .unwrap();
-        runtime.block_on(async {
-            let endpoint = endpoint(
-                json!({"mode": "snapshot", "snapshot_chunk_size": "1"}),
-                None,
-                None,
-                Consumer::default(),
-            );
-            let files = 2 * endpoint.datafusion.copied_config().target_partitions() as i64;
-            let table = table_of_files(files).await;
-            endpoint
-                .datafusion
-                .register_table(
-                    "snapshot",
-                    Arc::new(IcebergTableProvider::from_table(table.clone(), None).unwrap()),
-                )
-                .unwrap();
-            let (sender, mut receiver) = channel(PipelineState::Paused);
-            let plan = endpoint.snapshot_groups(
-                &table,
-                table.metadata().current_snapshot_id(),
-                "select id from snapshot_group as snapshot",
-                &mut receiver,
-            );
-            tokio::pin!(plan);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(200), &mut plan)
-                    .await
-                    .is_err(),
-                "planned while paused"
-            );
-            sender.send(PipelineState::Running).unwrap();
-            let (_groups, ranges) = plan.await.unwrap().unwrap();
-            assert_eq!(ranges.len(), 2);
+        let (sender, mut receiver) = channel(PipelineState::Paused);
+        let plan = tokio::sync::Mutex::new(Box::pin(endpoint.snapshot_groups(
+            &table,
+            table.metadata().current_snapshot_id(),
+            "select id from snapshot_group as snapshot",
+            &mut receiver,
+        )));
+        // Paused time passes only while the plan waits, so it gets as far as it can.
+        async_wait("a plan", || async {
+            plan.lock().await.as_mut().now_or_never().is_some()
         })
+        .await
+        .expect_err("planned while paused");
+        sender.send(PipelineState::Running).unwrap();
+        let (_groups, ranges) = plan.into_inner().await.unwrap().unwrap();
+        assert_eq!(ranges.len(), 2);
     }
 
     /// A snapshot smaller than one group is read in one query, without planning.
@@ -6843,7 +6838,7 @@ mod distributed_tests {
             // The snapshot's first records start its transaction.
             let transaction = Some(Some("snapshot-0".to_string()));
             endpoint.queue.push_entry(
-                InputQueueEntry::new_with_aux(Timestamp::now(), QueueEntry::ResumeInfo(None))
+                InputQueueEntry::new_with_aux(Timestamp::UNIX_EPOCH, QueueEntry::ResumeInfo(None))
                     .with_start_transaction(transaction.clone()),
                 Vec::new(),
             );

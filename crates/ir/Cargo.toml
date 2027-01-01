@@ -26,3 +26,6 @@ proptest-derive = { workspace = true, optional = true }
 [package.metadata.cargo-machete]
 # proptest-derive generated code references proptest.
 ignored = ["proptest"]
+
+[lints]
+workspace = true

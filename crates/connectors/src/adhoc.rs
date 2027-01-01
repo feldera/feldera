@@ -524,6 +524,7 @@ pub(crate) async fn stream_adhoc_result(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use datafusion::arrow;

@@ -792,6 +792,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 pub(super) mod test {
     use std::{
         cmp::Ordering,

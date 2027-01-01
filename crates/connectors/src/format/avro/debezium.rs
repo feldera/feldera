@@ -234,6 +234,7 @@ fn parse_zoned_time_micros(s: &str) -> Result<i64, String> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::*;
     use apache_avro::types::Value;

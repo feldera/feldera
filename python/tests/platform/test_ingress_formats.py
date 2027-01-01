@@ -2,7 +2,6 @@
 
 import io
 import json
-import time
 from http import HTTPStatus
 from urllib.parse import quote, urlencode
 
@@ -15,65 +14,11 @@ from .helper import (
     gen_pipeline_name,
     adhoc_query_json,
     create_pipeline,
-    get,
     wait_for_condition,
+    wait_for_log_line,
     wait_for_pipeline_reachable,
 )
 from tests import TEST_CLIENT
-
-
-def _ingress_and_wait_token(
-    pipeline: str,
-    table: str,
-    body: str,
-    *,
-    format: str = "json",
-    update_format: str = "raw",
-    array: bool = False,
-    content_type: str | None = None,
-):
-    params = [f"format={format}", f"update_format={update_format}"]
-    if array:
-        params.append("array=true")
-    path = api_url(
-        f"/pipelines/{pipeline}/ingress/{table}"
-        + ("?" + "&".join(params) if params else "")
-    )
-    headers = {}
-    if content_type:
-        headers["Content-Type"] = content_type
-    else:
-        headers["Content-Type"] = (
-            "application/json" if format == "json" else "text/plain"
-        )
-    r = http_request("POST", path, data=body.encode("utf-8"), headers=headers)
-    assert r.status_code == HTTPStatus.OK, r.text
-
-    body = r.json()
-    token = body.get("token")
-    assert token, f"Expected completion token in response: {body}"
-
-    _wait_token(pipeline, token)
-
-
-def _wait_token(pipeline: str, token: str, timeout_s: float = 30.0):
-    path = api_url(f"/pipelines/{pipeline}/completion_status?token={token}")
-    deadline = time.monotonic() + timeout_s
-    while True:
-        r = get(path)
-        assert r.status_code in (HTTPStatus.OK, HTTPStatus.ACCEPTED), (
-            r.status_code,
-            r.text,
-        )
-        status = r.json().get("status")
-        if status == "complete":
-            return
-        assert status == "inprogress"
-        if time.monotonic() > deadline:
-            raise TimeoutError(
-                f"Timed out waiting for completion token={token} (last status={status})"
-            )
-        time.sleep(0.1)
 
 
 def _ingress(
@@ -106,11 +51,21 @@ def _ingress(
     # Ingestion is asynchronous. For successful requests, wait for completion
     # token processing so immediate query assertions don't race ingestion.
     if wait and resp.status_code == HTTPStatus.OK:
-        token = (resp.json() or {}).get("token")
-        assert token, f"Expected completion token in ingress response: {resp.text}"
-        TEST_CLIENT.wait_for_token(pipeline, token, timeout_s=30.0)
+        _wait_token(pipeline, resp)
 
     return resp
+
+
+def _ingress_and_wait_token(pipeline: str, table: str, body: str, **options):
+    """Ingest `body`, which must succeed, and wait until it is processed."""
+    resp = _ingress(pipeline, table, body, **options)
+    assert resp.status_code == HTTPStatus.OK, resp.text
+
+
+def _wait_token(pipeline: str, ingress_response):
+    token = ingress_response.json().get("token")
+    assert token, f"Expected completion token in response: {ingress_response.text}"
+    TEST_CLIENT.wait_for_token(pipeline, token)
 
 
 def _change_stream_start(pipeline: str, object_name: str, use_new_api: bool):
@@ -137,59 +92,38 @@ def _change_stream_start(pipeline: str, object_name: str, use_new_api: bool):
         )
 
 
-def _read_json_events(resp, expected_count: int, timeout_s: float = 10.0):
-    """
-    Read expected_count JSON events from a streaming response.
-    """
-    events = []
-    start = time.monotonic()
-    for line in resp.iter_lines():
-        if not line:
-            continue
-        try:
-            # The connector also sends chunks without json_data: keep-alives, and
-            # the chunks that report processed_steps at the end of each step.
-            for data in json.loads(line.decode("utf-8")).get("json_data") or []:
-                events.append(data)
-        except Exception as e:  # noqa: BLE001
-            raise AssertionError(f"Invalid JSON line: {line!r} ({e})")
-        if len(events) >= expected_count:
-            break
-        if time.monotonic() - start > timeout_s:
-            raise TimeoutError(
-                f"Timeout reading events (wanted {expected_count}, got {len(events)})"
-            )
-    return events
+class EgressReader:
+    """Reads the chunks of a change stream, one JSON object on each line."""
 
-
-class JsonLineReader:
     def __init__(self, resp):
-        self.resp = resp
-        self._iter = resp.iter_lines()
+        self._lines = resp.iter_lines()
+        self._unread = []
 
-    def read_events(self, n, timeout_s=10.0):
-        events, start = [], time.monotonic()
-        while len(events) < n:
-            try:
-                line = next(self._iter)
-            except StopIteration:
-                # server closed the stream
-                break
-            if not line:
-                if time.monotonic() - start > timeout_s:
-                    raise TimeoutError(
-                        f"Timeout waiting for {n} events, got {len(events)}"
-                    )
-                continue
-            try:
-                payload = json.loads(line.decode("utf-8"))
-                for data in payload.get("json_data") or []:
-                    events.append(data)
-                    if len(events) >= n:
-                        break
-            except Exception as e:
-                raise AssertionError(f"Invalid JSON line: {line!r} ({e})")
-        return events
+    def read_events(self, count: int) -> list[dict]:
+        """The next `count` events of a stream in JSON format."""
+        return self._read(count, lambda chunk: chunk.get("json_data") or [])
+
+    def read_csv_rows(self, count: int) -> list[str]:
+        """The next `count` rows of a stream in CSV format."""
+        return self._read(
+            count,
+            lambda chunk: filter(str.strip, chunk.get("text_data", "").splitlines()),
+        )
+
+    def _read(self, count: int, items_of) -> list:
+        def has_enough() -> bool:
+            if len(self._unread) < count:
+                line = next(self._lines, None)
+                assert line is not None, "the change stream ended"
+                # Keep-alives and reports of processed_steps have no items.
+                self._unread.extend(items_of(json.loads(line)) if line else [])
+            return len(self._unread) >= count
+
+        wait_for_condition(
+            f"{count} items on the change stream", has_enough, poll_interval_s=0
+        )
+        items, self._unread = self._unread[:count], self._unread[count:]
+        return items
 
 
 @gen_pipeline_name
@@ -318,9 +252,7 @@ def test_json_ingress(pipeline_name):
 
     def _csv_partial_rows_visible() -> bool:
         rows = adhoc_query_json(pipeline_name, "select * from t1")
-        has_15 = any(row["c1"] == 15 for row in rows)
-        has_16 = any(row["c1"] == 16 for row in rows)
-        return has_15 and has_16
+        return {15, 16} <= {row["c1"] for row in rows}
 
     # This test intentionally uses raw REST ingress to validate BAD_REQUEST
     # behavior, so it does not call FelderaClient.push_to_pipeline(wait=True).
@@ -328,35 +260,7 @@ def test_json_ingress(pipeline_name):
     wait_for_condition(
         "csv partial-ingest rows become visible after parse error",
         _csv_partial_rows_visible,
-        timeout_s=10.0,
-        poll_interval_s=1.0,
     )
-
-    got = adhoc_query_json(pipeline_name, "select * from t1 order by c1, c2, c3")
-    # Verify 15 & 16 present along with earlier rows (20,30,60, etc.)
-    assert any(row["c1"] == 15 for row in got)
-    assert any(row["c1"] == 16 for row in got)
-
-
-def _read_csv_rows(resp, min_rows: int, timeout_s: float = 10.0):
-    """
-    Read at least min_rows CSV rows from a streaming csv-format egress
-    response; each stream line is a JSON object with a text_data field.
-    """
-    rows = []
-    start = time.monotonic()
-    for line in resp.iter_lines():
-        if time.monotonic() - start > timeout_s:
-            raise TimeoutError(f"Timeout reading csv rows, got {len(rows)}")
-        if not line:
-            continue
-        payload = json.loads(line.decode("utf-8"))
-        text = payload.get("text_data")
-        if text:
-            rows.extend(r for r in text.splitlines() if r.strip())
-        if len(rows) >= min_rows:
-            break
-    return rows
 
 
 @gen_pipeline_name
@@ -432,7 +336,7 @@ def test_variant_column_json_and_csv(pipeline_name):
     assert by_id[7]["ty"] == "ARRAY"
 
     # csv egress renders the VARIANT as a JSON-encoded string field.
-    rows = _read_csv_rows(egress, min_rows=7)
+    rows = EgressReader(egress).read_csv_rows(7)
     assert any('"{""name"":""Bob""' in r for r in rows), rows
     assert any('"[1,""two""]"' in r for r in rows), rows
     assert any('"{""name"":""Ann""' in r for r in rows), rows
@@ -591,8 +495,8 @@ def _test_case_sensitive_tables(pipeline_name: str, use_new_api: bool):
         update_format="insert_delete",
     )
 
-    ev_v1 = _read_json_events(stream_v1, 1)
-    ev_v1_lower = _read_json_events(stream_v1_lower, 1)
+    ev_v1 = EgressReader(stream_v1).read_events(1)
+    ev_v1_lower = EgressReader(stream_v1_lower).read_events(1)
     assert ev_v1 == [{"insert": {"id": 1}}]
     assert ev_v1_lower == [{"insert": {"id": 2}}]
 
@@ -627,7 +531,7 @@ def test_duplicate_outputs(pipeline_name):
     wait_for_pipeline_reachable(pipeline_name)
 
     stream = _change_stream_start(pipeline_name, "V1", False)
-    reader = JsonLineReader(stream)
+    reader = EgressReader(stream)
 
     # First batch
     _ingress_and_wait_token(
@@ -686,7 +590,7 @@ def test_upsert(pipeline_name):
     wait_for_pipeline_reachable(pipeline_name)
 
     stream = _change_stream_start(pipeline_name, "T1", True)
-    reader = JsonLineReader(stream)
+    reader = EgressReader(stream)
 
     # Initial inserts (array=true)
     _ingress_and_wait_token(
@@ -881,7 +785,7 @@ def test_upsert_with_lazy_upsert_on(pipeline_name):
     wait_for_pipeline_reachable(pipeline_name)
 
     stream = _change_stream_start(pipeline_name, "T1", True)
-    reader = JsonLineReader(stream)
+    reader = EgressReader(stream)
 
     _ingress_and_wait_token(
         pipeline_name,
@@ -958,7 +862,7 @@ def test_upsert_with_lazy_upsert_off(pipeline_name):
     wait_for_pipeline_reachable(pipeline_name)
 
     stream = _change_stream_start(pipeline_name, "T1", True)
-    reader = JsonLineReader(stream)
+    reader = EgressReader(stream)
 
     _ingress_and_wait_token(
         pipeline_name,
@@ -1039,7 +943,7 @@ def test_avro_ingress(pipeline_name):
             headers={"Content-Type": "application/octet-stream"},
         )
         assert r.status_code == HTTPStatus.OK, r.text
-        _wait_token(pipeline_name, r.json()["token"])
+        _wait_token(pipeline_name, r)
 
     got = adhoc_query_json(pipeline_name, "select * from t1 order by c1")
     assert got == records
@@ -1092,7 +996,7 @@ def test_avro_ingress_cdc_field(pipeline_name):
                 headers={"Content-Type": "application/octet-stream"},
             )
             if r.status_code == HTTPStatus.OK:
-                _wait_token(pipeline_name, r.json()["token"])
+                _wait_token(pipeline_name, r)
             responses.append(r)
         return responses
 
@@ -1128,14 +1032,7 @@ def test_avro_ingress_cdc_field(pipeline_name):
     assert r.status_code == HTTPStatus.BAD_REQUEST, r.text
     assert "invalid value 'X' in the 'op' field" in r.text
 
-    # The table without a primary key logs a warning.
-    deadline = time.monotonic() + 30
-    for line in TEST_CLIENT.get_pipeline_logs(pipeline_name):
-        if "table 't_no_pk' has no primary key" in line:
-            break
-        assert time.monotonic() < deadline, "no warning about 't_no_pk' in the logs"
-    else:
-        raise AssertionError("log stream ended without the 't_no_pk' warning")
+    wait_for_log_line(pipeline_name, "table 't_no_pk' has no primary key")
 
 
 @gen_pipeline_name
@@ -1170,15 +1067,15 @@ def test_connector_metadata_ingress(pipeline_name):
     # Every record of a request takes the metadata of that request.
     r = ingress({"kafka_topic": "events", "kafka_offset": 42}, '{"c1": 1}\n{"c1": 2}')
     assert r.status_code == HTTPStatus.OK, r.text
-    _wait_token(pipeline_name, r.json()["token"])
+    _wait_token(pipeline_name, r)
     r = ingress({"kafka_topic": "audit", "kafka_offset": 7}, '{"c1": 3}')
     assert r.status_code == HTTPStatus.OK, r.text
-    _wait_token(pipeline_name, r.json()["token"])
+    _wait_token(pipeline_name, r)
 
     # Without the parameter the metadata columns take their NULL default.
     r = ingress(None, '{"c1": 4}')
     assert r.status_code == HTTPStatus.OK, r.text
-    _wait_token(pipeline_name, r.json()["token"])
+    _wait_token(pipeline_name, r)
 
     # A value that is not a JSON object is rejected before any record is ingested.
     for invalid in ("[1, 2]", "not json"):

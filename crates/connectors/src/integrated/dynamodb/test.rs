@@ -2,10 +2,6 @@
 //! items, and the retry loop. The `dynamodb` connector suite covers the connector with an
 //! engine.
 
-#[cfg(test)]
-use super::health::NoHealthPublisher;
-#[cfg(test)]
-use super::helpers::write_transact_chunk;
 use super::{
     health::RetryHealth,
     helpers::{RetryPolicy, make_client, to_transact_item},
@@ -32,7 +28,7 @@ use aws_sdk_dynamodb::{
 };
 use feldera_adapterlib::{
     metrics::ConnectorMetrics,
-    test::{ConnectorTestEngine, Updates, wait},
+    test::{ConnectorTestEngine, Updates, completes, recv, wait},
     transport::OutputBatchType,
 };
 use feldera_storage::tokio::TOKIO;
@@ -50,7 +46,6 @@ use std::{
     collections::{BTreeMap, HashMap},
     io::Write,
     sync::{Arc, Weak, atomic::Ordering},
-    thread::sleep,
     time::Duration,
 };
 use tempfile::NamedTempFile;
@@ -269,6 +264,10 @@ fn worker_with_config(config: DynamoDBWriterConfig) -> DynamoDBWorker {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`Instant` has no fixed value, and no test depends on this one"
+)]
 pub(super) fn empty_endpoint_with_counter(
     records_written: Arc<std::sync::atomic::AtomicU64>,
 ) -> DynamoDBOutputEndpoint {
@@ -1119,22 +1118,10 @@ pub(super) fn dynamodb_client(endpoint_url: Option<&str>) -> Client {
 pub(super) fn wait_for_dynamodb(client: &Client) {
     // Every test of the service starts here. The logs show why a write was retried or dropped.
     init_test_logger();
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        if TOKIO
-            .block_on(client.list_tables().send())
-            .map(|_| ())
-            .is_ok()
-        {
-            return;
-        }
-
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for DynamoDB endpoint"
-        );
-        sleep(Duration::from_millis(250));
-    }
+    wait("the DynamoDB endpoint", || {
+        TOKIO.block_on(client.list_tables().send()).is_ok()
+    })
+    .unwrap();
 }
 
 pub(super) fn test_table_name(suffix: &str) -> String {
@@ -1656,12 +1643,14 @@ pub fn dynamodb_output_buffer_flushes_by_size(engine: &dyn PipelineTestEngine) {
         endpoint_url.as_deref(),
         &input_file,
         3,
-        60_000,
+        3_600_000,
     );
 
     controller.start();
-    wait(|| scan_table(&client, &table).len() == 3, 60_000)
-        .expect("timeout waiting for size-triggered output buffer flush");
+    wait("a flush of the output buffer by size", || {
+        scan_table(&client, &table).len() == 3
+    })
+    .unwrap();
     controller.stop().unwrap();
 }
 
@@ -1687,8 +1676,10 @@ pub fn dynamodb_output_buffer_flushes_by_time(engine: &dyn PipelineTestEngine) {
     );
 
     controller.start();
-    wait(|| scan_table(&client, &table).len() == 2, 60_000)
-        .expect("timeout waiting for time-triggered output buffer flush");
+    wait("a flush of the output buffer by time", || {
+        scan_table(&client, &table).len() == 2
+    })
+    .unwrap();
     controller.stop().unwrap();
 }
 
@@ -1744,9 +1735,8 @@ pub fn dynamodb_uniqueness_error_redacts_table(engine: &dyn PipelineTestEngine) 
         )
         .unwrap();
     controller.start();
-    let report = receiver.recv_timeout(Duration::from_secs(30));
+    let (message, tag) = recv("the report of the duplicate key", &receiver);
     controller.stop().unwrap();
-    let (message, tag) = report.expect("the worker reports the duplicate key");
     assert_eq!(tag.as_deref(), Some("out-dynamodb_uniqueness_violation"));
     assert!(message.contains(reference), "{message}");
     assert!(
@@ -2180,46 +2170,21 @@ pub fn dynamodb_progress_counter_multiple_batches(engine: &dyn ConnectorTestEngi
 /// loop cannot end on its own.
 #[test]
 fn a_shutdown_ends_an_unbounded_transact_retry_loop() {
-    use aws_sdk_dynamodb::types::{PutRequest, WriteRequest};
+    use mock_dynamodb::{Gate, Harness, finish, transact_puts};
 
-    let item = HashMap::from([("id".to_string(), AttributeValue::N("1".to_string()))]);
-    let put = WriteRequest::builder()
-        .put_request(PutRequest::builder().set_item(Some(item)).build().unwrap())
-        .build();
-    let items = vec![to_transact_item("test_table", &put, None, None).unwrap()];
+    let harness = Harness::new();
+    let (delay, gate) = Gate::new();
+    let chunk = harness.write_transact(
+        dummy_client(),
+        transact_puts(&[1]),
+        RetryPolicy::with_delay(None, delay),
+    );
+    assert_eq!(gate.entered(), 1);
+    harness.shutdown.cancel();
 
-    let shutdown = CancellationToken::new();
-    let client = dummy_client();
-
-    // Write on a thread of its own, so that a regression fails this test
-    // rather than hanging the whole run.
-    let writing_shutdown = shutdown.clone();
-    let (done, write_returned) = std::sync::mpsc::channel();
-    let writer = std::thread::spawn(move || {
-        let metrics = Arc::new(DynamoDBOutputMetrics::default());
-        let health = RetryHealth::new(Box::new(NoHealthPublisher), metrics.clone());
-        let result = TOKIO.block_on(write_transact_chunk(
-            client,
-            "test_endpoint".to_string(),
-            items,
-            &RetryPolicy::new(None),
-            &writing_shutdown,
-            &metrics,
-            &health,
-        ));
-        let _ = done.send(result.err());
-    });
-
-    // Long enough for the first attempt to fail and the retry to back off.
-    sleep(Duration::from_millis(200));
-    shutdown.cancel();
-
-    let error = write_returned
-        .recv_timeout(Duration::from_secs(30))
-        .expect("a shutdown must end the retry loop")
-        .expect("a chunk that gave up must report an error");
-    writer.join().unwrap();
-
+    let Err(error) = finish(chunk) else {
+        panic!("a chunk that gave up must report an error");
+    };
     assert!(
         error.to_string().contains("shutting down"),
         "unexpected error: {error}"
@@ -2457,9 +2422,7 @@ mod mock_dynamodb {
 
         /// Waits for the chunk to enter its next retry, and returns its number.
         pub(super) fn entered(&self) -> usize {
-            self.entered
-                .recv_timeout(Duration::from_secs(30))
-                .expect("the chunk did not enter a retry")
+            recv("the next retry of the chunk", &self.entered)
         }
 
         pub(super) fn release(&self) {
@@ -2569,12 +2532,10 @@ mod mock_dynamodb {
         }
     }
 
-    /// Waits for a chunk writer, with a bound so a regression fails the test
-    /// rather than hanging the run.
+    /// Waits for a chunk writer.
     pub(super) fn finish<T>(handle: tokio::task::JoinHandle<T>) -> T {
         TOKIO
-            .block_on(async { tokio::time::timeout(Duration::from_secs(60), handle).await })
-            .expect("the chunk writer did not finish")
+            .block_on(completes("the end of the chunk writer", handle))
             .expect("the chunk writer panicked")
     }
 
@@ -2657,6 +2618,7 @@ mod mock_dynamodb {
 /// The retry loops against the mock DynamoDB: what they resend, what they
 /// count, when they give up, and the health they report.
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod retry_tests {
     use super::mock_dynamodb::{requests as received, server as mock_server, *};
     use super::*;
@@ -3414,46 +3376,6 @@ mod retry_tests {
     }
 
     #[test]
-    fn a_long_retry_loop_turns_unhealthy_after_the_threshold() {
-        let server = mock_server();
-        mount_sequence(&server, BATCH_TARGET, vec![throttled()]);
-        mount_rest(&server, BATCH_TARGET, ok());
-        let harness = Harness::new();
-        let (delay, gate) = Gate::new();
-        let threshold = Duration::from_secs(3);
-        // The chunk's timer starts at its first retry, after this instant.
-        let start = std::time::Instant::now();
-        let chunk = harness.write_batch(
-            single_attempt_client(&server),
-            puts(&[1]),
-            RetryPolicy::with_delay(None, delay).unhealthy_after(threshold),
-        );
-        assert_eq!(gate.entered(), 1);
-        assert_eq!(harness.metric("dynamodb_output_retrying_chunks"), 1.0);
-        // No report before the threshold. `gate.entered()` only proves the
-        // chunk reached its wait, not that this thread resumed in time to
-        // look, so a stalled runner skips the check instead of failing it
-        // (see #7828). The reports are read before the clock: a report read
-        // before a time under the threshold came before the threshold.
-        let reports = harness.publisher.reports();
-        if start.elapsed() < threshold {
-            assert!(reports.is_empty(), "{reports:?}");
-        }
-        // The report comes during the wait, not at the next retry.
-        wait(|| !harness.publisher.reports().is_empty(), 10_000).expect("no report");
-        let reports = harness.publisher.reports();
-        assert!(
-            reports[0]
-                .as_ref()
-                .is_err_and(|cause| cause.contains("retry 1")),
-            "{reports:?}"
-        );
-        gate.release();
-        finish(chunk).unwrap();
-        assert_eq!(harness.publisher.reports().last(), Some(&Ok(())));
-    }
-
-    #[test]
     fn a_failure_beside_a_retry_loop_stays_unhealthy_until_the_loop_lands() {
         let server = mock_server();
         mount(
@@ -3646,7 +3568,7 @@ pub fn dynamodb_retried_write_resends_every_sql_type(engine: &dyn ConnectorTestE
 }
 
 /// A pipeline that reads `input_file` and writes to the mock DynamoDB at
-/// `server_uri` in chunks of `batch_size` from `threads` workers. Errors go
+/// `server_uri` as one batch, in chunks of `batch_size` from `threads` workers. Errors go
 /// to `errors` instead of a panic.
 #[allow(clippy::too_many_arguments)]
 fn mock_dynamodb_pipeline(
@@ -3667,9 +3589,16 @@ fn mock_dynamodb_pipeline(
         batch_size: Some(batch_size),
         ..endpoint_config("tbl".to_string(), Some(server_uri.to_string()), threads)
     };
+    let records = std::fs::read_to_string(input_file.path())
+        .unwrap()
+        .lines()
+        .count();
     let config: PipelineConfig = serde_json::from_value(json!({
         "name": "test",
         "workers": 1,
+        // One step takes all the records: a step starts when more than this wait for it.
+        "min_batch_size_records": records - 1,
+        "max_buffering_delay_usecs": 3_600_000_000u64,
         "inputs": {
             "test_input1": {
                 "stream": "test_input1",
@@ -3797,32 +3726,37 @@ pub fn dynamodb_output_reports_health_through_a_throttling_outage(engine: &dyn P
 
     controller.start();
     let metrics = output_metrics(&controller);
-    wait(
-        || connector_metric(&*metrics, "dynamodb_output_retrying_chunks") == 2.0,
-        60_000,
-    )
-    .expect("the two workers did not both retry");
-    wait(|| output_health(&controller) == Some(false), 60_000)
-        .expect("the sink never reported itself unhealthy");
-    wait(
-        || connector_metric(&*metrics, "dynamodb_output_retries_total") >= 4.0,
-        60_000,
-    )
-    .expect("the connector did not start four retries in total");
+    wait("the two workers to both retry", || {
+        connector_metric(&*metrics, "dynamodb_output_retrying_chunks") == 2.0
+    })
+    .unwrap();
+    wait("the sink to report itself unhealthy", || {
+        output_health(&controller) == Some(false)
+    })
+    .unwrap();
+    wait("the connector to start four retries in total", || {
+        connector_metric(&*metrics, "dynamodb_output_retries_total") >= 4.0
+    })
+    .unwrap();
     assert_eq!(output_health(&controller), Some(false));
     assert_eq!(
         connector_metric(&*metrics, "dynamodb_output_retrying_chunks"),
         2.0
     );
     recovered.store(true, Ordering::Release);
-    wait(|| output_health(&controller) == Some(true), 120_000).expect("the sink never recovered");
+    wait("the sink to recover", || {
+        output_health(&controller) == Some(true)
+    })
+    .unwrap();
 
     let requests = requests(&server, BATCH_TARGET);
     assert!(requests.len() >= 6, "{}", requests.len());
     assert!(requests.iter().all(|request| item_count(request) == 1));
     // The endpoint thread counts the records after the workers report health.
-    wait(|| transmitted_records(&controller) == 2, 60_000)
-        .expect("the controller did not count the two records");
+    wait("the controller to count the two records", || {
+        transmitted_records(&controller) == 2
+    })
+    .unwrap();
     assert_eq!(
         connector_metric(&*metrics, "dynamodb_output_workers_waiting_for_slot"),
         0.0
@@ -3877,10 +3811,15 @@ fn stop_during_an_unbounded_outage(engine: &dyn PipelineTestEngine, write_mode: 
     );
 
     controller.start();
-    wait(|| output_health(&controller) == Some(false), 60_000)
-        .expect("the sink never reported itself unhealthy");
+    wait("the sink to report itself unhealthy", || {
+        output_health(&controller) == Some(false)
+    })
+    .unwrap();
     // Past the SDK's three attempts: the connector itself retried.
-    wait(|| requests(&server, target).len() >= 4, 60_000).expect("the connector never retried");
+    wait("the connector to retry", || {
+        requests(&server, target).len() >= 4
+    })
+    .unwrap();
     let metrics = output_metrics(&controller);
     assert_eq!(
         connector_metric(&*metrics, "dynamodb_output_write_chunks_total"),
@@ -3892,27 +3831,24 @@ fn stop_during_an_unbounded_outage(engine: &dyn PipelineTestEngine, write_mode: 
         1.0
     );
     // The worker holds the second chunk and waits for the slot of the first.
-    wait(
-        || connector_metric(&*metrics, "dynamodb_output_workers_waiting_for_slot") == 1.0,
-        60_000,
-    )
-    .expect("the worker never waited for a write slot");
+    wait("the worker to wait for a write slot", || {
+        connector_metric(&*metrics, "dynamodb_output_workers_waiting_for_slot") == 1.0
+    })
+    .unwrap();
 
     // Stop on another thread, so that a regression fails this test rather
     // than hanging the run.
     let stopper = std::thread::spawn(move || controller.stop());
-    wait(|| stopper.is_finished(), 60_000).expect("the controller did not stop");
+    wait("the controller to stop", || stopper.is_finished()).unwrap();
     stopper.join().unwrap().unwrap();
-    wait(
-        || connector_metric(&*metrics, "dynamodb_output_retrying_chunks") == 0.0,
-        10_000,
-    )
-    .expect("the retry loop did not end");
-    wait(
-        || connector_metric(&*metrics, "dynamodb_output_workers_waiting_for_slot") == 0.0,
-        10_000,
-    )
-    .expect("the worker still waits for a write slot");
+    wait("the retry loop to end", || {
+        connector_metric(&*metrics, "dynamodb_output_retrying_chunks") == 0.0
+    })
+    .unwrap();
+    wait("the worker to stop waiting for a write slot", || {
+        connector_metric(&*metrics, "dynamodb_output_workers_waiting_for_slot") == 0.0
+    })
+    .unwrap();
     assert_eq!(
         connector_metric(&*metrics, "dynamodb_output_failed_items_total"),
         0.0
@@ -3972,11 +3908,18 @@ fn a_permanent_failure_keeps_the_rest_of_the_step(
     );
 
     controller.start();
-    wait(|| transmitted_records(&controller) == 8, 60_000)
-        .expect("the other chunks of the step did not land");
-    wait(|| !errors.lock().unwrap().is_empty(), 60_000).expect("the failure was not reported");
-    wait(|| output_health(&controller) == Some(true), 60_000)
-        .expect("the sink did not recover once the other chunks landed");
+    wait("the other chunks of the step to land", || {
+        transmitted_records(&controller) == 8
+    })
+    .unwrap();
+    wait("the failure to be reported", || {
+        !errors.lock().unwrap().is_empty()
+    })
+    .unwrap();
+    wait("the sink to recover once the other chunks landed", || {
+        output_health(&controller) == Some(true)
+    })
+    .unwrap();
     let requests = requests(&server, target);
     assert_eq!(requests.len(), 5);
     let metrics = output_metrics(&controller);

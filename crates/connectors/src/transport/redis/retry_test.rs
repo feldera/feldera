@@ -1,25 +1,55 @@
 //! Retry tests of the Redis output endpoint against a fake server, so that
 //! they do not need a Redis server and can make the connection fail on
 //! purpose.
+//!
+//! The server runs in the runtime of the test and has no sockets, and the clock
+//! of the runtime is paused. Tokio moves the clock to the next timer only when
+//! every task waits for one, so a delay takes no real time, and a busy machine
+//! cannot change the order of events.
 
-use super::output::{RedisOutputEndpoint, retry_delay};
+use super::output::{Dial, RedisOutputEndpoint, retry_delay};
 use crate::test::log_capture::Log;
 use crate::{OutputEndpoint, OutputEndpointCallbacks};
 use anyhow::{Error as AnyError, Result as AnyResult};
+use async_trait::async_trait;
 use feldera_adapterlib::metrics::ConnectorMetrics;
+use feldera_adapterlib::test::paused_now;
 use feldera_adapterlib::transport::OutputBatchType;
 use feldera_types::adapter_stats::{ConnectorHealth, ConnectorHealthStatus};
 use feldera_types::duration::ConfigDuration;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::redis::RedisOutputConfig;
+use redis::aio::MultiplexedConnection;
+use redis::{ConnectionInfo, RedisConnectionInfo, RedisError};
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io;
 use std::mem::take;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream,
+};
 use tokio_util::sync::CancellationToken;
+
+/// Lets `duration` of the paused clock pass.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the clock is paused, so this takes no real time"
+)]
+async fn pass(duration: Duration) {
+    tokio::time::sleep(duration).await;
+}
+
+/// Returns the output of `future`, or `None` if it does not end within
+/// `limit` of the paused clock.
+async fn within<T>(limit: Duration, future: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        output = future => Some(output),
+        _ = pass(limit) => None,
+    }
+}
 
 /// What the fake server does. A field that counts connections applies to the
 /// connections numbered from 1 up to its value.
@@ -47,7 +77,7 @@ struct Behavior {
     /// How long `EXEC` keeps the server busy. A slow `EXEC` sends its reply
     /// in two parts with a pause between them.
     exec_time: Duration,
-    /// `EXEC` keeps the server busy and never replies.
+    /// `EXEC` keeps the server busy for [`TOO_LONG`] and never replies.
     stall: bool,
     /// Closes the connection when the commands queued in a transaction are
     /// larger than this, as Redis 7.4 and later do for
@@ -88,51 +118,53 @@ struct ServerState {
     applied: Vec<Vec<String>>,
 }
 
+/// Ends a wait that must end by itself, so that its test fails and does not
+/// hang.
+const TOO_LONG: Duration = Duration::from_secs(10);
+
+/// The size of the buffer of a connection in each direction.
+const STREAM_BYTES: usize = 64 * 1024;
+
 /// A server that speaks enough of the Redis protocol for the endpoint.
+#[derive(Clone)]
 struct FakeRedis {
-    addr: SocketAddr,
+    behavior: Behavior,
     state: Arc<Mutex<ServerState>>,
+    /// Like Redis, the server runs one command at a time.
+    busy: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl FakeRedis {
     fn start(behavior: Behavior) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let state = Arc::new(Mutex::new(ServerState {
-            config_limit: behavior.config_limit,
-            ..Default::default()
-        }));
-        // Like Redis, the server runs one command at a time.
-        let busy = Arc::new(Mutex::new(()));
-        let server_state = state.clone();
-        // The thread ends with the test process, or when the server refuses
-        // more connections.
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else { return };
-                let number = {
-                    let mut state = server_state.lock().unwrap();
-                    state.connections += 1;
-                    state.connections
-                };
-                if number > behavior.close_on_accept {
-                    let state = server_state.clone();
-                    let busy = busy.clone();
-                    thread::spawn(move || serve(stream, number, behavior, state, busy));
-                }
-                if behavior
-                    .max_connections
-                    .is_some_and(|max_connections| number >= max_connections)
-                {
-                    return;
-                }
-            }
-        });
-        Self { addr, state }
+        Self {
+            behavior,
+            state: Arc::new(Mutex::new(ServerState {
+                config_limit: behavior.config_limit,
+                ..Default::default()
+            })),
+            busy: Default::default(),
+        }
     }
 
-    fn url(&self) -> String {
-        format!("redis://{}/0", self.addr)
+    /// Accepts a connection, and returns the end of the client.
+    fn accept(&self) -> io::Result<DuplexStream> {
+        let number = {
+            let mut state = self.state.lock().unwrap();
+            if self
+                .behavior
+                .max_connections
+                .is_some_and(|max_connections| state.connections >= max_connections)
+            {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
+            state.connections += 1;
+            state.connections
+        };
+        let (client, server) = tokio::io::duplex(STREAM_BYTES);
+        if number > self.behavior.close_on_accept {
+            tokio::spawn(serve(server, number, self.clone()));
+        }
+        Ok(client)
     }
 
     fn connections(&self) -> usize {
@@ -161,25 +193,47 @@ impl FakeRedis {
     }
 }
 
+/// Connects an endpoint to `server`.
+struct FakeDialer {
+    server: FakeRedis,
+    login: RedisConnectionInfo,
+}
+
+#[async_trait]
+impl Dial for FakeDialer {
+    async fn connect(&self, timeout: Duration) -> Result<MultiplexedConnection, RedisError> {
+        let stream = self.server.accept()?;
+        let (connection, driver) = within(timeout, MultiplexedConnection::new(&self.login, stream))
+            .await
+            .unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::TimedOut).into()))?;
+        tokio::spawn(driver);
+        Ok(connection)
+    }
+
+    async fn check_host(&self) -> io::Result<()> {
+        self.server.accept().map(drop)
+    }
+}
+
 /// Reads one command, an array of bulk strings. Returns `None` at the end of
 /// the connection.
-fn read_command(reader: &mut impl BufRead) -> Option<Vec<Vec<u8>>> {
+async fn read_command(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<Vec<Vec<u8>>> {
     let mut line = String::new();
-    if reader.read_line(&mut line).ok()? == 0 {
+    if reader.read_line(&mut line).await.ok()? == 0 {
         return None;
     }
     let count: usize = line.trim_end().strip_prefix('*')?.parse().ok()?;
-    (0..count)
-        .map(|_| {
-            line.clear();
-            reader.read_line(&mut line).ok()?;
-            let len: usize = line.trim_end().strip_prefix('$')?.parse().ok()?;
-            let mut arg = vec![0; len + 2];
-            reader.read_exact(&mut arg).ok()?;
-            arg.truncate(len);
-            Some(arg)
-        })
-        .collect()
+    let mut command = Vec::with_capacity(count);
+    for _ in 0..count {
+        line.clear();
+        reader.read_line(&mut line).await.ok()?;
+        let len: usize = line.trim_end().strip_prefix('$')?.parse().ok()?;
+        let mut arg = vec![0; len + 2];
+        reader.read_exact(&mut arg).await.ok()?;
+        arg.truncate(len);
+        command.push(arg);
+    }
+    Some(command)
 }
 
 /// The client address in the reply to `CLIENT INFO`.
@@ -188,17 +242,16 @@ fn client_addr(number: usize) -> String {
 }
 
 /// Serves connection number `number` (from 1).
-fn serve(
-    stream: TcpStream,
-    number: usize,
-    behavior: Behavior,
-    state: Arc<Mutex<ServerState>>,
-    busy: Arc<Mutex<()>>,
-) {
+async fn serve(stream: DuplexStream, number: usize, server: FakeRedis) {
+    let FakeRedis {
+        behavior,
+        state,
+        busy,
+    } = server;
     let applies = |connections: usize| number <= connections;
     let text = |arg: &[u8]| String::from_utf8(arg.to_vec()).unwrap();
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
-    let mut writer = stream;
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(reader);
     let mut queued = Vec::new();
     // The queued `SET` and `DEL` commands, as text.
     let mut transaction = Vec::new();
@@ -206,22 +259,22 @@ fn serve(
     // a pointer to it.
     let mut queued_bytes = 0;
     let mut rejected = false;
-    if applies(behavior.close_idle) {
-        writer
-            .set_read_timeout(Some(Duration::from_millis(50)))
-            .unwrap();
-    }
-    while let Some(command) = read_command(&mut reader) {
+    let idle_limit = if applies(behavior.close_idle) {
+        Duration::from_millis(50)
+    } else {
+        Duration::MAX
+    };
+    while let Some(Some(command)) = within(idle_limit, read_command(&mut reader)).await {
         if command[0].eq_ignore_ascii_case(b"SET") {
-            thread::sleep(behavior.receive_time);
+            pass(behavior.receive_time).await;
         }
         if command[0].eq_ignore_ascii_case(b"EXEC") && applies(behavior.late) {
-            thread::sleep(Duration::from_millis(500));
+            pass(Duration::from_millis(500)).await;
         }
         if state.lock().unwrap().killed.contains(&number) {
             return;
         }
-        let _busy = busy.lock().unwrap();
+        let _busy = busy.lock().await;
         if command[0].eq_ignore_ascii_case(b"EXEC") {
             state.lock().unwrap().transactions += 1;
         }
@@ -296,12 +349,10 @@ fn serve(
             b"EXEC" if behavior.reject_exec => "-ERR rejected by the test\r\n".to_string(),
             b"EXEC" => {
                 if behavior.stall {
-                    // Keep the server busy until the test process ends.
-                    loop {
-                        thread::sleep(Duration::from_secs(1));
-                    }
+                    pass(TOO_LONG).await;
+                    return;
                 }
-                thread::sleep(behavior.exec_time);
+                pass(behavior.exec_time).await;
                 queued_bytes = 0;
                 // `SET` replies `OK`, and `DEL` the number of keys it deleted.
                 let replies: String = transaction
@@ -328,10 +379,10 @@ fn serve(
                 } else {
                     // The client must continue a reply that it read in part.
                     let (first, second) = reply.split_at(reply.len() / 2);
-                    if writer.write_all(first.as_bytes()).is_err() {
+                    if writer.write_all(first.as_bytes()).await.is_err() {
                         return;
                     }
-                    thread::sleep(Duration::from_millis(300));
+                    pass(Duration::from_millis(300)).await;
                     second.to_string()
                 }
             }
@@ -340,7 +391,7 @@ fn serve(
             // if configured.
             _ => "+OK\r\n".to_string(),
         };
-        if writer.write_all(reply.as_bytes()).is_err() {
+        if writer.write_all(reply.as_bytes()).await.is_err() {
             return;
         }
     }
@@ -373,64 +424,77 @@ impl OutputEndpointCallbacks for RecordingCallbacks {
     fn set_custom_metrics(&self, _metrics: Arc<dyn ConnectorMetrics>) {}
 }
 
-/// Returns an endpoint for `url` that is not connected yet.
+/// The connection string of the server.
+const URL: &str = "redis://fake-redis/0";
+
+/// Returns an endpoint for `server` that is not connected yet, with the
+/// connection string `url`.
 fn new_endpoint(
-    url: String,
+    server: &FakeRedis,
+    url: &str,
     max_retries: Option<u32>,
     timeout: Duration,
     shutdown: CancellationToken,
 ) -> RedisOutputEndpoint {
     let config = RedisOutputConfig {
-        connection_string: url,
+        connection_string: url.to_string(),
         key_separator: ":".to_string(),
         max_retries,
         tls: Default::default(),
         timeout: Some(ConfigDuration::from_millis(timeout.as_millis() as u64)),
     };
-    RedisOutputEndpoint::new(
+    let mut endpoint = RedisOutputEndpoint::new(
         config,
         "redis-test",
         shutdown,
         Arc::new(SecretRedactor::new()),
     )
-    .unwrap()
+    .unwrap();
+    endpoint.set_dialer(Arc::new(FakeDialer {
+        server: server.clone(),
+        login: ConnectionInfo::from_str(url).unwrap().redis,
+    }));
+    endpoint
 }
 
 /// Returns an endpoint for `server`, connected, with a time limit of
 /// `timeout`.
-fn endpoint_with_timeout(
+async fn endpoint_with_timeout(
     server: &FakeRedis,
     max_retries: Option<u32>,
     timeout: Duration,
     shutdown: CancellationToken,
 ) -> (RedisOutputEndpoint, Arc<RecordingCallbacks>) {
-    let mut endpoint = new_endpoint(server.url(), max_retries, timeout, shutdown);
+    let mut endpoint = new_endpoint(server, URL, max_retries, timeout, shutdown);
     let callbacks = Arc::new(RecordingCallbacks::default());
-    endpoint.connect(callbacks.clone()).unwrap();
+    endpoint
+        .open_first_connection(callbacks.clone())
+        .await
+        .unwrap();
     (endpoint, callbacks)
 }
 
 /// Returns an endpoint for `server`, connected, with a time limit that the
 /// test does not reach.
-fn endpoint(
+async fn endpoint(
     server: &FakeRedis,
     max_retries: Option<u32>,
     shutdown: CancellationToken,
 ) -> (RedisOutputEndpoint, Arc<RecordingCallbacks>) {
-    endpoint_with_timeout(server, max_retries, Duration::from_secs(5), shutdown)
+    endpoint_with_timeout(server, max_retries, Duration::from_secs(5), shutdown).await
 }
 
 /// Writes a batch that sets `key` to `value`.
-fn write_batch(endpoint: &mut RedisOutputEndpoint, key: &str, value: &str) -> AnyResult<()> {
+async fn write_batch(endpoint: &mut RedisOutputEndpoint, key: &str, value: &str) -> AnyResult<()> {
     endpoint.batch_start(0, OutputBatchType::Delta)?;
     endpoint.push_key(Some(key.as_bytes()), Some(value.as_bytes()), &[])?;
-    endpoint.batch_end()
+    endpoint.write_current_batch().await
 }
 
 /// Writes a batch without updates.
-fn write_empty_batch(endpoint: &mut RedisOutputEndpoint) -> AnyResult<()> {
+async fn write_empty_batch(endpoint: &mut RedisOutputEndpoint) -> AnyResult<()> {
     endpoint.batch_start(0, OutputBatchType::Delta)?;
-    endpoint.batch_end()
+    endpoint.write_current_batch().await
 }
 
 fn pair(key: &str, value: &str) -> (String, String) {
@@ -440,16 +504,16 @@ fn pair(key: &str, value: &str) -> (String, String) {
 /// The server drops the connection that the endpoint holds. One immediate
 /// retry on a new connection writes the batch, and the endpoint stays
 /// healthy.
-#[test]
-fn retries_on_a_new_connection_after_a_drop() {
+#[tokio::test(start_paused = true)]
+async fn retries_on_a_new_connection_after_a_drop() {
     let server = FakeRedis::start(Behavior {
         drop_at_multi: 1,
         ..Default::default()
     });
-    let (mut endpoint, callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+    let (mut endpoint, callbacks) = endpoint(&server, Some(10), CancellationToken::new()).await;
 
-    write_batch(&mut endpoint, "k", "v").unwrap();
-    write_batch(&mut endpoint, "k2", "v2").unwrap();
+    write_batch(&mut endpoint, "k", "v").await.unwrap();
+    write_batch(&mut endpoint, "k2", "v2").await.unwrap();
 
     assert_eq!(server.committed(), vec![pair("k", "v"), pair("k2", "v2")]);
     // The second batch uses the connection of the retry.
@@ -459,15 +523,15 @@ fn retries_on_a_new_connection_after_a_drop() {
 
 /// Retries that fail make the endpoint unhealthy. The next success makes it
 /// healthy again.
-#[test]
-fn reports_unhealthy_while_retries_fail() {
+#[tokio::test(start_paused = true)]
+async fn reports_unhealthy_while_retries_fail() {
     let server = FakeRedis::start(Behavior {
         drop_at_multi: 3,
         ..Default::default()
     });
-    let (mut endpoint, callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+    let (mut endpoint, callbacks) = endpoint(&server, Some(10), CancellationToken::new()).await;
 
-    write_batch(&mut endpoint, "k", "v").unwrap();
+    write_batch(&mut endpoint, "k", "v").await.unwrap();
 
     assert_eq!(server.committed(), vec![pair("k", "v")]);
     assert_eq!(server.connections(), 4);
@@ -475,15 +539,16 @@ fn reports_unhealthy_while_retries_fail() {
     assert_eq!(callbacks.unhealthy_reports(), vec![true, true, false]);
 }
 
-#[test]
-fn gives_up_after_max_retries() {
+#[tokio::test(start_paused = true)]
+async fn gives_up_after_max_retries() {
     let server = FakeRedis::start(Behavior {
         drop_at_multi: usize::MAX,
         ..Default::default()
     });
-    let (mut endpoint, callbacks) = endpoint(&server, Some(2), CancellationToken::new());
+    let (mut endpoint, callbacks) = endpoint(&server, Some(2), CancellationToken::new()).await;
 
     let error = write_batch(&mut endpoint, "k", "v")
+        .await
         .unwrap_err()
         .to_string();
 
@@ -494,15 +559,16 @@ fn gives_up_after_max_retries() {
     assert_eq!(callbacks.unhealthy_reports().last(), Some(&true));
 }
 
-#[test]
-fn does_not_retry_when_max_retries_is_0() {
+#[tokio::test(start_paused = true)]
+async fn does_not_retry_when_max_retries_is_0() {
     let server = FakeRedis::start(Behavior {
         drop_at_multi: 1,
         ..Default::default()
     });
-    let (mut endpoint, _callbacks) = endpoint(&server, Some(0), CancellationToken::new());
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(0), CancellationToken::new()).await;
 
     let error = write_batch(&mut endpoint, "k", "v")
+        .await
         .unwrap_err()
         .to_string();
 
@@ -510,15 +576,16 @@ fn does_not_retry_when_max_retries_is_0() {
     assert_eq!(server.connections(), 1);
 }
 
-#[test]
-fn does_not_retry_an_error_that_a_retry_cannot_fix() {
+#[tokio::test(start_paused = true)]
+async fn does_not_retry_an_error_that_a_retry_cannot_fix() {
     let server = FakeRedis::start(Behavior {
         reject_exec: true,
         ..Default::default()
     });
-    let (mut endpoint, callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+    let (mut endpoint, callbacks) = endpoint(&server, Some(10), CancellationToken::new()).await;
 
     let error = write_batch(&mut endpoint, "k", "v")
+        .await
         .unwrap_err()
         .to_string();
 
@@ -530,15 +597,15 @@ fn does_not_retry_an_error_that_a_retry_cannot_fix() {
 
 /// After a failover, the held connection reaches a replica, which rejects
 /// writes. A new connection reaches the primary.
-#[test]
-fn retries_after_a_failover_to_a_replica() {
+#[tokio::test(start_paused = true)]
+async fn retries_after_a_failover_to_a_replica() {
     let server = FakeRedis::start(Behavior {
         read_only: 1,
         ..Default::default()
     });
-    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new()).await;
 
-    write_batch(&mut endpoint, "k", "v").unwrap();
+    write_batch(&mut endpoint, "k", "v").await.unwrap();
 
     assert_eq!(server.committed(), vec![pair("k", "v")]);
     assert_eq!(server.connections(), 2);
@@ -546,8 +613,8 @@ fn retries_after_a_failover_to_a_replica() {
 
 /// Redis rejects writes for a while when it is out of memory, has too few
 /// replicas after a failover, cannot write its snapshot, or runs a script.
-#[test]
-fn retries_an_error_that_ends_by_itself() {
+#[tokio::test(start_paused = true)]
+async fn retries_an_error_that_ends_by_itself() {
     for error in [
         "OOM command not allowed when used memory > 'maxmemory'.",
         "NOREPLICAS Not enough good replicas to write.",
@@ -558,9 +625,10 @@ fn retries_an_error_that_ends_by_itself() {
             refuse_set: Some((1, error)),
             ..Default::default()
         });
-        let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+        let (mut endpoint, _callbacks) =
+            endpoint(&server, Some(10), CancellationToken::new()).await;
 
-        write_batch(&mut endpoint, "k", "v").unwrap();
+        write_batch(&mut endpoint, "k", "v").await.unwrap();
 
         assert_eq!(server.committed(), vec![pair("k", "v")], "{error}");
         assert_eq!(server.connections(), 2, "{error}");
@@ -569,19 +637,19 @@ fn retries_an_error_that_ends_by_itself() {
 
 /// Redis can quote a key in its error. The log has the text of the error only
 /// at the `debug` level. The health of the connector has the full text.
-#[test]
-fn a_quoted_key_stays_out_of_the_log() {
+#[tokio::test(start_paused = true)]
+async fn a_quoted_key_stays_out_of_the_log() {
     let server = FakeRedis::start(Behavior {
         refuse_set: Some((2, "MISCONF cannot write the key customer-42")),
         ..Default::default()
     });
-    let (mut endpoint, callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+    let (mut endpoint, callbacks) = endpoint(&server, Some(10), CancellationToken::new()).await;
     endpoint.set_retry_delay(|_| Duration::ZERO);
     let log = Log::default();
     let _guard = log.set_default();
 
     // The first retry logs at `info`, the second at `warn`.
-    write_batch(&mut endpoint, "k", "v").unwrap();
+    write_batch(&mut endpoint, "k", "v").await.unwrap();
 
     let (info, debug) = (log.info_and_above(), log.debug());
     assert_eq!(info.matches("the error MISCONF").count(), 2, "{info}");
@@ -598,16 +666,17 @@ const LIMIT: usize = 1024 * 1024;
 /// Redis 7.4 and later close the connection of a transaction that is larger
 /// than `client-query-buffer-limit`. Each retry would fail the same way, so
 /// the endpoint does not retry, and says why.
-#[test]
-fn does_not_retry_a_transaction_over_the_query_buffer_limit() {
+#[tokio::test(start_paused = true)]
+async fn does_not_retry_a_transaction_over_the_query_buffer_limit() {
     let server = FakeRedis::start(Behavior {
         query_buffer_limit: Some(LIMIT),
         config_limit: Some(LIMIT),
         ..Default::default()
     });
-    let (mut endpoint, callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+    let (mut endpoint, callbacks) = endpoint(&server, Some(10), CancellationToken::new()).await;
 
     let error = write_batch(&mut endpoint, "k", &"v".repeat(LIMIT))
+        .await
         .unwrap_err()
         .to_string();
 
@@ -621,40 +690,44 @@ fn does_not_retry_a_transaction_over_the_query_buffer_limit() {
     assert_eq!(callbacks.unhealthy_reports(), vec![true]);
 
     // A smaller batch gets through on the connection that read the limit.
-    write_batch(&mut endpoint, "k2", "v2").unwrap();
+    write_batch(&mut endpoint, "k2", "v2").await.unwrap();
     assert_eq!(server.committed(), vec![pair("k2", "v2")]);
     assert_eq!(server.connections(), 2);
 }
 
 /// Redis before 7.4 runs a transaction of any size, so a lost connection has
 /// another cause, and a retry can succeed.
-#[test]
-fn retries_a_transaction_over_the_limit_on_a_server_that_runs_it() {
+#[tokio::test(start_paused = true)]
+async fn retries_a_transaction_over_the_limit_on_a_server_that_runs_it() {
     let server = FakeRedis::start(Behavior {
         drop_at_multi: 1,
         config_limit: Some(LIMIT),
         version: Some("7.2.5"),
         ..Default::default()
     });
-    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new()).await;
 
-    write_batch(&mut endpoint, "k", &"v".repeat(LIMIT)).unwrap();
+    write_batch(&mut endpoint, "k", &"v".repeat(LIMIT))
+        .await
+        .unwrap();
 
     assert_eq!(server.committed().len(), 1);
 }
 
 /// An operator can raise the limit while the pipeline runs.
-#[test]
-fn uses_the_limit_that_the_server_has_now() {
+#[tokio::test(start_paused = true)]
+async fn uses_the_limit_that_the_server_has_now() {
     let server = FakeRedis::start(Behavior {
         drop_at_multi: 1,
         config_limit: Some(LIMIT),
         ..Default::default()
     });
-    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new()).await;
     server.set_config_limit(2 * LIMIT);
 
-    write_batch(&mut endpoint, "k", &"v".repeat(LIMIT)).unwrap();
+    write_batch(&mut endpoint, "k", &"v".repeat(LIMIT))
+        .await
+        .unwrap();
 
     assert_eq!(server.committed().len(), 1);
 }
@@ -662,15 +735,16 @@ fn uses_the_limit_that_the_server_has_now() {
 /// If the server does not tell its limit, the endpoint cannot tell a
 /// transaction that is too large from a lost connection. It retries, and its
 /// error gives the size of the transaction and the likely cause.
-#[test]
-fn retries_and_gives_the_size_when_the_limit_is_unknown() {
+#[tokio::test(start_paused = true)]
+async fn retries_and_gives_the_size_when_the_limit_is_unknown() {
     let server = FakeRedis::start(Behavior {
         query_buffer_limit: Some(LIMIT),
         ..Default::default()
     });
-    let (mut endpoint, _callbacks) = endpoint(&server, Some(1), CancellationToken::new());
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(1), CancellationToken::new()).await;
 
     let error = write_batch(&mut endpoint, "k", &"v".repeat(LIMIT))
+        .await
         .unwrap_err()
         .to_string();
 
@@ -687,19 +761,19 @@ fn retries_and_gives_the_size_when_the_limit_is_unknown() {
 }
 
 /// Writes a batch of `count` updates.
-fn write_updates(endpoint: &mut RedisOutputEndpoint, count: usize) -> AnyResult<()> {
+async fn write_updates(endpoint: &mut RedisOutputEndpoint, count: usize) -> AnyResult<()> {
     endpoint.batch_start(0, OutputBatchType::Delta)?;
     for i in 0..count {
         endpoint.push_key(Some(format!("k{i}").as_bytes()), Some(b"v"), &[])?;
     }
-    endpoint.batch_end()
+    endpoint.write_current_batch().await
 }
 
 /// A large batch can take longer than the time limit to send. Redis answers
 /// other clients in that time, but the connection works, so the endpoint does
 /// not send the batch again.
-#[test]
-fn a_slow_transfer_is_not_a_lost_connection() {
+#[tokio::test(start_paused = true)]
+async fn a_slow_transfer_is_not_a_lost_connection() {
     let server = FakeRedis::start(Behavior {
         receive_time: Duration::from_millis(100),
         ..Default::default()
@@ -709,11 +783,12 @@ fn a_slow_transfer_is_not_a_lost_connection() {
         Some(1),
         Duration::from_millis(500),
         CancellationToken::new(),
-    );
+    )
+    .await;
     // One update in each part.
     endpoint.set_part_bytes(1);
 
-    write_updates(&mut endpoint, 10).unwrap();
+    write_updates(&mut endpoint, 10).await.unwrap();
 
     // One transaction, on the first connection.
     assert_eq!(server.committed().len(), 10);
@@ -724,16 +799,16 @@ fn a_slow_transfer_is_not_a_lost_connection() {
 
 /// Redis rejects an update in one part of a transaction. The endpoint writes
 /// the whole transaction again, and Redis applies it once.
-#[test]
-fn retries_a_transaction_of_many_parts() {
+#[tokio::test(start_paused = true)]
+async fn retries_a_transaction_of_many_parts() {
     let server = FakeRedis::start(Behavior {
         read_only: 1,
         ..Default::default()
     });
-    let (mut endpoint, _callbacks) = endpoint(&server, Some(1), CancellationToken::new());
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(1), CancellationToken::new()).await;
     endpoint.set_part_bytes(1);
 
-    write_updates(&mut endpoint, 3).unwrap();
+    write_updates(&mut endpoint, 3).await.unwrap();
 
     assert_eq!(server.committed().len(), 3);
     assert_eq!(server.transactions(), 1);
@@ -742,37 +817,38 @@ fn retries_a_transaction_of_many_parts() {
 
 /// The write buffer of a connection keeps the size of the largest message, so
 /// the endpoint does not hold the connection after a very large value.
-#[test]
-fn replaces_the_connection_after_a_very_large_value() {
+#[tokio::test(start_paused = true)]
+async fn replaces_the_connection_after_a_very_large_value() {
     let server = FakeRedis::start(Behavior::default());
-    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new()).await;
     endpoint.set_part_bytes(100);
 
     // Many parts of a normal size.
-    write_updates(&mut endpoint, 100).unwrap();
-    write_batch(&mut endpoint, "k", "v").unwrap();
+    write_updates(&mut endpoint, 100).await.unwrap();
+    write_batch(&mut endpoint, "k", "v").await.unwrap();
     assert_eq!(server.connections(), 1);
 
-    write_batch(&mut endpoint, "k", &"v".repeat(1000)).unwrap();
-    write_batch(&mut endpoint, "k", "v").unwrap();
+    write_batch(&mut endpoint, "k", &"v".repeat(1000))
+        .await
+        .unwrap();
+    write_batch(&mut endpoint, "k", "v").await.unwrap();
     assert_eq!(server.connections(), 2);
 }
 
-/// A token that stops the pipeline after 10 s, so that a test of a wait that
-/// must end fails and does not hang.
-fn stop_after_10s() -> CancellationToken {
+/// Returns a token that stops the pipeline after `delay` of the paused clock.
+fn stop_after(delay: Duration) -> CancellationToken {
     let shutdown = CancellationToken::new();
     let token = shutdown.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_secs(10));
+    tokio::spawn(async move {
+        pass(delay).await;
         token.cancel();
     });
     shutdown
 }
 
 /// A Redis that refuses the `PING` of the probe is not busy.
-#[test]
-fn retries_when_the_reply_is_lost_and_ping_is_refused() {
+#[tokio::test(start_paused = true)]
+async fn retries_when_the_reply_is_lost_and_ping_is_refused() {
     let server = FakeRedis::start(Behavior {
         silent: 1,
         reject_ping: true,
@@ -782,18 +858,19 @@ fn retries_when_the_reply_is_lost_and_ping_is_refused() {
         &server,
         Some(10),
         Duration::from_millis(300),
-        stop_after_10s(),
-    );
+        stop_after(TOO_LONG),
+    )
+    .await;
 
-    write_batch(&mut endpoint, "k", "v").unwrap();
+    write_batch(&mut endpoint, "k", "v").await.unwrap();
 
     assert_eq!(server.committed(), vec![pair("k", "v"), pair("k", "v")]);
 }
 
 /// A Redis that refuses the connection of the probe is not busy, so
 /// `max_retries` applies.
-#[test]
-fn gives_up_when_the_reply_is_lost_and_redis_is_gone() {
+#[tokio::test(start_paused = true)]
+async fn gives_up_when_the_reply_is_lost_and_redis_is_gone() {
     let server = FakeRedis::start(Behavior {
         silent: 1,
         max_connections: Some(1),
@@ -803,10 +880,12 @@ fn gives_up_when_the_reply_is_lost_and_redis_is_gone() {
         &server,
         Some(2),
         Duration::from_millis(300),
-        stop_after_10s(),
-    );
+        stop_after(TOO_LONG),
+    )
+    .await;
 
     let error = write_batch(&mut endpoint, "k", "v")
+        .await
         .unwrap_err()
         .to_string();
 
@@ -817,8 +896,8 @@ fn gives_up_when_the_reply_is_lost_and_redis_is_gone() {
 /// The network delays the first attempt until after the next batch. The
 /// endpoint closed its connection on the server, so Redis does not run it and
 /// keeps the newer value.
-#[test]
-fn a_late_attempt_does_not_undo_a_later_batch() {
+#[tokio::test(start_paused = true)]
+async fn a_late_attempt_does_not_undo_a_later_batch() {
     let server = FakeRedis::start(Behavior {
         late: 1,
         ..Default::default()
@@ -828,12 +907,13 @@ fn a_late_attempt_does_not_undo_a_later_batch() {
         Some(10),
         Duration::from_millis(200),
         CancellationToken::new(),
-    );
+    )
+    .await;
 
-    write_batch(&mut endpoint, "k", "v1").unwrap();
-    write_batch(&mut endpoint, "k", "v2").unwrap();
+    write_batch(&mut endpoint, "k", "v1").await.unwrap();
+    write_batch(&mut endpoint, "k", "v2").await.unwrap();
     // Longer than the delay.
-    thread::sleep(Duration::from_millis(700));
+    pass(Duration::from_millis(700)).await;
 
     assert_eq!(server.committed(), vec![pair("k", "v1"), pair("k", "v2")]);
     assert_eq!(server.killed(), 1);
@@ -841,39 +921,41 @@ fn a_late_attempt_does_not_undo_a_later_batch() {
 
 /// Without retries, the endpoint still replaces a connection that the server
 /// closed between two batches.
-#[test]
-fn replaces_a_closed_connection_without_retries() {
+#[tokio::test(start_paused = true)]
+async fn replaces_a_closed_connection_without_retries() {
     let server = FakeRedis::start(Behavior {
         close_idle: 1,
         ..Default::default()
     });
-    let (mut endpoint, _callbacks) = endpoint(&server, Some(0), CancellationToken::new());
-    thread::sleep(Duration::from_millis(200));
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(0), CancellationToken::new()).await;
+    pass(Duration::from_millis(200)).await;
 
-    write_batch(&mut endpoint, "k", "v").unwrap();
+    write_batch(&mut endpoint, "k", "v").await.unwrap();
 
     assert_eq!(server.committed(), vec![pair("k", "v")]);
     assert_eq!(server.connections(), 2);
 }
 
 /// Redis can start at the same time as the pipeline.
-#[test]
-fn retries_the_first_connection() {
+#[tokio::test(start_paused = true)]
+async fn retries_the_first_connection() {
     let server = FakeRedis::start(Behavior {
         close_on_accept: 2,
         ..Default::default()
     });
     let mut endpoint = new_endpoint(
-        server.url(),
+        &server,
+        URL,
         Some(10),
         Duration::from_secs(5),
         CancellationToken::new(),
     );
 
     endpoint
-        .connect(Arc::new(RecordingCallbacks::default()))
+        .open_first_connection(Arc::new(RecordingCallbacks::default()))
+        .await
         .unwrap();
-    write_batch(&mut endpoint, "k", "v").unwrap();
+    write_batch(&mut endpoint, "k", "v").await.unwrap();
 
     assert_eq!(server.committed(), vec![pair("k", "v")]);
     assert_eq!(server.connections(), 3);
@@ -881,14 +963,15 @@ fn retries_the_first_connection() {
 
 /// The health of a connector is not visible while the pipeline starts, so the
 /// endpoint gives up the first connection also with no limit on the retries.
-#[test]
-fn gives_up_the_first_connection_without_a_retry_limit() {
+#[tokio::test(start_paused = true)]
+async fn gives_up_the_first_connection_without_a_retry_limit() {
     let server = FakeRedis::start(Behavior {
         close_on_accept: usize::MAX,
         ..Default::default()
     });
     let mut endpoint = new_endpoint(
-        server.url(),
+        &server,
+        URL,
         None,
         Duration::from_secs(5),
         CancellationToken::new(),
@@ -900,7 +983,8 @@ fn gives_up_the_first_connection_without_a_retry_limit() {
     });
 
     let error = endpoint
-        .connect(Arc::new(RecordingCallbacks::default()))
+        .open_first_connection(Arc::new(RecordingCallbacks::default()))
+        .await
         .unwrap_err()
         .to_string();
 
@@ -910,21 +994,23 @@ fn gives_up_the_first_connection_without_a_retry_limit() {
 }
 
 /// A wrong password stays wrong, so the endpoint does not retry it.
-#[test]
-fn does_not_retry_a_wrong_password() {
+#[tokio::test(start_paused = true)]
+async fn does_not_retry_a_wrong_password() {
     let server = FakeRedis::start(Behavior {
         reject_auth: true,
         ..Default::default()
     });
     let mut endpoint = new_endpoint(
-        format!("redis://:wrong@{}/0", server.addr),
+        &server,
+        "redis://:wrong@fake-redis/0",
         Some(10),
         Duration::from_secs(5),
         CancellationToken::new(),
     );
 
     let error = endpoint
-        .connect(Arc::new(RecordingCallbacks::default()))
+        .open_first_connection(Arc::new(RecordingCallbacks::default()))
+        .await
         .unwrap_err()
         .to_string();
 
@@ -935,8 +1021,8 @@ fn does_not_retry_a_wrong_password() {
 /// Redis replies to a large transaction only after it runs it, which can
 /// take longer than the time limit. The endpoint waits for the reply, reads
 /// it in parts, and does not send the transaction again.
-#[test]
-fn waits_for_a_slow_transaction_without_sending_it_again() {
+#[tokio::test(start_paused = true)]
+async fn waits_for_a_slow_transaction_without_sending_it_again() {
     let server = FakeRedis::start(Behavior {
         exec_time: Duration::from_millis(1500),
         ..Default::default()
@@ -946,9 +1032,10 @@ fn waits_for_a_slow_transaction_without_sending_it_again() {
         Some(10),
         Duration::from_millis(300),
         CancellationToken::new(),
-    );
+    )
+    .await;
 
-    write_batch(&mut endpoint, "k", "v").unwrap();
+    write_batch(&mut endpoint, "k", "v").await.unwrap();
 
     assert_eq!(server.committed(), vec![pair("k", "v")]);
     // Unhealthy while Redis is busy, then healthy.
@@ -960,8 +1047,8 @@ fn waits_for_a_slow_transaction_without_sending_it_again() {
 /// The reply to the transaction is lost. Redis answers a `PING` on a new
 /// connection, so the endpoint sends the transaction again on that
 /// connection, without waiting for a time limit per retry.
-#[test]
-fn retries_on_the_probe_connection_when_the_reply_is_lost() {
+#[tokio::test(start_paused = true)]
+async fn retries_on_the_probe_connection_when_the_reply_is_lost() {
     let server = FakeRedis::start(Behavior {
         silent: 1,
         ..Default::default()
@@ -971,9 +1058,10 @@ fn retries_on_the_probe_connection_when_the_reply_is_lost() {
         Some(10),
         Duration::from_millis(300),
         CancellationToken::new(),
-    );
+    )
+    .await;
 
-    write_batch(&mut endpoint, "k", "v").unwrap();
+    write_batch(&mut endpoint, "k", "v").await.unwrap();
 
     // Redis applied the first attempt, and the retry applies it again.
     assert_eq!(server.committed(), vec![pair("k", "v"), pair("k", "v")]);
@@ -983,31 +1071,32 @@ fn retries_on_the_probe_connection_when_the_reply_is_lost() {
 
 /// A network device can drop an idle connection without notice, so the
 /// endpoint replaces a connection that was idle before it uses it.
-#[test]
-fn replaces_an_idle_connection() {
+#[tokio::test(start_paused = true)]
+async fn replaces_an_idle_connection() {
     let server = FakeRedis::start(Behavior::default());
-    let (mut endpoint, callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+    let (mut endpoint, callbacks) = endpoint(&server, Some(10), CancellationToken::new()).await;
     endpoint.set_idle_reconnect(Duration::from_millis(50));
 
-    write_batch(&mut endpoint, "k", "v").unwrap();
-    thread::sleep(Duration::from_millis(100));
-    write_batch(&mut endpoint, "k2", "v2").unwrap();
+    write_batch(&mut endpoint, "k", "v").await.unwrap();
+    pass(Duration::from_millis(100)).await;
+    write_batch(&mut endpoint, "k2", "v2").await.unwrap();
 
     assert_eq!(server.committed(), vec![pair("k", "v"), pair("k2", "v2")]);
     assert_eq!(server.connections(), 2);
     assert_eq!(callbacks.unhealthy_reports(), Vec::<bool>::new());
 }
 
-#[test]
-fn gives_up_when_reconnects_are_refused() {
+#[tokio::test(start_paused = true)]
+async fn gives_up_when_reconnects_are_refused() {
     let server = FakeRedis::start(Behavior {
         drop_at_multi: 1,
         max_connections: Some(1),
         ..Default::default()
     });
-    let (mut endpoint, callbacks) = endpoint(&server, Some(2), CancellationToken::new());
+    let (mut endpoint, callbacks) = endpoint(&server, Some(2), CancellationToken::new()).await;
 
     let error = write_batch(&mut endpoint, "k", "v")
+        .await
         .unwrap_err()
         .to_string();
 
@@ -1018,99 +1107,84 @@ fn gives_up_when_reconnects_are_refused() {
 
 /// After a lost batch, an empty batch checks the connection, and reports
 /// healthy when Redis answers.
-#[test]
-fn an_empty_batch_reports_healthy_after_recovery() {
+#[tokio::test(start_paused = true)]
+async fn an_empty_batch_reports_healthy_after_recovery() {
     let server = FakeRedis::start(Behavior {
         drop_at_multi: 2,
         ..Default::default()
     });
-    let (mut endpoint, callbacks) = endpoint(&server, Some(1), CancellationToken::new());
+    let (mut endpoint, callbacks) = endpoint(&server, Some(1), CancellationToken::new()).await;
 
-    write_batch(&mut endpoint, "k", "v").unwrap_err();
+    write_batch(&mut endpoint, "k", "v").await.unwrap_err();
     assert_eq!(callbacks.unhealthy_reports(), vec![true]);
 
-    write_empty_batch(&mut endpoint).unwrap();
+    write_empty_batch(&mut endpoint).await.unwrap();
 
     assert_eq!(callbacks.unhealthy_reports(), vec![true, false]);
     assert_eq!(server.connections(), 3);
 }
 
+/// When the pipeline stops in the tests of a shutdown.
+const STOP: Duration = Duration::from_millis(300);
+
 /// With no retry limit, only the shutdown of the pipeline ends the retries.
-#[test]
-fn shutdown_ends_unlimited_retries() {
+#[tokio::test(start_paused = true)]
+async fn shutdown_ends_unlimited_retries() {
     let server = FakeRedis::start(Behavior {
         drop_at_multi: usize::MAX,
         ..Default::default()
     });
-    let shutdown = CancellationToken::new();
-    let (mut endpoint, _callbacks) = endpoint(&server, None, shutdown.clone());
+    let start = paused_now();
+    let (mut endpoint, _callbacks) = endpoint(&server, None, stop_after(STOP)).await;
 
-    let stopper = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(300));
-        shutdown.cancel();
-    });
-    let start = Instant::now();
     let error = write_batch(&mut endpoint, "k", "v")
+        .await
         .unwrap_err()
         .to_string();
-    stopper.join().unwrap();
 
     assert!(error.contains("shutting down"), "{error}");
-    // The retry that waits 0.5s ends at the next shutdown check.
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        start.elapsed()
-    );
+    // The shutdown ends the wait of 0.5s or more before the second retry.
+    assert_eq!(paused_now() - start, STOP);
 }
 
 /// A wait for the reply of a busy Redis has no time limit, but the shutdown
 /// of the pipeline ends it.
-#[test]
-fn shutdown_ends_a_wait_for_a_busy_server() {
+#[tokio::test(start_paused = true)]
+async fn shutdown_ends_a_wait_for_a_busy_server() {
     let server = FakeRedis::start(Behavior {
         stall: true,
         ..Default::default()
     });
-    let shutdown = CancellationToken::new();
+    let start = paused_now();
     let (mut endpoint, _callbacks) =
-        endpoint_with_timeout(&server, Some(10), Duration::from_secs(30), shutdown.clone());
+        endpoint_with_timeout(&server, Some(10), Duration::from_secs(30), stop_after(STOP)).await;
 
-    let stopper = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(300));
-        shutdown.cancel();
-    });
-    let start = Instant::now();
     let error = write_batch(&mut endpoint, "k", "v")
+        .await
         .unwrap_err()
         .to_string();
-    stopper.join().unwrap();
 
     assert!(error.contains("shutting down"), "{error}");
     assert!(error.contains("may have applied"), "{error}");
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        start.elapsed()
-    );
+    assert_eq!(paused_now() - start, STOP);
 }
 
 /// A batch without updates does not go to Redis. redis-rs also skips an empty
 /// pipeline, so this holds even without the early return in `batch_end`.
-#[test]
-fn does_not_send_an_empty_batch() {
+#[tokio::test(start_paused = true)]
+async fn does_not_send_an_empty_batch() {
     let server = FakeRedis::start(Behavior::default());
-    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new()).await;
 
-    write_empty_batch(&mut endpoint).unwrap();
-    write_batch(&mut endpoint, "k", "v").unwrap();
+    write_empty_batch(&mut endpoint).await.unwrap();
+    write_batch(&mut endpoint, "k", "v").await.unwrap();
 
     assert_eq!(server.transactions(), 1);
 }
 
 /// Writes one batch of `changes`, in order. A change without a value deletes
 /// its key.
-fn write_changes(
+async fn write_changes(
     endpoint: &mut RedisOutputEndpoint,
     changes: &[(&str, Option<&str>)],
 ) -> AnyResult<()> {
@@ -1118,17 +1192,17 @@ fn write_changes(
     for (key, value) in changes {
         endpoint.push_key(Some(key.as_bytes()), value.map(str::as_bytes), &[])?;
     }
-    endpoint.batch_end()
+    endpoint.write_current_batch().await
 }
 
 /// The encoder sends the deletions of a step before its insertions, so an
 /// update of a row is a `DEL` and then a `SET` of its key. The endpoint sends
 /// only the `SET`. A key that the batch only deletes keeps its `DEL`, at the
 /// end of the transaction.
-#[test]
-fn sends_no_del_for_a_key_that_the_batch_sets() {
+#[tokio::test(start_paused = true)]
+async fn sends_no_del_for_a_key_that_the_batch_sets() {
     let server = FakeRedis::start(Behavior::default());
-    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new()).await;
 
     write_changes(
         &mut endpoint,
@@ -1139,6 +1213,7 @@ fn sends_no_del_for_a_key_that_the_batch_sets() {
             ("inserted", Some("1")),
         ],
     )
+    .await
     .unwrap();
 
     assert_eq!(
@@ -1150,13 +1225,17 @@ fn sends_no_del_for_a_key_that_the_batch_sets() {
 /// A `DEL` that no `SET` of the same key follows in the batch still deletes
 /// the key: also after a `SET` of the key in the batch, and when the `SET`
 /// comes in the next batch.
-#[test]
-fn a_del_that_no_set_follows_still_deletes() {
+#[tokio::test(start_paused = true)]
+async fn a_del_that_no_set_follows_still_deletes() {
     let server = FakeRedis::start(Behavior::default());
-    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new()).await;
 
-    write_changes(&mut endpoint, &[("k", Some("v")), ("k", None), ("j", None)]).unwrap();
-    write_changes(&mut endpoint, &[("j", Some("w"))]).unwrap();
+    write_changes(&mut endpoint, &[("k", Some("v")), ("k", None), ("j", None)])
+        .await
+        .unwrap();
+    write_changes(&mut endpoint, &[("j", Some("w"))])
+        .await
+        .unwrap();
 
     let mut first = server.applied()[0].clone();
     // The order of the deletions in a transaction does not matter.
@@ -1168,10 +1247,10 @@ fn a_del_that_no_set_follows_still_deletes() {
 /// The last update of a key in a batch decides its final state, also when the
 /// batch updates the key more than once. This happens when the `key_fields`
 /// of the view are not unique.
-#[test]
-fn the_last_update_of_a_key_wins() {
+#[tokio::test(start_paused = true)]
+async fn the_last_update_of_a_key_wins() {
     let server = FakeRedis::start(Behavior::default());
-    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new()).await;
 
     write_changes(
         &mut endpoint,
@@ -1186,6 +1265,7 @@ fn the_last_update_of_a_key_wins() {
             ("b", None),
         ],
     )
+    .await
     .unwrap();
 
     assert_eq!(
@@ -1196,10 +1276,10 @@ fn the_last_update_of_a_key_wins() {
 
 /// The deletions that are left go into the same transaction as the insertions,
 /// also when the endpoint sends the transaction in parts.
-#[test]
-fn deletes_in_a_transaction_of_many_parts() {
+#[tokio::test(start_paused = true)]
+async fn deletes_in_a_transaction_of_many_parts() {
     let server = FakeRedis::start(Behavior::default());
-    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new()).await;
     // One command in each part.
     endpoint.set_part_bytes(1);
 
@@ -1212,6 +1292,7 @@ fn deletes_in_a_transaction_of_many_parts() {
             ("inserted", Some("1")),
         ],
     )
+    .await
     .unwrap();
 
     assert_eq!(
@@ -1222,16 +1303,17 @@ fn deletes_in_a_transaction_of_many_parts() {
 
 /// The size of a transaction, which the endpoint checks against the server's
 /// `client-query-buffer-limit`, includes the deletions that it sends.
-#[test]
-fn counts_the_deletions_in_the_size_of_a_transaction() {
+#[tokio::test(start_paused = true)]
+async fn counts_the_deletions_in_the_size_of_a_transaction() {
     let server = FakeRedis::start(Behavior {
         query_buffer_limit: Some(LIMIT),
         config_limit: Some(LIMIT),
         ..Default::default()
     });
-    let (mut endpoint, _callbacks) = endpoint(&server, Some(0), CancellationToken::new());
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(0), CancellationToken::new()).await;
 
     let error = write_changes(&mut endpoint, &[(&"k".repeat(LIMIT), None)])
+        .await
         .unwrap_err()
         .to_string();
 

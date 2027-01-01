@@ -188,6 +188,7 @@ where
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{ProfileChunks, ProfileJsonWriter};
     use serde::{Serialize, Serializer, ser::Error as _};

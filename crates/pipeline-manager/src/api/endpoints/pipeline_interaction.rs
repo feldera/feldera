@@ -8,7 +8,7 @@ use crate::common_error::CommonError;
 use crate::db::storage::Storage;
 use crate::db::types::tenant::TenantId;
 use crate::error::ManagerError;
-use crate::runner::interaction::{ProxyTimeout, StreamLength};
+use crate::runner::interaction::{ProxyTimeout, RunnerInteraction, StreamLength};
 use actix_http::StatusCode;
 use actix_web::{
     HttpRequest, HttpResponse, get,
@@ -790,9 +790,14 @@ pub(crate) async fn get_pipeline_metrics(
         .await?;
     let pipelines = std::slice::from_ref(&pipeline);
 
-    let from_pipeline =
-        metrics::fetch_pipeline_metrics(&state, client.as_ref(), &pipeline, request.query_string())
-            .await;
+    let from_pipeline = metrics::fetch_pipeline_metrics(
+        &state,
+        client.as_ref(),
+        &pipeline,
+        request.query_string(),
+        RunnerInteraction::PIPELINE_HTTP_REQUEST_TIMEOUT,
+    )
+    .await;
 
     match query.format {
         MetricsFormat::Prometheus => {

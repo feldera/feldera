@@ -16,6 +16,7 @@ from feldera.testutils import FELDERA_TEST_NUM_HOSTS, FELDERA_TEST_NUM_WORKERS
 
 from tests import TEST_CLIENT
 from tests.platform.helper import PipelineTestCase, api_url, get_pipeline, put_json
+from tests.utils import settled_status
 
 # A runtime configuration in the spellings a pre-rename release wrote: the unit
 # lives in the key name, and the value is a bare number.
@@ -107,7 +108,7 @@ class TestDeprecatedDurationSpellings(PipelineTestCase):
         pipeline = _create_raw(pipeline_name, dict(LEGACY_RUNTIME_CONFIG))
 
         pipeline.start()
-        assert pipeline.status() == PipelineStatus.RUNNING
+        assert settled_status(pipeline) == PipelineStatus.RUNNING
         _now_from(pipeline)
 
         deployed = _deployment_config(pipeline)

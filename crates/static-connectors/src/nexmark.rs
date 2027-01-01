@@ -546,6 +546,7 @@ inventory::submit! {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use dbsp_connectors::Parser;
     use dbsp_connectors::transport::input_transport_config_to_endpoint;
@@ -628,7 +629,7 @@ mod tests {
             metadata: json!("not metadata"),
             data: rmpv::Value::Nil,
         });
-        wait(|| bid.is_closed(), 10_000).expect("the endpoint never closed");
+        wait("the endpoint to close", || bid.is_closed()).unwrap();
         assert!(
             errors.lock().unwrap().iter().all(|(fatal, _)| *fatal),
             "{:?}",

@@ -1,6 +1,6 @@
 use crate::time::Product;
 use crate::trace::StoragePath;
-use crate::utils::test::CIRCUIT_CASES;
+use crate::utils::test::{CIRCUIT_CASES, start_instant};
 use feldera_types::size::ConfigSize;
 use std::{
     cmp::max,
@@ -8,11 +8,11 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    thread::sleep,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use feldera_storage::tokio::TOKIO;
+use feldera_test::wait;
 use feldera_types::config::dev_tweaks::DevTweaks;
 use feldera_types::memory_pressure::MemoryPressure;
 use proptest::{collection::vec, prelude::*, strategy::BoxedStrategy};
@@ -54,7 +54,12 @@ use crate::{
 };
 
 use super::Filter;
-use crate::circuit::runtime::tests::with_mock_process_rss;
+use crate::{
+    circuit::runtime::tests::wait_for_memory_pressure,
+    profile::{ParkReason, RuntimeIdle, clock::ScriptedClock},
+    storage::bloom_filter_manager::Tick as BloomTick,
+    utils::ProcessMemory,
+};
 use itertools::Itertools;
 
 pub mod test_batch;
@@ -2012,6 +2017,16 @@ where
     assert_eq!(count.load(Ordering::Relaxed), 1);
 }
 
+/// Returns a copy of `trace` with all of its merges done.
+///
+/// Background merges enforce the bounds of a trace lazily, so the size of
+/// `trace` itself depends on how far they got.
+pub(crate) fn fully_merged<B: Batch>(trace: &Spine<B>) -> Spine<B> {
+    let mut merged = trace.fork();
+    merged.complete_merges();
+    merged
+}
+
 fn total_cache_accesses(stats: CacheStats) -> u64 {
     stats
         .0
@@ -2426,275 +2441,128 @@ fn build_fallback_indexed_wset_i32_at(
     ListMerger::merge(&factories, builder, vec![initial.merge_cursor(None, None)])
 }
 
-/// A worker's storage system calls are charged to their own reasons, and only
-/// for the part the thread spends off the CPU: a buffered write or a cached
-/// read runs in the kernel on this thread, where the step's CPU time already
-/// counts it, so charging the whole call would put one interval in two numbers
-/// that divide the step's wall clock between them.
-///
-/// The backend's simulated device latency stands in for the part that really
-/// does block, which is what makes the read and the write measurable here; a
-/// real fsync blocks without any help.
+/// Makes `clock` the clock that charges the storage system calls of the current
+/// worker, and returns the accumulator that takes the charges.
+fn charge_storage_calls_by(clock: ScriptedClock) -> RuntimeIdle {
+    let idle = RuntimeIdle::with_clock(Arc::new(clock));
+    idle.install_on_this_thread();
+    idle
+}
+
+/// A worker's storage system calls are charged to their own reasons, each for
+/// the part that the thread spends off the CPU.
 #[test]
 fn storage_calls_are_charged_to_the_worker_for_their_time_off_the_cpu() {
     /// Blocks per layer file, enough to pass the writer's 1 MiB buffer and so
     /// to spill before the file is finished.
     const BLOCKS: usize = 1024 * 1024 / BLOCK_SIZE + 1;
     const BLOCK_SIZE: usize = 4096;
-    const IO_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+    const CALL: Duration = Duration::from_millis(10);
+    const CALL_ON_CPU: Duration = Duration::from_millis(3);
+    const CALL_OFF_CPU: Duration = Duration::from_millis(7);
 
-    let temp_dir = tempdir().expect("Can't create temp dir for storage");
-    run_in_circuit_with_storage_config(slow_read_storage_config(temp_dir.path(), IO_DELAY), || {
-        use crate::circuit::ThreadCpuTime;
-        use std::time::Instant;
+    run_in_circuit_with_storage(|| {
+        let idle = charge_storage_calls_by(ScriptedClock::ticking(CALL, CALL_ON_CPU));
 
-        let idle = crate::profile::current_runtime_idle()
-            .expect("a worker thread carries its runtime's accumulator");
-        let read = crate::profile::ParkReason::StorageRead as usize;
-        let write = crate::profile::ParkReason::StorageWrite as usize;
-        let sync = crate::profile::ParkReason::StorageSync as usize;
-
-        /// What a call may be charged: no more than its thread spent off the
-        /// CPU, plus a slack for the clock reads around it.
-        ///
-        /// The CPU clock is read first, so that a thread descheduled between
-        /// the two reads widens this bound rather than narrowing it.
-        fn off_cpu(wall: Instant, cpu: ThreadCpuTime) -> std::time::Duration {
-            let cpu = cpu.elapsed();
-            wall.elapsed().saturating_sub(cpu) + std::time::Duration::from_millis(1)
-        }
+        // The charges since the last call of this closure, without the reasons
+        // that were not charged.
+        let mut before = idle.by_reason();
+        let mut new_charges = || {
+            let after = idle.by_reason();
+            let charges = ParkReason::ALL
+                .into_iter()
+                .map(|reason| (reason, after[reason as usize] - before[reason as usize]))
+                .filter(|(_, charge)| !charge.is_zero())
+                .collect::<Vec<_>>();
+            before = after;
+            charges
+        };
 
         // Straight to the backend: the buffer cache sits above it, and a
         // cached block would never reach `pread`.
-        let backend = crate::Runtime::storage_backend().expect("storage is configured");
-        let before = idle.by_reason();
-
+        let backend = Runtime::storage_backend().expect("storage is configured");
         let mut writer = backend.create().expect("create a layer file");
-        let wall = Instant::now();
-        let cpu = ThreadCpuTime::now();
+        assert_eq!(
+            new_charges(),
+            [(ParkReason::StorageMetadata, CALL_OFF_CPU)],
+            "creating a file"
+        );
+
         for _ in 0..BLOCKS {
             let mut block = crate::storage::buffer_cache::FBuf::with_capacity(BLOCK_SIZE);
             block.resize(BLOCK_SIZE, 7);
             writer.write_block(block).expect("write a block");
         }
-        let after_write = idle.by_reason();
-        let written = after_write[write] - before[write];
-        assert!(
-            written >= IO_DELAY / 2,
-            "spilling blocks waited {written:?}"
-        );
-        assert!(
-            written <= off_cpu(wall, cpu),
-            "spilling blocks charged {written:?} of its time off the CPU"
-        );
         assert_eq!(
-            after_write[sync], before[sync],
-            "spilling blocks fsyncs nothing"
+            new_charges(),
+            [(ParkReason::StorageWrite, CALL_OFF_CPU)],
+            "spilling the buffer once"
         );
 
-        // Finishing a file renames it and no longer syncs it: durability is
-        // the committer's job, which is what keeps the fsync off the threads
-        // that write files.
+        // Finishing a file writes the rest of the buffer and renames the file.
+        // It does not sync the file: durability is the committer's job, which
+        // is what keeps the fsync off the threads that write files.
         let reader = writer.complete().expect("finish the file");
-        let after_complete = idle.by_reason();
         assert_eq!(
-            after_complete[sync], after_write[sync],
-            "finishing a file fsyncs nothing"
+            new_charges(),
+            [
+                (ParkReason::StorageWrite, CALL_OFF_CPU),
+                (ParkReason::StorageMetadata, CALL_OFF_CPU)
+            ],
+            "finishing a file"
         );
 
-        let wall = Instant::now();
-        let cpu = ThreadCpuTime::now();
         reader.commit().expect("commit the file");
-        let after_sync = idle.by_reason();
-        let synced = after_sync[sync] - after_complete[sync];
-        assert!(synced > Duration::ZERO, "committing a file fsyncs it");
+        let charges = new_charges();
         assert!(
-            synced <= off_cpu(wall, cpu),
-            "committing a file charged {synced:?} of its time off the CPU"
-        );
-        assert_eq!(
-            after_sync[read], before[read],
-            "finishing and committing a file reads nothing"
+            matches!(charges[..], [(ParkReason::StorageSync, _)]),
+            "committing a file charged {charges:?}"
         );
 
-        let wall = Instant::now();
-        let cpu = ThreadCpuTime::now();
         reader
             .read_block(feldera_storage::block::BlockLocation::new(0, BLOCK_SIZE).unwrap())
             .expect("read the block back");
-        let after_read = idle.by_reason();
-        let waited = after_read[read] - after_sync[read];
-        assert!(waited >= IO_DELAY / 2, "a block read waited {waited:?}");
-        assert!(
-            waited <= off_cpu(wall, cpu),
-            "a block read charged {waited:?} of its time off the CPU"
-        );
         assert_eq!(
-            after_read[sync], after_sync[sync],
-            "a block read fsyncs nothing"
+            new_charges(),
+            [(ParkReason::StorageRead, CALL_OFF_CPU)],
+            "reading a block"
         );
 
-        assert_eq!(
-            idle.by_reason().iter().sum::<std::time::Duration>(),
-            idle.total(),
-            "the breakdown adds up to the total it splits"
-        );
-    });
-}
-
-/// A buffered write is not idle time: it runs in the kernel on this thread,
-/// where the step's CPU time already counts it.  Writing enough to make that
-/// CPU time dominate pins the difference, which a call that also blocks, or one
-/// the backend delays on purpose, would hide.
-#[test]
-fn a_buffered_write_is_charged_only_for_its_time_off_the_cpu() {
-    const BLOCK_SIZE: usize = 4096;
-    const BLOCKS: usize = 8 * 1024; // 32 MiB, enough for the kernel's copy to dominate
-
-    run_in_circuit_with_storage(|| {
-        use crate::circuit::ThreadCpuTime;
-        use std::time::Instant;
-
-        let idle = crate::profile::current_runtime_idle()
-            .expect("a worker thread carries its runtime's accumulator");
-        let write = crate::profile::ParkReason::StorageWrite as usize;
-
-        let backend = crate::Runtime::storage_backend().expect("storage is configured");
-        let mut writer = backend.create().expect("create a layer file");
-        let before = idle.by_reason();
-        let wall = Instant::now();
-        let cpu = ThreadCpuTime::now();
-        for _ in 0..BLOCKS {
-            let mut block = crate::storage::buffer_cache::FBuf::with_capacity(BLOCK_SIZE);
-            block.resize(BLOCK_SIZE, 7);
-            writer.write_block(block).expect("write a block");
-        }
-        // The CPU clock is read first, so that a thread descheduled between the
-        // two reads widens the bound rather than narrowing it.
-        let cpu = cpu.elapsed();
-        let wall = wall.elapsed();
-        let charged = idle.by_reason()[write] - before[write];
-
-        // On an idle machine the kernel's copy accounts for nearly all of this,
-        // which is what makes the bound tight enough to catch the whole call
-        // being charged.  A loaded node deschedules the thread instead, which
-        // is time the guard may charge, so the bound loosens rather than the
-        // test failing.
-        assert!(
-            charged <= wall.saturating_sub(cpu) + Duration::from_millis(1),
-            "writing {BLOCKS} blocks charged {charged:?} as wait, of {wall:?} with {cpu:?} on the CPU"
-        );
-    });
-}
-
-/// Creating, finishing and dropping a layer file costs a system call apiece
-/// that moves no data: `open`, `rename`, `unlink`.  Locally each of those runs
-/// on the CPU and so is charged almost nothing, but on storage that blocks
-/// they are exactly the calls whose time would otherwise go missing.  What is
-/// pinned here is that they never charge more than their thread spent off the
-/// CPU.
-#[test]
-fn storage_metadata_calls_charge_no_more_than_their_time_off_the_cpu() {
-    run_in_circuit_with_storage(|| {
-        use crate::circuit::ThreadCpuTime;
-        use std::time::Instant;
-
-        let idle = crate::profile::current_runtime_idle()
-            .expect("a worker thread carries its runtime's accumulator");
-        let metadata = crate::profile::ParkReason::StorageMetadata as usize;
-
-        let backend = crate::Runtime::storage_backend().expect("storage is configured");
-        let before = idle.by_reason();
-        let wall = Instant::now();
-        let cpu = ThreadCpuTime::now();
-
-        let writer = backend.create().expect("create a layer file");
-        let reader = writer.complete().expect("finish the file");
         // The file was never marked to keep, so the last reference unlinks it.
         drop(reader);
-
-        let charged = idle.by_reason()[metadata] - before[metadata];
-        // The CPU clock is read first; see `off_cpu` above.
-        let cpu = cpu.elapsed();
-        let off_cpu = wall.elapsed().saturating_sub(cpu) + Duration::from_millis(1);
-        assert!(
-            charged <= off_cpu,
-            "opening, renaming and unlinking a file charged {charged:?} of {off_cpu:?} off the CPU"
+        assert_eq!(
+            new_charges(),
+            [(ParkReason::StorageMetadata, CALL_OFF_CPU)],
+            "deleting a file"
         );
     });
 }
 
-/// Storage whose reads sleep, so that a test observes a wait rather than
-/// racing a read that has already finished.
-fn slow_read_storage_config(
-    path: &std::path::Path,
-    read_delay: std::time::Duration,
-) -> CircuitConfig {
-    use feldera_types::config::{FileBackendConfig, StorageBackendConfig};
-
-    let mut config = CircuitConfig::with_workers(1).with_storage(Some(
-        crate::circuit::CircuitStorageConfig::for_config(
-            crate::circuit::StorageConfig {
-                path: path.to_string_lossy().into_owned(),
-                cache: crate::circuit::StorageCacheConfig::default(),
-            },
-            crate::circuit::StorageOptions {
-                min_spill_size: Some(ConfigSize::ZERO),
-                backend: StorageBackendConfig::File(Box::new(FileBackendConfig {
-                    ioop_latency: Some(read_delay.into()),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            },
-        )
-        .unwrap(),
-    ));
-    // Writing a file leaves its blocks in the buffer cache, which sits above
-    // the backend, so a reader has to be able to evict them to reach storage.
-    config.dev_tweaks.eager_evict = Some(true);
-    config
-}
-
-/// `fetch` hands its block reads to the blocking pool, where no accumulator is
-/// installed, and awaits them.  The worker's runtime parks with no system call
-/// for the park hook to look at, so the wait has to name the read itself or it
-/// lands in the breakdown's catch-all.
+/// A storage system call that runs in the kernel on this thread all the time,
+/// as a buffered write does, is not idle time: the step's CPU time already
+/// counts it.
 #[test]
-fn a_fetch_waiting_for_a_block_read_declares_the_read() {
-    use std::{
-        future::Future,
-        task::{Context, Waker},
-    };
+fn storage_calls_on_the_cpu_are_not_charged() {
+    const BLOCK_SIZE: usize = 4096;
+    const CALL: Duration = Duration::from_millis(10);
 
-    // Long enough that the read cannot finish between issuing it and parking
-    // for it, even on a node loaded enough to deschedule this thread in
-    // between.
-    const READ_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+    run_in_circuit_with_storage(|| {
+        let idle = charge_storage_calls_by(ScriptedClock::ticking(CALL, CALL));
 
-    let temp_dir = tempdir().expect("Can't create temp dir for storage");
-    run_in_circuit_with_storage_config(
-        slow_read_storage_config(temp_dir.path(), READ_DELAY),
-        || {
-            let keys = (0..4096u32).collect::<Vec<_>>();
-            let batch = build_file_wset_u32(&keys);
-            batch.evict();
-            // Left in the cache: the fetch walks it before it issues any read,
-            // and the test is about the wait for the read.
-            let wanted = build_file_wset_u32(&keys);
+        let backend = Runtime::storage_backend().expect("storage is configured");
+        let mut writer = backend.create().expect("create a layer file");
+        let mut block = crate::storage::buffer_cache::FBuf::with_capacity(BLOCK_SIZE);
+        block.resize(BLOCK_SIZE, 7);
+        writer.write_block(block).expect("write a block");
+        let reader = writer.complete().expect("finish the file");
+        reader.commit().expect("commit the file");
+        reader
+            .read_block(feldera_storage::block::BlockLocation::new(0, BLOCK_SIZE).unwrap())
+            .expect("read the block back");
+        drop(reader);
 
-            let mut fetch = std::pin::pin!(batch.fetch(&wanted));
-            let mut context = Context::from_waker(Waker::noop());
-
-            assert!(
-                fetch.as_mut().poll(&mut context).is_pending(),
-                "the fetch finished before it had to wait for a block"
-            );
-            assert_eq!(
-                crate::profile::current_park_reason(),
-                crate::profile::ParkReason::StorageRead
-            );
-        },
-    );
+        assert_eq!(idle.total(), Duration::ZERO);
+    });
 }
 
 /// The hint reaches the file cursor through everything between: a spine
@@ -2887,58 +2755,48 @@ fn a_threshold_builder_reserves_no_more_than_the_threshold() {
 #[test]
 fn critical_memory_pressure_keeps_an_empty_builder_in_memory() {
     const GIB: u64 = 1 << 30;
+    let dir = tempdir().expect("temp dir");
     // 9.6 GiB of a 10 GiB limit is past the 95% where Critical starts.
-    with_mock_process_rss(96 * GIB / 10, || {
-        let dir = tempdir().expect("temp dir");
-        let config = CircuitConfig::with_workers(1)
-            .with_temporary_storage(dir.path())
-            .with_max_rss_bytes(Some(10 * GIB));
-        run_in_circuit_with_storage_config(config, || {
-            // The runtime samples the process size once a second.
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while Runtime::memory_pressure() != Some(MemoryPressure::Critical) {
-                assert!(
-                    Instant::now() < deadline,
-                    "memory pressure stayed at {:?}",
-                    Runtime::memory_pressure()
-                );
-                sleep(Duration::from_millis(100));
-            }
-            assert_eq!(Runtime::min_step_storage_bytes(), Some(0));
+    let config = CircuitConfig::with_workers(1)
+        .with_process_memory(&ProcessMemory::with_rss_bytes(96 * GIB / 10))
+        .with_temporary_storage(dir.path())
+        .with_max_rss_bytes(Some(10 * GIB));
+    run_in_circuit_with_storage_config(config, || {
+        wait_for_memory_pressure(&Runtime::runtime().unwrap(), MemoryPressure::Critical);
+        assert_eq!(Runtime::min_step_storage_bytes(), Some(0));
 
-            const CAPACITY: usize = 1_000_000;
-            const ALLOWANCE: usize = 64 * 1024;
-            let factories =
-                <crate::trace::FallbackIndexedWSetFactories<DynI32, DynI32, DynZWeight>>::new::<
-                    i32,
-                    i32,
-                    ZWeight,
-                >();
-            type Indexed =
-                <crate::trace::FallbackIndexedWSet<DynI32, DynI32, DynZWeight> as Batch>::Builder;
-            let empty = Indexed::with_capacity(&factories, CAPACITY, CAPACITY);
-            let reserved = empty.size_of().total_bytes();
-            assert!(
-                reserved < ALLOWANCE,
-                "a builder under Critical pressure holds {reserved} bytes for a guess of {CAPACITY} rows"
-            );
-            assert_eq!(
-                empty.done().location(),
-                BatchLocation::Memory,
-                "an empty batch went to storage under Critical pressure"
-            );
+        const CAPACITY: usize = 1_000_000;
+        const ALLOWANCE: usize = 64 * 1024;
+        let factories =
+            <crate::trace::FallbackIndexedWSetFactories<DynI32, DynI32, DynZWeight>>::new::<
+                i32,
+                i32,
+                ZWeight,
+            >();
+        type Indexed =
+            <crate::trace::FallbackIndexedWSet<DynI32, DynI32, DynZWeight> as Batch>::Builder;
+        let empty = Indexed::with_capacity(&factories, CAPACITY, CAPACITY);
+        let reserved = empty.size_of().total_bytes();
+        assert!(
+            reserved < ALLOWANCE,
+            "a builder under Critical pressure holds {reserved} bytes for a guess of {CAPACITY} rows"
+        );
+        assert_eq!(
+            empty.done().location(),
+            BatchLocation::Memory,
+            "an empty batch went to storage under Critical pressure"
+        );
 
-            let (key, val, weight): (i32, i32, ZWeight) = (1, 7, 1);
-            let mut one = Indexed::with_capacity(&factories, CAPACITY, CAPACITY);
-            one.push_time_diff(&(), weight.erase());
-            one.push_val(val.erase());
-            one.push_key(key.erase());
-            assert_eq!(
-                one.done().location(),
-                BatchLocation::Storage,
-                "a batch with content stayed in memory under Critical pressure"
-            );
-        });
+        let (key, val, weight): (i32, i32, ZWeight) = (1, 7, 1);
+        let mut one = Indexed::with_capacity(&factories, CAPACITY, CAPACITY);
+        one.push_time_diff(&(), weight.erase());
+        one.push_val(val.erase());
+        one.push_key(key.erase());
+        assert_eq!(
+            one.done().location(),
+            BatchLocation::Storage,
+            "a batch with content stayed in memory under Critical pressure"
+        );
     });
 }
 
@@ -3645,109 +3503,148 @@ fn file_val_batch_filter_follows_the_rate() {
     );
 }
 
-/// With the experimental `adaptive_bloom_filter` dev tweak on, high memory
-/// pressure evicts one module from a large file batch's Bloom filter, and the
-/// filter then restores it from the file. The batch finds every key
-/// throughout.
+/// The memory limit of [with_bloom_batch], small enough that a filter of about
+/// 1 MiB can end the pressure by itself, which eviction requires.
+const BLOOM_MEMORY_LIMIT: u64 = 8 << 20;
+
+/// A process size that is low pressure under [BLOOM_MEMORY_LIMIT].
+const BLOOM_LOW_RSS: u64 = BLOOM_MEMORY_LIMIT / 8;
+
+/// A process size that is high pressure under [BLOOM_MEMORY_LIMIT], which
+/// starts at 90%.
+const BLOOM_HIGH_RSS: u64 = BLOOM_MEMORY_LIMIT / 100 * 91;
+
+/// Returns key `i` of the batch in [with_bloom_batch].
+fn bloom_key(i: u64) -> u64 {
+    i * 7919
+}
+
+/// Runs `test` with a batch of `keys` keys in a file, in a runtime with the
+/// experimental `adaptive_bloom_filter` dev tweak on.
 ///
-/// `rate` picks the block format: four modules at 1e-4 are written as a
-/// modular block, one module at 0.1 in the original one-module encoding.
-/// `keys` must make the filter large enough to be enrolled.
+/// `rate` picks the format of the batch's Bloom filter: four modules at 1e-4
+/// are written as a modular block, one module at 0.1 in the original one-module
+/// encoding.  `keys` must make the filter large enough to be enrolled.
+fn with_bloom_batch(
+    rate: f64,
+    keys: u64,
+    memory: &ProcessMemory,
+    test: impl FnOnce(FileWSet<DynData, DynZWeight>) + Clone + Send + 'static,
+) {
+    let dir = tempdir().expect("temp dir");
+    let mut config = CircuitConfig::with_workers(1)
+        .with_process_memory(memory)
+        .with_temporary_storage(dir.path())
+        .with_max_rss_bytes(Some(BLOOM_MEMORY_LIMIT));
+    config.dev_tweaks.adaptive_bloom_filter = Some(true);
+    config.dev_tweaks.enable_roaring = Some(false);
+    set_false_positive_rate(&mut config, rate);
+    run_in_circuit_with_storage_config(config, move || {
+        let factories = <FileWSetFactories<DynData, DynZWeight>>::new::<u64, (), ZWeight>();
+        let mut builder = <FileWSet<DynData, DynZWeight> as Batch>::Builder::with_capacity(
+            &factories,
+            keys as usize,
+            0,
+        );
+        for i in 0..keys {
+            let weight: ZWeight = 1;
+            builder.push_time_diff(&(), weight.erase());
+            builder.push_key(bloom_key(i).erase());
+        }
+        let batch = builder.done();
+        assert_eq!(batch.membership_filter_kind(), FilterKind::Bloom);
+        let full = batch.membership_filter_stats().size_byte;
+        assert!(
+            full >= crate::storage::tracking_bloom_filter::MIN_EVICTABLE_BYTES,
+            "a filter of {full} bytes is too small to enroll"
+        );
+        test(batch);
+    });
+}
+
+/// High memory pressure evicts one module from a large file batch's Bloom
+/// filter, and the filter then restores it from the file. The batch finds every
+/// key throughout.
 fn assert_bloom_evicts_and_restores(rate: f64, keys: u64, modules: u32) {
-    // A limit small enough that the filter, about 1 MiB, can end the pressure
-    // by itself, which eviction requires.
-    const LIMIT: u64 = 8 << 20;
-    const LOW: u64 = LIMIT / 8;
-    // The last module goes only at critical pressure, which starts at 95%.
-    // High pressure starts at 90%.
-    let pressured = if modules == 1 {
-        LIMIT / 100 * 96
-    } else {
-        LIMIT / 100 * 91
-    };
-    let key = |i: u64| i * 7919;
     let assert_all_keys = move |batch: &FileWSet<DynData, DynZWeight>, when: &str| {
         for i in (0..keys).step_by(997) {
             let mut cursor = batch.cursor();
             assert!(
-                cursor.seek_key_exact(key(i).erase(), None),
+                cursor.seek_key_exact(bloom_key(i).erase(), None),
                 "lost key {} {when}",
-                key(i)
+                bloom_key(i)
             );
         }
     };
 
-    with_mock_process_rss(LOW, || {
-        let dir = tempdir().expect("temp dir");
-        let mut config = CircuitConfig::with_workers(1)
-            .with_temporary_storage(dir.path())
-            .with_max_rss_bytes(Some(LIMIT));
-        config.dev_tweaks.adaptive_bloom_filter = Some(true);
-        config.dev_tweaks.enable_roaring = Some(false);
-        set_false_positive_rate(&mut config, rate);
-        run_in_circuit_with_storage_config(config, move || {
-            let factories = <FileWSetFactories<DynData, DynZWeight>>::new::<u64, (), ZWeight>();
-            let mut builder = <FileWSet<DynData, DynZWeight> as Batch>::Builder::with_capacity(
-                &factories,
-                keys as usize,
-                0,
-            );
-            for i in 0..keys {
-                let weight: ZWeight = 1;
-                builder.push_time_diff(&(), weight.erase());
-                builder.push_key(key(i).erase());
+    let memory = ProcessMemory::with_rss_bytes(BLOOM_LOW_RSS);
+    with_bloom_batch(rate, keys, &memory, move |batch| {
+        let full = batch.membership_filter_stats().size_byte;
+
+        // The last module goes only at critical pressure.
+        let pressure = if modules == 1 {
+            MemoryPressure::Critical
+        } else {
+            MemoryPressure::High
+        };
+        // The RSS monitor of the runtime ticks too, at the real time. It takes
+        // no step for an interval after this one, which lies an hour ahead.
+        let in_an_hour = start_instant() + Duration::from_secs(3600);
+        let runtime = Runtime::runtime().unwrap();
+        let manager = runtime.bloom_filter_manager();
+        assert_eq!(
+            manager.tick(pressure, None, in_an_hour),
+            BloomTick::Step {
+                from: modules,
+                to: modules - 1
             }
-            let batch = builder.done();
-            assert_eq!(batch.membership_filter_kind(), FilterKind::Bloom);
-            let full = batch.membership_filter_stats().size_byte;
-            assert!(
-                full >= crate::storage::tracking_bloom_filter::MIN_EVICTABLE_BYTES,
-                "a filter of {full} bytes is too small to enroll"
-            );
+        );
 
-            crate::circuit::runtime::tests::set_mock_process_rss_bytes(pressured);
-            let runtime = Runtime::runtime().unwrap();
-            // Wait for the trim itself, not the module limit: the monitor
-            // thread publishes the module limit before it trims.
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while batch.membership_filter_stats().size_byte == full {
-                assert!(Instant::now() < deadline, "the filter was never trimmed");
-                sleep(Duration::from_millis(100));
-            }
-            // Back to low pressure, so the module limit stays where it is.
-            crate::circuit::runtime::tests::set_mock_process_rss_bytes(LOW);
-            assert_eq!(runtime.bloom_filter_max_modules(), Some(modules - 1));
+        let shrunk = batch.membership_filter_stats().size_byte;
+        assert!(
+            shrunk < full,
+            "the filter kept {shrunk} bytes of {full} after the module limit dropped"
+        );
+        assert_all_keys(&batch, "after eviction");
 
-            let shrunk = batch.membership_filter_stats().size_byte;
-            assert!(
-                shrunk < full,
-                "the filter kept {shrunk} bytes of {full} after the module limit dropped"
-            );
-            assert_all_keys(&batch, "after eviction");
+        // A batch opened under pressure reads only the modules it keeps,
+        // and still enrolls, so it can read the rest back later.
+        let factories = <FileWSetFactories<DynData, DynZWeight>>::new::<u64, (), ZWeight>();
+        let path = batch.file_reader().unwrap().path().to_string().into();
+        let reopened = FileWSet::<DynData, DynZWeight>::from_path(&factories, &path)
+            .expect("reopening the batch");
+        assert_eq!(reopened.membership_filter_stats().size_byte, shrunk);
+        assert_all_keys(&reopened, "after reopening under pressure");
 
-            // A batch opened under pressure reads only the modules it keeps,
-            // and still enrolls, so it can read the rest back later.
-            let path = batch.file_reader().unwrap().path().to_string().into();
-            let reopened = FileWSet::<DynData, DynZWeight>::from_path(&factories, &path)
-                .expect("reopening the batch");
-            assert_eq!(reopened.membership_filter_stats().size_byte, shrunk);
-            assert_all_keys(&reopened, "after reopening under pressure");
+        // The module limit only comes back after a minute of low pressure,
+        // so read the dropped modules directly, the way a restoring tick
+        // does.
+        let filters = manager.live_filters();
+        assert_eq!(filters.len(), 2, "the reopened batch did not enroll");
+        for filter in &filters {
+            let added = filter.restore_one().expect("reading the module back");
+            assert!(added > 0, "no module was read back");
+            assert_eq!(filter.resident_modules(), modules);
+        }
+        assert_eq!(batch.membership_filter_stats().size_byte, full);
+        assert_eq!(reopened.membership_filter_stats().size_byte, full);
+        assert_all_keys(&batch, "after restoring");
+        assert_all_keys(&reopened, "after restoring the reopened batch");
+    });
+}
 
-            // The module limit only comes back after a minute of low pressure,
-            // so read the dropped modules directly, the way a restoring tick
-            // does.
-            let filters = runtime.bloom_filter_manager().live_filters();
-            assert_eq!(filters.len(), 2, "the reopened batch did not enroll");
-            for filter in &filters {
-                let added = filter.restore_one().expect("reading the module back");
-                assert!(added > 0, "no module was read back");
-                assert_eq!(filter.resident_modules(), modules);
-            }
-            assert_eq!(batch.membership_filter_stats().size_byte, full);
-            assert_eq!(reopened.membership_filter_stats().size_byte, full);
-            assert_all_keys(&batch, "after restoring");
-            assert_all_keys(&reopened, "after restoring the reopened batch");
-        });
+/// The RSS monitor of a runtime evicts Bloom filter modules once the process
+/// grows.
+#[test]
+fn the_rss_monitor_evicts_bloom_filter_modules() {
+    let memory = ProcessMemory::with_rss_bytes(BLOOM_LOW_RSS);
+    with_bloom_batch(1e-4, 600_000, &memory.clone(), move |batch| {
+        let full = batch.membership_filter_stats().size_byte;
+        memory.set_rss_bytes(BLOOM_HIGH_RSS);
+        wait("the filter to lose a module", || {
+            batch.membership_filter_stats().size_byte < full
+        })
+        .unwrap();
     });
 }
 

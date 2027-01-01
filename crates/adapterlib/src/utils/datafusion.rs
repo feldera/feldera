@@ -692,6 +692,7 @@ pub async fn validate_timestamp_column(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{
         columns_referenced_by_expression, columns_referenced_by_order_by, create_runtime_env,

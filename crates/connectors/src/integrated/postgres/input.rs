@@ -541,6 +541,7 @@ async fn wait_running(receiver: &mut Receiver<PipelineState>) {
 }
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::integrated::postgres::test::basic_relation;

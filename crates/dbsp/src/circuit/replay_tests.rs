@@ -1,13 +1,15 @@
+use feldera_test::wait;
 use feldera_types::config::StorageConfig;
 
 use crate::{
-    Circuit, CmpFunc, DBData, IndexedZSetHandle, OrdIndexedZSet, OrdZSet, OutputHandle,
+    Circuit, CmpFunc, DBData, DBSPHandle, IndexedZSetHandle, OrdIndexedZSet, OrdZSet, OutputHandle,
     RootCircuit, Runtime, Stream, ZSetHandle, ZWeight,
     algebra::AddByRef,
     circuit::dbsp_handle::CircuitStorageConfig,
     default_hash, indexed_zset,
     operator::{
         ConstantGenerator, IncrementalConstantGenerator, Max, Min,
+        communication::ExchangeDirectory,
         dynamic::balance::{BalancerHint, PartitioningPolicy},
         time_series::{RelOffset, RelRange},
     },
@@ -2700,9 +2702,15 @@ fn run_concurrent_bootstrap_test_on_hosts<I, OO, ON>(
                 push_to_host::<_, I>(&hosts, offset, chunk.clone(), |handles| &handles.0);
             }
             let run_first = first_chunk.is_some();
+            let n_received =
+                |handle: &DBSPHandle| ExchangeDirectory::for_runtime(handle.runtime()).n_received();
+            let n_received_before = hosts.map(move |handle| n_received(handle))[0];
             hosts.map_with_index(move |host, handle| {
-                if host == 0 && n_hosts > 1 {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                if host == 0 && n_hosts > 1 && run_first {
+                    wait("another host to send to host 0", || {
+                        n_received(handle) > n_received_before
+                    })
+                    .unwrap();
                 }
                 handle.complete_concurrent_bootstrap().unwrap();
                 if run_first {

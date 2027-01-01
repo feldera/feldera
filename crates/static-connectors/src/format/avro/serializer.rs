@@ -804,6 +804,7 @@ impl<'a> Serializer for AvroSchemaSerializer<'a> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::format::avro::serializer::{AvroSchemaSerializer, avro_ser_config};
     use crate::test::{EmbeddedStruct, TestStruct2};

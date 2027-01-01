@@ -41,6 +41,7 @@ pub use output::KafkaOutputEndpoint as KafkaFtOutputEndpoint;
 use super::{START_CALL_TIMEOUT, StartRetry, rdkafka_loglevel_from, retry_while_starting};
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod test;
 
 /// Set `option` to `val`; return an error if `option` is set to a different

@@ -1,4 +1,5 @@
-import { expect, type Page, type Route, test } from '@playwright/test'
+import { expect, type Page } from '@playwright/test'
+import { patchResponses, test } from '../routes'
 import { loginAs } from './login'
 
 const CALLS_KEY = 'e2e_conceptualhq_calls'
@@ -17,14 +18,17 @@ const FAKE_LOADER = `(() => {
   queue.forEach(record)
 })()`
 
-const trackedEvents = (page: Page) =>
+/** The arguments of each recorded `ca(command, ...)` call. */
+const recordedCalls = (page: Page, command: string) =>
   page.evaluate(
-    (key) =>
+    ([key, command]) =>
       (JSON.parse(localStorage.getItem(key) ?? '[]') as unknown[][])
-        .filter((call) => call[0] === 'track')
+        .filter((call) => call[0] === command)
         .map((call) => call.slice(1)),
-    CALLS_KEY
+    [CALLS_KEY, command]
   )
+
+const trackedEvents = (page: Page) => recordedCalls(page, 'track')
 
 // The console sends the host that the test opens.
 const signup = (email: string) => {
@@ -34,39 +38,31 @@ const signup = (email: string) => {
 
 type Body = Record<string, unknown>
 
-const fulfillPatched = async (route: Route, patch: Body | ((body: Body) => Body)) => {
-  const response = await route.fetch()
-  const body: Body = await response.json()
-  const headers = { ...response.headers() }
-  // The patched body is not compressed and has a new length.
-  delete headers['content-encoding']
-  delete headers['content-length']
-  await route.fulfill({
-    response,
-    headers,
-    body: JSON.stringify({ ...body, ...(typeof patch === 'function' ? patch(body) : patch) })
-  })
-}
-
 // The manager has no ConceptualHQ key, so give one to the console.
 const enableConceptualHq = async (page: Page) => {
-  await page.route(/\/v0\/config(?:\?|$)/, (route) =>
-    fulfillPatched(route, { conceptualhq: 'e2e-key' })
-  )
+  await patchResponses(page, /\/v0\/config(?:\?|$)/, (config: Body) => ({
+    ...config,
+    conceptualhq: 'e2e-key'
+  }))
   await page.route('https://oqiset.feldera.com/analytics/loader-v1.js*', (route) =>
     route.fulfill({ contentType: 'text/javascript', body: FAKE_LOADER })
   )
 }
 
+// The manager can have created the user long ago, so the test sets the time to
+// now. The manager must still send the field.
+const serveNewUser = (page: Page, patch: Body = {}) =>
+  patchResponses(page, SESSION_URL, (session: Body) => ({
+    ...session,
+    // biome-ignore lint/plugin: the console compares it with the clock of the manager
+    user_created_at: session.user_created_at && new Date().toISOString(),
+    ...patch
+  }))
+
 // Signs in as `writer`, and the browser caches a session with a recent
-// `user_created_at`. The manager can have created `writer` long ago, so the
-// test sets the time to now. The manager must still send the field.
+// `user_created_at`.
 const loginNewUser = async (page: Page) => {
-  await page.route(SESSION_URL, (route) =>
-    fulfillPatched(route, (body) => ({
-      user_created_at: body.user_created_at && new Date().toISOString()
-    }))
-  )
+  await serveNewUser(page)
   await loginAs(page, 'writer')
   await expect.poll(() => trackedEvents(page)).toEqual([signup('writer@example.com'), ['signin']])
 }
@@ -87,12 +83,21 @@ test.describe('ConceptualHQ on an authenticated instance', () => {
     await enableConceptualHq(page)
     await loginNewUser(page)
 
-    // The reload renders from the cached config and refreshes it in the
-    // background. The console reports the login after that refresh.
-    const refreshed = page.waitForResponse(SESSION_URL)
+    // The reload renders from the cached session and refreshes it in the
+    // background. The console caches the new session, which has a marker, and
+    // reports the login in the same task.
+    await serveNewUser(page, { is_refreshed: true })
     await page.reload()
-    await refreshed
-    await page.waitForTimeout(1_000)
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const session = localStorage.getItem('feldera_session_config_cache')
+          return session && JSON.parse(session).is_refreshed
+        })
+      )
+      .toBe(true)
+    // The loader records the queued calls in order, `identify` first.
+    await expect.poll(() => recordedCalls(page, 'identify')).toHaveLength(2)
     expect(await trackedEvents(page)).toEqual([signup('writer@example.com'), ['signin']])
   })
 
@@ -102,9 +107,10 @@ test.describe('ConceptualHQ on an authenticated instance', () => {
 
     // Make `reader` an old user. Then only the cached session of `writer` has a
     // recent `user_created_at`. This route takes precedence over the one for `writer`.
-    await page.route(SESSION_URL, (route) =>
-      fulfillPatched(route, { user_created_at: '2020-01-01T00:00:00Z' })
-    )
+    await patchResponses(page, SESSION_URL, (session: Body) => ({
+      ...session,
+      user_created_at: '2020-01-01T00:00:00Z'
+    }))
     const refreshed = page.waitForResponse(SESSION_URL)
     await switchToReader(page)
     await refreshed
@@ -125,6 +131,6 @@ test.describe('ConceptualHQ on an authenticated instance', () => {
 
     // The background refresh starts 2 s after the login. `reportLogin` sends
     // `signup` before `signin`, so this check also covers the signup.
-    await expect.poll(() => trackedEvents(page), { timeout: 15_000 }).toEqual([['signin']])
+    await expect.poll(() => trackedEvents(page)).toEqual([['signin']])
   })
 })

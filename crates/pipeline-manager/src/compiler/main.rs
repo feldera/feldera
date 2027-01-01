@@ -1227,6 +1227,7 @@ async fn artifact_server_janitor_task(config: CompilerConfig, db: Arc<StoragePos
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use crate::api::error::ApiError;
     use crate::compiler::main::{
@@ -1243,7 +1244,6 @@ mod test {
     use crate::error::ManagerError;
     use actix_web::error::PayloadError;
     use actix_web::{App, test as actix_test, web};
-    use std::time::Duration;
     use tokio::fs;
     use uuid::Uuid;
 
@@ -1578,13 +1578,9 @@ mod test {
             decide_orphaned_ephemeral_dir("d", Some(recent)),
             CleanupDecision::Keep { .. }
         ));
-        let old_time = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
-        let times = std::fs::FileTimes::new()
-            .set_accessed(old_time)
-            .set_modified(old_time);
         std::fs::File::open(dir_path)
             .unwrap()
-            .set_times(times)
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
             .unwrap();
         let old = std::fs::metadata(dir_path).unwrap();
         assert_eq!(
@@ -1872,6 +1868,7 @@ mod test {
         use crate::db::types::pipeline::PipelineId;
         use crate::db::types::program::CompilationProfile;
         use crate::db::types::version::Version;
+        use crate::test_server::test_timeout;
         use actix_web::http::{Method, StatusCode};
         use actix_web::middleware::from_fn;
         use actix_web::{App, HttpResponse, HttpServer, web};
@@ -1882,6 +1879,7 @@ mod test {
         };
         use std::net::TcpListener;
         use std::path::Path;
+        use std::time::Duration;
         use uuid::Uuid;
 
         const PIPELINE_A: PipelineId = PipelineId(Uuid::from_u128(0xa));
@@ -2097,6 +2095,8 @@ mod test {
                     .route("/healthz", web::get().to(HttpResponse::Ok))
             })
             .on_connect(Caller::record)
+            .client_request_timeout(Duration::ZERO)
+            .tls_handshake_timeout(test_timeout())
             .workers(1)
             .listen_rustls_0_23(listener, server_tls_config)
             .unwrap()

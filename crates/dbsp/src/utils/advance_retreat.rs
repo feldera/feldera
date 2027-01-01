@@ -319,6 +319,7 @@ impl SlicePtr {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use crate::utils::{
         advance, advance_erased, advance_retreat::DEFAULT_SMALL_LIMIT, bytes_of, retreat,

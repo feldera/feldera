@@ -289,6 +289,7 @@ impl StorageBackend for MemoryBackend {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use crate::storage::buffer_cache::FBuf;
     use feldera_storage::{StorageBackend, StoragePath};

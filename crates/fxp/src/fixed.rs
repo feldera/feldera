@@ -1440,6 +1440,7 @@ impl<const P: usize, const S: usize> Fixed<P, S> {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use std::str::FromStr;
 

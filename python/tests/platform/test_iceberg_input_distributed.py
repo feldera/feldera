@@ -97,7 +97,7 @@ def _run(pipeline_name: str, extra_config: dict[str, object]) -> dict:
         ).create_or_replace()
         pipeline.start()
         # Query before stopping: an ad-hoc query needs a live pipeline.
-        pipeline.wait_for_completion(force_stop=False, timeout_s=600)
+        pipeline.wait_for_completion()
         [counts] = list(
             pipeline.query(
                 f"SELECT COUNT(*) AS n, COUNT(DISTINCT id) AS n_distinct,"

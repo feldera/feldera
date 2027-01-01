@@ -13,6 +13,7 @@
 //! integer, the special floats, strings that share a prefix, decimals equal in
 //! value but not in representation, empty and nested containers, and every
 //! type a VARIANT holds.  The second says the same thing over random values.
+#![deny(clippy::disallowed_methods)]
 
 use std::collections::BTreeMap;
 use std::mem::size_of;

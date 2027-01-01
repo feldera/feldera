@@ -326,6 +326,7 @@ fn depths(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::{
         BalancedJoin, ClusterLayout, cluster_graph, compute_clusters, depths,

@@ -13,6 +13,7 @@ use size_of::SizeOf;
 use crate::{algebra::HasZero, trace::Rkyv};
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test;
 
 /// Trait for types used as offsets into an ordered layer.

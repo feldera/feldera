@@ -30,18 +30,18 @@
 use crate::{
     Controller,
     integrated::postgres::test::{
+        FaultyPooler, PoolerFault,
         cdc_tests::{
-            CdcTestTable, CircuitShape, ETL_SYNC_COMPLETED_STATES, cdc_all_types_relation,
-            cdc_connector_url, cdc_ft_test_circuit, cdc_ft_test_circuit_for, cdc_relation,
-            etl_table_states, read_output_json, wait_for_etl_copy_in_progress,
-            wait_for_etl_sync_completed,
+            CdcTestTable, CircuitShape, cdc_all_types_relation, cdc_ft_test_circuit_for,
+            cdc_relation, etl_table_states, is_sync_completed, pipeline_slots, read_output_json,
+            wait_for_etl_sync_completed, wait_for_etl_sync_completed_on,
         },
         pg::pg_connect,
-        unique_pg_name,
+        unique_pg_name, wait_without_error,
     },
     test::{engine_test, pipeline::PipelineTestEngine, postgres::postgres_url},
 };
-use crossbeam::channel::Receiver;
+use crossbeam::channel::{Receiver, Sender, bounded, unbounded};
 use feldera_adapterlib::test::wait;
 use feldera_types::{
     program_schema::Relation,
@@ -52,23 +52,9 @@ use std::{
     collections::BTreeMap,
     io::{Read, Seek, SeekFrom},
     path::Path,
-    sync::Mutex,
-    time::{Duration, Instant},
+    sync::{Mutex, atomic::Ordering},
 };
 use tempfile::{NamedTempFile, TempDir};
-
-/// Timeout for waiting on rows to reach the output file.
-const WAIT_MS: u64 = 60_000;
-
-/// Window during which rows that must not arrive are watched for. There is
-/// no event to wait on for something that should not happen, so a bounded
-/// window is the only option; the existing CDC tests use the same one.
-const NEGATIVE_OBSERVATION_MS: u64 = 2_000;
-
-/// Wait out [`NEGATIVE_OBSERVATION_MS`] for rows that must not arrive.
-fn settle() {
-    std::thread::sleep(Duration::from_millis(NEGATIVE_OBSERVATION_MS));
-}
 
 /// One pipeline run: a controller plus its error channel and output file.
 struct Run {
@@ -80,9 +66,8 @@ struct Run {
     tail: Mutex<OutputTail>,
     /// Connection URL of the source database.
     pg_url: String,
-    /// The connector's pipeline id, a `_`-delimited token in every
-    /// replication slot etl creates for it.
-    slot_token: String,
+    /// The id of the connector's etl pipeline.
+    pipeline_id: u64,
 }
 
 /// Output of a finished run.
@@ -128,79 +113,41 @@ impl OutputTail {
 }
 
 impl Run {
-    /// Like [`Run::start`], with the reader taking `max_batch_size` records a
-    /// step, so a write that arrives as several buffers reaches the circuit
-    /// over as many steps instead of in one.
-    fn start_batched(
-        engine: &dyn PipelineTestEngine,
-        table: &CdcTestTable,
-        storage: &Path,
-        max_batch_size: u64,
-    ) -> Self {
-        let output = NamedTempFile::new().unwrap();
-        let (controller, errors) = cdc_ft_test_circuit_for(
-            engine,
-            &table.url,
-            &table.publication_name,
-            &format!("public.{}", table.table_name),
-            storage,
-            output.path(),
-            &cdc_relation(),
-            CircuitShape {
-                max_batch_size: Some(max_batch_size),
-                ..CircuitShape::default()
-            },
-        );
-        Self::started(table, controller, errors, output)
-    }
-
     /// Start a fault-tolerant CDC pipeline on `storage`. Checkpoints only
     /// happen when the test asks for them (interval set to one hour).
     fn start(engine: &dyn PipelineTestEngine, table: &CdcTestTable, storage: &Path) -> Self {
-        let output = NamedTempFile::new().unwrap();
-        let (controller, errors) = cdc_ft_test_circuit(
-            engine,
-            &table.url,
-            &table.publication_name,
-            &format!("public.{}", table.table_name),
-            storage,
-            output.path(),
-        );
-        Self::started(table, controller, errors, output)
+        Self::start_shaped(engine, table, storage, CircuitShape::default())
     }
 
-    /// Like [`Run::start`] for record type `T` with `schema`, on `workers`
-    /// worker threads.
+    /// Like [`Run::start`], on a circuit of the given `shape`.
+    fn start_shaped(
+        engine: &dyn PipelineTestEngine,
+        table: &CdcTestTable,
+        storage: &Path,
+        shape: CircuitShape,
+    ) -> Self {
+        Self::start_with(engine, table, storage, &cdc_relation(), shape)
+    }
+
+    /// Like [`Run::start_shaped`], for a table with the schema `relation`.
     fn start_with(
         engine: &dyn PipelineTestEngine,
         table: &CdcTestTable,
         storage: &Path,
         relation: &Relation,
-        workers: usize,
+        shape: CircuitShape,
     ) -> Self {
         let output = NamedTempFile::new().unwrap();
         let (controller, errors) = cdc_ft_test_circuit_for(
             engine,
             &table.url,
             &table.publication_name,
-            &format!("public.{}", table.table_name),
+            &table.qualified_name(),
             storage,
             output.path(),
             relation,
-            CircuitShape {
-                workers,
-                ..CircuitShape::default()
-            },
+            shape,
         );
-        Self::started(table, controller, errors, output)
-    }
-
-    fn started(
-        table: &CdcTestTable,
-        controller: Controller,
-        errors: Receiver<String>,
-        output: NamedTempFile,
-    ) -> Self {
         controller.start();
         Run {
             controller,
@@ -208,7 +155,7 @@ impl Run {
             output,
             tail: Mutex::new(OutputTail::default()),
             pg_url: table.url.clone(),
-            slot_token: slot_token(table),
+            pipeline_id: table.pipeline_id(),
         }
     }
 
@@ -232,7 +179,40 @@ impl Run {
         endpoint
             .metrics
             .circuit_input_records
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(Ordering::Relaxed)
+    }
+
+    /// Records of the CDC connector that wait for a step.
+    fn buffered_records(&self) -> u64 {
+        let cdc_in = self.controller.input_endpoint_id_by_name("cdc_in").unwrap();
+        self.controller
+            .status()
+            .num_input_endpoint_buffered_records(&cdc_in)
+    }
+
+    /// Request a checkpoint. When it is written, the channel gives the number
+    /// of the connector's records that it holds.
+    fn start_checkpoint(&self) -> Receiver<Result<u64, String>> {
+        let (done, checkpoint) = unbounded();
+        self.controller.start_checkpoint(Box::new(move |result| {
+            let records = result
+                .map(|checkpoint| checkpoint.input_statistics["cdc_in"].circuit_input_records)
+                .map_err(|error| error.to_string());
+            let _ = done.send(records);
+        }));
+        checkpoint
+    }
+
+    /// Request steps, which nothing else does in a circuit with
+    /// [`CircuitShape::is_stepped_by_test`], until `is_done` for `what`.
+    fn step_until(&self, what: &str, mut is_done: impl FnMut() -> bool) {
+        wait_without_error(what, &self.errors, || {
+            let is_done = is_done();
+            if !is_done {
+                self.controller.request_step();
+            }
+            is_done
+        });
     }
 
     fn insert_count(&self) -> usize {
@@ -248,46 +228,27 @@ impl Run {
     }
 
     /// Wait until the output holds at least `inserts` inserts and `deletes`
-    /// deletes.
+    /// deletes. Panics on a connector error.
     fn wait_for_changes(&self, inserts: usize, deletes: usize, what: &str) {
-        wait(
-            || {
-                (self.insert_count() >= inserts && self.delete_count() >= deletes)
-                    || !self.errors.is_empty()
-            },
-            WAIT_MS,
-        )
-        .unwrap_or_else(|_| {
-            panic!(
-                "timeout waiting for {what}: expected {inserts} inserts and {deletes} deletes, \
-                 got {} and {}",
-                self.insert_count(),
-                self.delete_count()
-            )
+        wait_without_error(what, &self.errors, || {
+            self.insert_count() >= inserts && self.delete_count() >= deletes
         });
-        self.assert_no_errors(what);
     }
 
     /// Wait until the output holds at least `n` inserts. Panics on a
-    /// connector error or a timeout.
+    /// connector error.
     fn wait_for_inserts(&self, n: usize, what: &str) {
-        wait(
-            || self.insert_count() >= n || !self.errors.is_empty(),
-            WAIT_MS,
-        )
-        .unwrap_or_else(|_| {
-            panic!(
-                "timeout waiting for {what}: expected {n} inserts, got {}",
-                self.insert_count()
-            )
-        });
-        self.assert_no_errors(what);
+        self.wait_for_changes(n, 0, what);
     }
 
-    fn assert_no_errors(&self, what: &str) {
-        if let Ok(e) = self.errors.try_recv() {
-            panic!("connector error while waiting for {what}: {e}");
-        }
+    /// Wait until the output holds row `id`, which the test inserted once this
+    /// run had completed the table sync. Every other row of the run has then
+    /// arrived: a copy ends before that, and the slot delivers the changes in
+    /// the order of their commits.
+    fn wait_for_last_row(&self, id: i64) {
+        wait_without_error(&format!("the last row {id}"), &self.errors, || {
+            self.inserted_ids().contains(&id)
+        });
     }
 
     /// Stop the pipeline without checkpointing, as a crash would. Returns
@@ -299,7 +260,7 @@ impl Run {
             output,
             tail,
             pg_url,
-            slot_token,
+            pipeline_id,
             ..
         } = self;
         controller.stop().unwrap();
@@ -307,24 +268,21 @@ impl Run {
         // walsender of this run has released them. At least the apply slot
         // must be there: an empty match would make this barrier a no-op.
         let mut client = pg_connect(&pg_url, &None);
+        let mut slots = Vec::new();
         wait(
+            &format!("the replication slots of pipeline {pipeline_id} to be released"),
             || {
-                let slots = replication_slots_of(&mut client, &slot_token);
-                !slots.is_empty() && slots.iter().all(|(_, active)| !active)
+                slots = pipeline_slots(&mut client, pipeline_id);
+                !slots.is_empty() && slots.iter().all(|(_, active_pid)| active_pid.is_none())
             },
-            WAIT_MS,
         )
-        .unwrap_or_else(|_| {
-            let slots = replication_slots_of(&mut client, &slot_token);
+        .unwrap_or_else(|timeout| {
             assert!(
                 !slots.is_empty(),
-                "pipeline {slot_token} created no replication slot, so this run copied \
+                "pipeline {pipeline_id} created no replication slot, so this run copied \
                  nothing and its stop says nothing about slot release"
             );
-            panic!(
-                "timeout: replication slots for pipeline {slot_token} still active after \
-                 stop: {slots:?}"
-            )
+            panic!("{timeout}; slots: {slots:?}")
         });
         let mut tail = tail.into_inner().unwrap();
         tail.refresh(output.path());
@@ -421,23 +379,10 @@ pub fn snapshot_replayed_when_stopped_before_checkpoint(engine: &dyn PipelineTes
 
     let run2 = Run::start(engine, &table, storage.path());
     // Once etl is streaming, a probe row proves replication is live even if
-    // the snapshot was not replayed, so the wait below fails only on a stall.
+    // the snapshot was not replayed, and it arrives after a replayed snapshot.
     wait_for_etl_sync_completed(&mut table);
     insert_range(&mut table, 4, 4);
-    wait(
-        || run2.inserted_ids().contains(&4) || !run2.errors.is_empty(),
-        WAIT_MS,
-    )
-    .unwrap_or_else(|_| {
-        panic!(
-            "timeout: run 2 never streamed the probe row; got {:?}",
-            run2.inserted_ids()
-        )
-    });
-    run2.assert_no_errors("run 2 probe row");
-    // The replayed snapshot may land after the probe row. Wait for it
-    // briefly; the assertion below is what decides.
-    let _ = wait(|| run2.insert_count() >= 4, NEGATIVE_OBSERVATION_MS);
+    run2.wait_for_last_row(4);
 
     let ids = run2.stop().inserted;
     assert_exactly_once(
@@ -459,11 +404,10 @@ pub fn snapshot_replayed_when_stopped_before_checkpoint(engine: &dyn PipelineTes
 /// reports a barrier for every step until the copy is in the circuit, and the
 /// controller defers a checkpoint requested before then.
 ///
-/// The test measures how much of the copy the circuit holds while etl still
-/// reports `data_sync`, and requires that prefix to be non-empty and shorter
-/// than the table. The checkpoint requested at that moment must still hold
-/// every row of the table, which is what the deferral buys, and a restart
-/// from it must neither lose a row nor read the table again.
+/// The test holds the copy when a part of it is in the circuit, and requests
+/// the checkpoint then. The checkpoint must still hold every row of the table,
+/// which is what the deferral buys, and a restart from it must neither lose a
+/// row nor read the table again.
 ///
 /// What the assertions cannot reach from here is the narrower window in which
 /// etl reports the copy finished while its last buffers are still queued for
@@ -491,82 +435,50 @@ pub fn checkpoint_mid_snapshot_waits_for_the_whole_copy_multiworker(
     check_checkpoint_mid_snapshot_waits_for_the_whole_copy(engine, 4);
 }
 
-/// Attempts a scenario makes at catching rows still on their way to the
-/// circuit before it gives up.
-const CATCH_MIDWAY_ATTEMPTS: u32 = 3;
+/// The rows of a [`HeldCopy`]: enough for several pages, because etl copies
+/// ranges of whole pages.
+const HELD_COPY_ROWS: i64 = 1_000;
 
-/// What one attempt at catching rows still on their way to the circuit made of
-/// its run. The variants say only whether there was anything for the checks to
-/// assert against; every assertion about the connector stays inside the
-/// attempt.
-#[derive(Clone, Copy)]
-enum Attempt {
-    /// The poll caught what the scenario had to catch, and the checks resting
-    /// on it ran.
-    Caught,
-    /// The poll never saw it: the rows reached the circuit whole between two
-    /// polls. A wider window is the answer, and a scenario that holds its own
-    /// window open has none left to widen.
-    Outrun,
-    /// The poll caught it, but the run then lost a race it has no lever over,
-    /// which left the checks nothing to assert against. Another attempt is the
-    /// only answer, whatever the scenario can do about its window.
-    Raced,
+/// A table of [`HELD_COPY_ROWS`] rows whose initial copy stops when etl has
+/// one range of its pages.
+struct HeldCopy {
+    /// Dropping this sender lets the copy go on. It must drop before the
+    /// table, which the held `COPY` statements lock.
+    release: Sender<()>,
+    table: CdcTestTable,
+    /// The connection to PostgreSQL that holds the copy.
+    pooler: FaultyPooler,
 }
 
-/// Run a scenario that must catch rows still on their way to the circuit, on
-/// tables of `base_rows`, then twice and four times as many rows, until
-/// `attempt` reports [`Attempt::Caught`]. `attempt` receives the row count,
-/// builds its own table and run, and stops that run before reporting anything
-/// else. `what` names the scenario and `caught` names what it had to catch, for
-/// the messages this helper prints.
-///
-/// How fast rows reach the circuit is a property of the runner, not of the
-/// connector, so an attempt that was outrun or lost its race is reported and
-/// the scenario is tried again on a larger table. A runner that outruns or
-/// outraces every attempt leaves the scenario unexercised, which the test says
-/// instead of going red: red must mean the connector is wrong. A scenario that
-/// has to tell a broken setup from a fast runner checks that premise
-/// deterministically inside `attempt` rather than reading it off a poll.
-fn retry_until_caught_midway(
-    what: &str,
-    caught: &str,
-    base_rows: i64,
-    mut attempt: impl FnMut(i64) -> Attempt,
-) {
-    let mut rows = base_rows;
-    let mut raced = false;
-    for i in 1..=CATCH_MIDWAY_ATTEMPTS {
-        let why = match attempt(rows) {
-            Attempt::Caught => return,
-            Attempt::Outrun => format!("{caught} of {rows} rows outran the poll"),
-            Attempt::Raced => {
-                raced = true;
-                format!(
-                    "the poll caught {caught} of {rows} rows, and the run then lost the race \
-                     that follows it"
-                )
-            }
-        };
-        if i < CATCH_MIDWAY_ATTEMPTS {
-            println!("{what}: {why}; retrying with {} rows", rows * 2);
-            rows *= 2;
-        } else {
-            println!("{what}: {why}");
+impl HeldCopy {
+    fn new(table_name: &str) -> Self {
+        let pooler = FaultyPooler::start(&postgres_url());
+        let mut table = CdcTestTable::new_simple(
+            &unique_pg_name(table_name),
+            &unique_pg_name("cdc_pub"),
+            &pooler.url,
+        );
+        insert_range(&mut table, 1, HELD_COPY_ROWS);
+        let (release, held) = bounded(0);
+        pooler.set_fault(PoolerFault::HoldCopiesAfterFirst(held));
+        Self {
+            release,
+            table,
+            pooler,
         }
     }
-    let missed = format!(
-        "{what}: scenario not exercised: in {CATCH_MIDWAY_ATTEMPTS} attempts, on tables of up to \
-         {rows} rows, no attempt reached the checks that rest on catching {caught}. The connector \
-         passed every check that ran"
-    );
-    if raced {
-        eprintln!(
-            "{missed}; at least one attempt caught {caught} and then lost the race that follows \
-             it, which no scenario holds open"
+
+    /// Waits until the circuit of `run` holds a part of the copy, and checks
+    /// that it is a part.
+    fn wait_for_a_part_in(&self, run: &Run) {
+        wait_without_error("the first copied rows", &run.errors, || {
+            run.circuit_input_records() > 0
+        });
+        let copied = run.circuit_input_records();
+        assert!(
+            copied < HELD_COPY_ROWS as u64,
+            "etl copied the table in one range, so the test holds nothing"
         );
-    } else {
-        eprintln!("{missed}; this runner is too fast for the window this scenario needs");
     }
 }
 
@@ -574,80 +486,55 @@ fn check_checkpoint_mid_snapshot_waits_for_the_whole_copy(
     engine: &dyn PipelineTestEngine,
     workers: usize,
 ) {
-    // etl copies the table in 16 ctid partitions (4 copy connections, 4
-    // partitions each) and hands the connector each partition as one
-    // write_table_rows call, which the connector queues as one snapshot buffer
-    // of n / 16 rows: about 50 bytes of JSON per row, below the 2 MiB buffer
-    // cap at these row counts. The reader flushes whole buffers per step until
-    // it reaches max_batch_size, 10_000 records per worker, and
-    // wait_for_etl_copy_in_progress polls the circuit every 10 ms. Whether a
-    // poll lands inside the copy depends on the runner. Every measured run on
-    // the development machine saw exactly one partition in the circuit: 6_256
-    // rows, 190 to 235 ms after etl entered data_sync, in four single-worker
-    // runs; 25_024 rows, 330 to 385 ms, in three four-worker runs. A runner
-    // that flushes the whole copy between two polls gets the scenario again
-    // on a table four times as large, up to three attempts, through
-    // retry_until_caught_midway. A first attempt takes about 15 s with one worker
-    // and 19 s with four.
-    let base_rows: i64 = 100_000 * workers as i64;
-    retry_until_caught_midway("scenario 2", "the copy in progress", base_rows, |n| {
-        let mut table = scenario_table("cdc_sc_mid_snap");
-        insert_range(&mut table, 1, n);
-        let storage = TempDir::new().unwrap();
+    let copy = HeldCopy::new("cdc_sc_mid_snap");
+    let storage = TempDir::new().unwrap();
+    let shape = CircuitShape {
+        workers,
+        ..CircuitShape::default()
+    };
 
-        let run1 = Run::start_with(engine, &table, storage.path(), &cdc_relation(), workers);
-        // Measure the part of the copy the circuit holds while etl is still
-        // copying. The checkpoint below is requested against that partial
-        // state, so what it holds is what the connector's barrier decides.
-        let prefix = wait_for_etl_copy_in_progress(
-            &mut table,
-            || run1.circuit_input_records(),
-            n as u64,
-            "run 1 checkpoint requested mid-copy",
-        );
-        run1.assert_no_errors("run 1 mid-copy");
-        let Some(prefix) = prefix else {
-            // The whole copy reached the circuit before the checkpoint could
-            // be requested, so this run says nothing about a deferred
-            // checkpoint.
-            run1.stop();
-            return Attempt::Outrun;
-        };
-        let checkpoint = run1.controller.checkpoint().unwrap();
-        let in_checkpoint = checkpoint
-            .input_statistics
-            .get("cdc_in")
-            .expect("checkpoint has no statistics for cdc_in")
-            .circuit_input_records;
-        assert_eq!(
-            in_checkpoint, n as u64,
-            "the checkpoint must hold the whole copy: only {prefix} of {n} rows were in the \
-             circuit when it was requested, and the connector reports a barrier until the rest \
-             arrive"
-        );
-        // The barrier lifts once the copy is in the circuit, which is before
-        // etl records the copy as finished and hands the table over to
-        // streaming. Stopping inside that window would let etl read the table
-        // again on the next start, which is legal but not what this test is
-        // about.
-        wait_for_etl_sync_completed(&mut table);
-        let delivered = run1.stop().inserted;
-        assert_exactly_once(&delivered, n, "run 1 output");
+    let run1 = Run::start_shaped(engine, &copy.table, storage.path(), shape);
+    copy.wait_for_a_part_in(&run1);
+    let checkpoint = run1.start_checkpoint();
+    // The rest of the copy comes only when the controller has deferred the
+    // checkpoint, or has written it too early.
+    wait("the controller to take the checkpoint request", || {
+        run1.controller.checkpoint_delay_started().is_some() || !checkpoint.is_empty()
+    })
+    .unwrap();
+    let HeldCopy {
+        release,
+        mut table,
+        pooler: _pooler,
+    } = copy;
+    drop(release);
+    wait_without_error("the checkpoint", &run1.errors, || !checkpoint.is_empty());
+    assert_eq!(
+        checkpoint.recv().unwrap(),
+        Ok(HELD_COPY_ROWS as u64),
+        "the checkpoint must hold the whole copy"
+    );
+    // The barrier lifts once the copy is in the circuit, which is before
+    // etl records the copy as finished and hands the table over to
+    // streaming. Stopping inside that window would let etl read the table
+    // again on the next start, which is legal but not what this test is
+    // about.
+    wait_for_etl_sync_completed(&mut table);
+    let delivered = run1.stop().inserted;
+    assert_exactly_once(&delivered, HELD_COPY_ROWS, "run 1 output");
 
-        // Run 2 resumes from a checkpoint that holds the copy, so it streams
-        // from the slot and does not read the table again.
-        let run2 = Run::start_with(engine, &table, storage.path(), &cdc_relation(), workers);
-        insert_range(&mut table, n + 1, n + 1);
-        run2.wait_for_inserts(1, "run 2 streamed row");
-        settle();
-        let ids = run2.stop().inserted;
-        assert_eq!(
-            ids,
-            vec![n + 1],
-            "run 2 must deliver only the row inserted after the restart"
-        );
-        Attempt::Caught
-    });
+    // Run 2 resumes from a checkpoint that holds the copy, so it streams
+    // from the slot and does not read the table again.
+    let run2 = Run::start_shaped(engine, &table, storage.path(), shape);
+    let last = HELD_COPY_ROWS + 1;
+    wait_for_etl_sync_completed(&mut table);
+    insert_range(&mut table, last, last);
+    run2.wait_for_last_row(last);
+    assert_eq!(
+        run2.stop().inserted,
+        vec![last],
+        "run 2 must deliver only the row inserted after the restart"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -659,71 +546,27 @@ fn check_checkpoint_mid_snapshot_waits_for_the_whole_copy(
 /// the connector's barrier. A pipeline paused mid-copy keeps that barrier
 /// until it is resumed, which is the price of never recording a partial copy.
 ///
-/// The test pauses only once it has measured a non-empty, strictly partial
-/// copy in the circuit, so a connector that has fatally errored and is copying
-/// nothing cannot pass by reporting a barrier of its own.
+/// The test pauses while the circuit holds a part of the copy, so a connector
+/// that has fatally errored and is copying nothing cannot pass by reporting a
+/// barrier of its own.
 #[engine_test(serial, requires(Storage, FaultTolerance), services(Postgres))]
 pub fn suspend_mid_copy_is_refused(engine: &dyn PipelineTestEngine) {
-    // etl hands the connector 16 ctid partitions of n / 16 rows, each one
-    // snapshot buffer; the reader flushes whole buffers per step until it
-    // reaches max_batch_size, 10_000 records on this single-worker circuit,
-    // and wait_for_etl_copy_in_progress polls every 10 ms. In four measured
-    // runs on the development machine one partition, 6_256 rows, was in the
-    // circuit 180 to 265 ms after etl entered data_sync. A runner that
-    // flushes the whole copy between two polls gets the scenario again on a
-    // table four times as large, up to three attempts, through
-    // retry_until_caught_midway.
-    const BASE_ROWS: i64 = 100_000;
-    retry_until_caught_midway("scenario 2b", "the copy in progress", BASE_ROWS, |n| {
-        let mut table = scenario_table("cdc_sc_partial");
-        insert_range(&mut table, 1, n);
-        let storage = TempDir::new().unwrap();
+    let copy = HeldCopy::new("cdc_sc_partial");
+    let storage = TempDir::new().unwrap();
+    let run = Run::start(engine, &copy.table, storage.path());
+    copy.wait_for_a_part_in(&run);
 
-        let run = Run::start(engine, &table, storage.path());
-        let prefix = wait_for_etl_copy_in_progress(
-            &mut table,
-            || run.circuit_input_records(),
-            n as u64,
-            "suspend requested mid-copy",
-        );
-        run.assert_no_errors("the copy to start");
-        let Some(prefix) = prefix else {
-            // The whole copy reached the circuit before the pause, so this
-            // run says nothing about a suspend requested mid-copy.
-            run.stop();
-            return Attempt::Outrun;
-        };
-        // Pausing stops etl from handing over the rest of the copy, so the
-        // barrier stays up for as long as the pause does.
-        run.controller.pause();
-        let blocked = |status: &Result<(), SuspendError>| {
-            matches!(
-                status,
-                Err(SuspendError::Temporary(reasons))
-                    if reasons
-                        .iter()
-                        .any(|r| matches!(r, TemporarySuspendError::InputEndpointBarrier(_)))
-            )
-        };
-        let refused = wait(
-            || blocked(&run.controller.can_checkpoint()) || !run.errors.is_empty(),
-            WAIT_MS,
-        );
-        let status = run.controller.can_checkpoint();
-        // A connector that died mid-copy also refuses to suspend, so report
-        // the error rather than reading it as the barrier this test is about.
-        run.assert_no_errors("suspend refused mid-copy");
-        // Let the copy finish so the run can stop.
-        run.controller.start();
-        run.stop();
-        refused.unwrap_or_else(|_| {
-            panic!(
-                "suspending mid-copy must be refused with a barrier, got {status:?} with \
-                 {prefix} of {n} rows in the circuit"
-            )
-        });
-        Attempt::Caught
+    run.controller.pause();
+    wait_without_error("the barrier of the partial copy", &run.errors, || {
+        matches!(
+            run.controller.can_checkpoint(),
+            Err(SuspendError::Temporary(reasons))
+                if reasons
+                    .iter()
+                    .any(|r| matches!(r, TemporarySuspendError::InputEndpointBarrier(_)))
+        )
     });
+    run.stop();
 }
 
 // ---------------------------------------------------------------------------
@@ -766,20 +609,22 @@ fn check_streamed_rows_after_checkpoint_are_redelivered(
     insert_range(&mut table, 1, 1);
     let storage = TempDir::new().unwrap();
 
-    let run1 = Run::start_with(engine, &table, storage.path(), &cdc_relation(), workers);
+    let shape = CircuitShape {
+        workers,
+        ..CircuitShape::default()
+    };
+    let run1 = Run::start_shaped(engine, &table, storage.path(), shape);
     run1.wait_for_inserts(1, "run 1 snapshot");
     checkpoint_after_snapshot(&run1, &mut table);
 
     insert_range(&mut table, 2, 3);
-    run1.wait_for_inserts(3, "run 1 streamed rows");
+    run1.wait_for_inserts(2, "a streamed row of run 1");
     run1.stop();
 
-    let run2 = Run::start_with(engine, &table, storage.path(), &cdc_relation(), workers);
+    let run2 = Run::start_shaped(engine, &table, storage.path(), shape.with_checkpoints());
+    wait_for_etl_sync_completed(&mut table);
     insert_range(&mut table, 4, 4);
-    // 2, 3 replayed plus 4 streamed.
-    run2.wait_for_inserts(3, "run 2 replay and new row");
-    // Row 1 must not come back.
-    settle();
+    run2.wait_for_last_row(4);
 
     let ids = run2.stop().inserted;
     let h = insert_histogram(ids.iter().copied());
@@ -841,23 +686,15 @@ pub fn restart_after_stop_with_inflight_acks(engine: &dyn PipelineTestEngine) {
     let states = etl_table_states(&mut table);
     println!("etl replication_state after stop: {states:?}");
 
-    let run2 = Run::start(engine, &table, storage.path());
+    let run2 = Run::start_shaped(
+        engine,
+        &table,
+        storage.path(),
+        CircuitShape::default().with_checkpoints(),
+    );
+    wait_for_etl_sync_completed(&mut table);
     insert_range(&mut table, BURST + 2, BURST + 2);
-    wait(
-        || {
-            let ids = run2.inserted_ids();
-            ids.contains(&(BURST + 2)) || !run2.errors.is_empty()
-        },
-        WAIT_MS,
-    )
-    .unwrap_or_else(|_| {
-        panic!(
-            "timeout: run 2 never streamed the row inserted after restart; etl states: {states:?}; \
-             run 2 output ids: {}",
-            preview(&run2.inserted_ids())
-        )
-    });
-    run2.assert_no_errors("run 2");
+    run2.wait_for_last_row(BURST + 2);
     // Whatever etl recorded at the stop, run 2 must have cleared it to stream.
     let states_after_restart = etl_table_states(&mut table);
     assert!(
@@ -865,8 +702,6 @@ pub fn restart_after_stop_with_inflight_acks(engine: &dyn PipelineTestEngine) {
         "etl table still errored after run 2 resumed streaming; after the stop {states:?}, \
          now {states_after_restart:?}"
     );
-    // Duplicates would arrive after the distinct count is already complete.
-    settle();
 
     let mut all = seen_in_run1;
     all.extend(run2.stop().inserted);
@@ -945,7 +780,11 @@ fn check_update_delete_after_checkpoint_are_redelivered(
     insert_range(&mut table, 1, 3);
     let storage = TempDir::new().unwrap();
 
-    let run1 = Run::start_with(engine, &table, storage.path(), &cdc_relation(), workers);
+    let shape = CircuitShape {
+        workers,
+        ..CircuitShape::default()
+    };
+    let run1 = Run::start_shaped(engine, &table, storage.path(), shape);
     run1.wait_for_inserts(3, "run 1 snapshot");
     checkpoint_after_snapshot(&run1, &mut table);
 
@@ -955,13 +794,13 @@ fn check_update_delete_after_checkpoint_are_redelivered(
     ));
     table.execute(&format!("DELETE FROM {} WHERE id = 3", table.table_name));
     // The update arrives as a delete of the old row and an insert of the new.
-    run1.wait_for_changes(4, 2, "run 1 update and delete");
+    run1.wait_for_changes(4, 1, "the update in run 1");
     run1.stop();
 
-    let run2 = Run::start_with(engine, &table, storage.path(), &cdc_relation(), workers);
-    run2.wait_for_changes(1, 2, "run 2 replay of update and delete");
-    // Nothing else may be redelivered.
-    settle();
+    let run2 = Run::start_shaped(engine, &table, storage.path(), shape.with_checkpoints());
+    wait_for_etl_sync_completed(&mut table);
+    insert_range(&mut table, 4, 4);
+    run2.wait_for_last_row(4);
     let out = run2.stop();
 
     // Net weight per id: the snapshot in the checkpoint plus run 2's changes.
@@ -974,7 +813,7 @@ fn check_update_delete_after_checkpoint_are_redelivered(
     }
     assert_eq!(
         weight,
-        BTreeMap::from([(1, 1), (2, 1), (3, 0)]),
+        BTreeMap::from([(1, 1), (2, 1), (3, 0), (4, 1)]),
         "net row weights after replay; run 2 inserted {:?}, deleted {:?}",
         out.inserted,
         out.deleted
@@ -1031,23 +870,30 @@ pub fn all_types_replayed_after_restart(engine: &dyn PipelineTestEngine) {
     let storage = TempDir::new().unwrap();
     let schema = cdc_all_types_relation();
 
-    let run1 = Run::start_with(engine, &table, storage.path(), &schema, 1);
+    let shape = CircuitShape::default();
+    let run1 = Run::start_with(engine, &table, storage.path(), &schema, shape);
     run1.wait_for_inserts(1, "run 1 snapshot");
     checkpoint_after_snapshot(&run1, &mut table);
     insert_full_row(&mut table, 2, "streamed", 1234567890123);
     table.execute(&format!("INSERT INTO {} (id) VALUES (3)", table.table_name));
-    run1.wait_for_inserts(3, "run 1 streamed rows");
+    run1.wait_for_inserts(2, "a streamed row of run 1");
     run1.stop();
 
-    let run2 = Run::start_with(engine, &table, storage.path(), &schema, 1);
-    run2.wait_for_inserts(2, "run 2 replay");
-    // The checkpointed row 1 must not come back.
-    settle();
+    let run2 = Run::start_with(
+        engine,
+        &table,
+        storage.path(),
+        &schema,
+        shape.with_checkpoints(),
+    );
+    wait_for_etl_sync_completed(&mut table);
+    table.execute(&format!("INSERT INTO {} (id) VALUES (4)", table.table_name));
+    run2.wait_for_last_row(4);
     let out = run2.stop();
     assert_eq!(
         out.inserted,
-        vec![2, 3],
-        "only the streamed rows are replayed"
+        vec![2, 3, 4],
+        "only the streamed rows are replayed, before the last row"
     );
 
     let rows: Vec<serde_json::Value> = read_output_json(out.output.path())
@@ -1132,12 +978,13 @@ pub fn replication_slots_survive_restart(engine: &dyn PipelineTestEngine) {
     checkpoint_after_snapshot(&run1, &mut table);
     run1.stop();
 
-    let after_stop = replication_slots(&mut table);
-    let apply_slot = |slots: &[(String, bool)]| {
+    let pipeline_id = table.pipeline_id();
+    let after_stop = pipeline_slots(&mut table.client, pipeline_id);
+    let apply_slot = |slots: &[(String, Option<i32>)]| {
         slots
             .iter()
             .find(|(n, _)| n.starts_with("supabase_etl_apply_"))
-            .cloned()
+            .map(|(name, active_pid)| (name.clone(), active_pid.is_some()))
     };
     // `Run::stop` already waited for every slot to go inactive.
     let (apply_name, _) = apply_slot(&after_stop)
@@ -1146,7 +993,7 @@ pub fn replication_slots_survive_restart(engine: &dyn PipelineTestEngine) {
     let run2 = Run::start(engine, &table, storage.path());
     insert_range(&mut table, 2, 2);
     run2.wait_for_inserts(1, "run 2 streamed row");
-    let after_restart = replication_slots(&mut table);
+    let after_restart = pipeline_slots(&mut table.client, pipeline_id);
     run2.stop();
 
     assert_eq!(
@@ -1183,34 +1030,18 @@ pub fn other_tables_in_publication_are_filtered(engine: &dyn PipelineTestEngine)
     run_a.wait_for_inserts(3, "connector A snapshot");
     run_b.wait_for_inserts(3, "connector B snapshot");
 
-    insert_range(&mut table_a, 4, 4);
-    insert_range(&mut table_b, 104, 104);
-    run_a.wait_for_inserts(4, "connector A streamed row");
-    run_b.wait_for_inserts(4, "connector B streamed row");
-    // Neither connector may receive the other table's rows.
-    settle();
-
     // Connector A's output says nothing about table b, which etl copies under
     // the same pipeline: a copy of b that A answered wrongly leaves b errored
     // in etl's state while A's rows all still arrive. So ask etl.
-    let deadline = Instant::now() + Duration::from_millis(WAIT_MS);
-    loop {
-        let states = etl_table_states(&mut table_a);
-        if states.len() == 2
-            && states
-                .iter()
-                .all(|s| ETL_SYNC_COMPLETED_STATES.contains(&s.as_str()))
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "both tables of connector A's publication must complete their sync; states: {states:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    run_a.assert_no_errors("connector A after streaming");
-    run_b.assert_no_errors("connector B after streaming");
+    wait_for_etl_sync_completed_on(&mut table_a, 2);
+    wait_for_etl_sync_completed(&mut table_b);
+
+    // The slot of A has the change of table b before the one of table a, so A
+    // has skipped it when row 4 arrives.
+    insert_range(&mut table_b, 104, 104);
+    insert_range(&mut table_a, 4, 4);
+    run_a.wait_for_last_row(4);
+    run_b.wait_for_last_row(104);
 
     let a = run_a.stop().inserted;
     let b = run_b.stop().inserted;
@@ -1268,11 +1099,16 @@ pub fn transactions_across_restart(engine: &dyn PipelineTestEngine) {
     run1.wait_for_inserts(2, "run 1 marker row");
     let seen_in_run1 = run1.stop().inserted;
 
-    let run2 = Run::start(engine, &table, storage.path());
+    let run2 = Run::start_shaped(
+        engine,
+        &table,
+        storage.path(),
+        CircuitShape::default().with_checkpoints(),
+    );
+    wait_for_etl_sync_completed(&mut table);
     tx.commit().unwrap();
-    run2.wait_for_inserts(3, "run 2 rows of the late commit");
-    // Anything from the rolled-back transaction would be a decoding bug.
-    settle();
+    insert_range(&mut table, 13, 13);
+    run2.wait_for_last_row(13);
 
     let mut all = seen_in_run1;
     all.extend(run2.stop().inserted);
@@ -1291,36 +1127,6 @@ pub fn transactions_across_restart(engine: &dyn PipelineTestEngine) {
             "row {id} of a rolled-back transaction must never arrive; got {h:?}"
         );
     }
-}
-
-/// The connector's pipeline id for `table`, as etl embeds it in slot names.
-fn slot_token(table: &CdcTestTable) -> String {
-    crate::integrated::postgres::cdc_input::pipeline_id(
-        &cdc_connector_url(&table.url),
-        &table.publication_name,
-        &format!("public.{}", table.table_name),
-    )
-    .to_string()
-}
-
-/// Replication slots etl created for `table`'s connector, with their active
-/// flag.
-fn replication_slots(table: &mut CdcTestTable) -> Vec<(String, bool)> {
-    let token = slot_token(table);
-    replication_slots_of(&mut table.client, &token)
-}
-
-fn replication_slots_of(client: &mut postgres::Client, slot_token: &str) -> Vec<(String, bool)> {
-    client
-        .query(
-            "SELECT slot_name::text, active FROM pg_replication_slots ORDER BY 1",
-            &[],
-        )
-        .unwrap_or_else(|e| panic!("querying pg_replication_slots failed: {e}"))
-        .iter()
-        .map(|r| (r.get::<_, String>(0), r.get::<_, bool>(1)))
-        .filter(|(name, _)| name.split('_').any(|token| token == slot_token))
-        .collect()
 }
 
 /// Tables in the `etl` schema of the source database.
@@ -1344,7 +1150,7 @@ fn etl_schema_objects(table: &mut CdcTestTable) -> Vec<String> {
 /// Issue #7122.
 ///
 /// etl hands rows over as writes the connector queues as several buffers, and
-/// the reader flushes those buffers over as many steps. A checkpoint taken
+/// the reader can flush those buffers over as many steps. A checkpoint taken
 /// between two of those steps holds only a prefix of a write. The connector
 /// must not answer etl for a write until its last buffer is in the circuit,
 /// because the answer moves etl's flush position past every row of it: a crash
@@ -1373,160 +1179,72 @@ fn etl_schema_objects(table: &mut CdcTestTable) -> Vec<String> {
     services(Postgres)
 )]
 pub fn a_checkpoint_inside_one_write_does_not_acknowledge_it(engine: &dyn PipelineTestEngine) {
-    // Rows are padded so that a few of them carry megabytes: `write_events`
-    // cuts a buffer every 2 MiB of serialized JSON, so 160 rows of 128 KiB are
-    // about ten buffers. The run below caps the reader at one buffer a step,
-    // so those ten buffers reach the circuit over ten steps and the checkpoint
-    // has a window to land in. Without that cap the default of 10_000 records
-    // a step never binds at 16 rows per buffer, and the window would be only as
-    // wide as etl's pacing happened to make it. Measured here: the checkpoint
-    // held 17 of 161 records.
+    // Rows of 128 KiB, so that 16 of them fill a buffer of the connector, and all of them more
+    // than one write of etl. The rows after the first write wait in etl for its answer.
     const PAD_BYTES: usize = 128 * 1024;
-    retry_until_caught_midway(
-        "scenario 11",
-        "a write still reaching the circuit",
-        160,
-        |n| {
-            let mut table = scenario_table("cdc_sc_mid_write");
-            insert_range(&mut table, 1, 1);
-            let storage = TempDir::new().unwrap();
+    const LAST_ROW: i64 = 160;
 
-            // One buffer a step, so the write spreads over as many steps as
-            // it has buffers instead of arriving in one. That is what leaves a
-            // window for the checkpoint to land inside the write.
-            let run1 = Run::start_batched(engine, &table, storage.path(), 1);
-            run1.wait_for_inserts(1, "run 1 snapshot");
-            checkpoint_after_snapshot(&run1, &mut table);
+    let mut table = scenario_table("cdc_sc_mid_write");
+    insert_range(&mut table, 1, 1);
+    let storage = TempDir::new().unwrap();
 
-            // The premise, checked deterministically rather than by catching a
-            // mid-write poll: one buffer a step means the write advances the
-            // step counter by as many buffers as it has. A reader that swallows
-            // the whole write in one step fails this before any poll can miss
-            // it.
-            let steps_before = run1
-                .controller
-                .status()
-                .global_metrics
-                .total_initiated_steps();
+    let shape = CircuitShape {
+        is_stepped_by_test: true,
+        ..CircuitShape::default()
+    };
+    let run1 = Run::start_shaped(engine, &table, storage.path(), shape);
+    run1.step_until("etl to finish the copy", || {
+        is_sync_completed(&etl_table_states(&mut table), 1)
+    });
+    let copied = run1.start_checkpoint();
+    run1.step_until("the checkpoint of the copy", || !copied.is_empty());
+    assert_eq!(copied.recv().unwrap(), Ok(1));
 
-            // One transaction per row, so etl's flush position crosses a commit
-            // between one queued buffer and the next: answering a write whose rows
-            // are still queued then moves etl past rows no checkpoint holds.
-            insert_padded_rows(&mut table, 2, n + 1, PAD_BYTES);
+    // One transaction per row, so etl's flush position crosses a commit
+    // between one queued buffer and the next: answering a write whose rows
+    // are still queued then moves etl past rows no checkpoint holds.
+    insert_padded_rows(&mut table, 2, LAST_ROW, PAD_BYTES);
+    run1.step_until("the first buffer of the write", || {
+        run1.circuit_input_records() > 1
+    });
+    let mid_write = run1.start_checkpoint();
+    wait_without_error("the checkpoint inside the write", &run1.errors, || {
+        !mid_write.is_empty()
+    });
+    let in_checkpoint = mid_write.recv().unwrap().unwrap();
+    // The write has no answer yet, so what the connector queues now belongs to it too.
+    wait_without_error("the rest of the write", &run1.errors, || {
+        run1.buffered_records() > 0
+    });
 
-            // Each retry carries twice the bytes of the last, so the deadline
-            // grows with them, but a cap keeps a worst-case run of this serial
-            // test bounded.
-            let wait_ms = (WAIT_MS * (n / 160).max(1) as u64).min(WAIT_MS * 2);
+    // Let the rest of the write reach the circuit, and stop without a second
+    // checkpoint, as a crash would.
+    run1.step_until("a circuit that holds the write", || {
+        run1.buffered_records() == 0
+    });
+    assert_prefix_of_ids(&run1.stop().inserted, "run 1 output");
 
-            // Catch the circuit holding a strict, non-empty part of the write.
-            let total = (n + 1) as u64;
-            let caught = wait(
-                || {
-                    let taken = run1.circuit_input_records();
-                    taken > 1 && taken < total
-                },
-                wait_ms,
-            )
-            .is_ok();
-            if !caught {
-                // The write reached the circuit whole between two polls, so no
-                // checkpoint of this run can fall inside it. Verify the premise
-                // before giving up on the attempt: the write must still have
-                // spread over several steps, which is the cap's doing. A fast
-                // runner is a reason to report; a cap that stopped working is a
-                // reason to fail, and only this check tells them apart.
-                if wait(|| run1.circuit_input_records() >= total, wait_ms).is_err() {
-                    // The write never reached the circuit within the deadline.
-                    // A runner that slow is worth a retry, not a red build: red
-                    // must mean the connector is wrong.
-                    run1.stop();
-                    return Attempt::Raced;
-                }
-                let steps_after = run1
-                    .controller
-                    .status()
-                    .global_metrics
-                    .total_initiated_steps();
-                assert!(
-                    steps_after > steps_before + 1,
-                    "the write of {total} records must span several steps, which the reader's \
-                     one-buffer-a-step cap guarantees, but the step counter advanced by only {}; \
-                     that cap stopped working",
-                    steps_after - steps_before
-                );
-                run1.stop();
-                return Attempt::Outrun;
-            }
-
-            let checkpoint = run1.controller.checkpoint().unwrap();
-            let in_checkpoint = checkpoint
-                .input_statistics
-                .get("cdc_in")
-                .expect("checkpoint has no statistics for cdc_in")
-                .circuit_input_records;
-            if in_checkpoint >= total {
-                // The rest of the write arrived while the checkpoint was being
-                // written, so it holds the whole write and leaves run 2 nothing
-                // to recover. Nothing here paces the checkpoint against the
-                // reader's next steps, so this is a race to retry rather than a
-                // window to widen.
-                run1.stop();
-                return Attempt::Raced;
-            }
-            run1.assert_no_errors("run 1 mid-write checkpoint");
-            println!(
-                "scenario 11: {n} padded rows, checkpoint holds {in_checkpoint} of {total} records"
-            );
-
-            // Let the rest of the write reach the circuit before stopping, so the
-            // stop finds no write still on its way from etl. The answer to the
-            // write is what this test is about, and it cannot go out before
-            // another checkpoint, which this run never takes.
-            if wait(|| run1.circuit_input_records() >= total, wait_ms).is_err() {
-                // The rest of the write did not reach the circuit within the
-                // deadline, which says this runner is slow, not that the
-                // connector dropped rows. Retry rather than go red.
-                run1.stop();
-                return Attempt::Raced;
-            }
-            run1.assert_no_errors("run 1 after the write landed");
-
-            // Stop without a second checkpoint, as a crash would.
-            let seen_in_run1 = run1.stop().inserted;
-            assert_prefix_of_ids(&seen_in_run1, "run 1 output");
-
-            let run2 = Run::start(engine, &table, storage.path());
-            let first_missing = in_checkpoint as i64 + 1;
-            // A runner slow enough to need longer than the window buys more of
-            // it by making progress. Only a run 2 that has stopped delivering
-            // without the rows lets the assertion below speak.
-            wait_while_delivering(
-                wait_ms,
-                || {
-                    let h = insert_histogram(run2.inserted_ids());
-                    (first_missing..=n + 1).all(|id| h.contains_key(&id))
-                },
-                || run2.insert_count(),
-            );
-            run2.assert_no_errors("run 2");
-            let ids = run2.stop().inserted;
-
-            let h = insert_histogram(ids.iter().copied());
-            let missing: Vec<i64> = (first_missing..=n + 1)
-                .filter(|id| !h.contains_key(id))
-                .collect();
-            assert!(
-                missing.is_empty(),
-                "the checkpoint holds ids 1..={in_checkpoint} of {total}, so run 2 must redeliver \
-             every id from {first_missing} on; {} are missing, e.g. {}. The connector answered \
-             etl for a write the checkpoint does not hold in full, and etl moved its flush \
-             position past the rest",
-                missing.len(),
-                preview(&missing)
-            );
-            Attempt::Caught
-        },
+    let run2 = Run::start_shaped(
+        engine,
+        &table,
+        storage.path(),
+        CircuitShape::default().with_checkpoints(),
+    );
+    wait_for_etl_sync_completed(&mut table);
+    insert_range(&mut table, LAST_ROW + 1, LAST_ROW + 1);
+    run2.wait_for_last_row(LAST_ROW + 1);
+    let h = insert_histogram(run2.stop().inserted);
+    let first_missing = in_checkpoint as i64 + 1;
+    let missing: Vec<i64> = (first_missing..=LAST_ROW)
+        .filter(|id| !h.contains_key(id))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "the checkpoint holds ids 1..={in_checkpoint}, so run 2 must redeliver every id from \
+         {first_missing} on; {} are missing, e.g. {}. The connector answered etl for a write the \
+         checkpoint does not hold in full, and etl moved its flush position past the rest",
+        missing.len(),
+        preview(&missing)
     );
 }
 
@@ -1546,37 +1264,6 @@ fn assert_prefix_of_ids(ids: &[i64], what: &str) {
         missing.len(),
         preview(&missing)
     );
-}
-
-/// Extra windows `wait_while_delivering` grants a runner that is still
-/// delivering rows. The cap is what keeps a pipeline that delivers for ever,
-/// without ever delivering the rows the caller waits for, from hanging the
-/// whole serial module instead of failing one assertion.
-const EXTRA_DELIVERY_WINDOWS: u32 = 3;
-
-/// Wait for `done`, giving up once `delivered` stops moving or after
-/// [`EXTRA_DELIVERY_WINDOWS`] further windows of `wait_ms`, whichever comes
-/// first. The caller states the window, because a scenario that doubles its
-/// payload on a retry needs a deadline that doubles with it.
-///
-/// A row count that is still rising means the pipeline is working and the
-/// runner is merely slow, which is a reason to keep waiting rather than to
-/// fail. A count that stands still through a whole window means waiting longer
-/// would not change the answer. Returning either way leaves the caller's
-/// assertion to speak, so the worst case is a red test rather than a job that
-/// hangs with nothing to read.
-fn wait_while_delivering(wait_ms: u64, done: impl Fn() -> bool, delivered: impl Fn() -> usize) {
-    let mut last = delivered();
-    for _ in 0..=EXTRA_DELIVERY_WINDOWS {
-        if wait(&done, wait_ms).is_ok() {
-            return;
-        }
-        let now = delivered();
-        if now == last {
-            return;
-        }
-        last = now;
-    }
 }
 
 /// Insert ids `from..=to`, one transaction per row, padding each row to about

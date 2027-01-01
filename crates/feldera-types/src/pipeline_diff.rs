@@ -699,6 +699,7 @@ pub fn compute_pipeline_diff(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::compute_pipeline_diff;
     use crate::config::PipelineConfigProgramInfo;

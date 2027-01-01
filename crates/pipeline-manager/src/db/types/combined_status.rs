@@ -179,6 +179,7 @@ pub fn combine_since(resources_since: Timestamp, runtime_since: Option<Timestamp
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod test {
     use super::{CombinedDesiredStatus, CombinedStatus};
     use crate::db::types::resources_status::ResourcesDesiredStatus;

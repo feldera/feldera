@@ -6,6 +6,7 @@
 import { getInstanceByDom } from 'echarts/core'
 import { describe, expect, it } from 'vitest'
 import { render } from 'vitest-browser-svelte'
+import { nextTask } from '#lib/functions/vitest/eventLoop.ts'
 import type { ExtendedPipeline } from '#lib/services/pipelineManager.ts'
 import type { TimeSeriesEntry } from '#lib/types/pipelineManager.ts'
 import PipelineMemoryGraph from './PipelineMemoryGraph.svelte'
@@ -21,8 +22,8 @@ const sample = (bytes: number): TimeSeriesEntry => ({ t: 1_000_000, r: 0, m: byt
 
 /** The y values of the limit lines the chart in `container` draws. */
 const limitLines = async (container: HTMLElement) => {
-  // Wait one task, so that the Svelte effects that update the chart can run
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  // The Svelte effects that update the chart run before the next task
+  await nextTask()
   // ECharts sets this attribute on the element of each chart it draws
   const dom = container.querySelector<HTMLElement>('[_echarts_instance_]')
   const chart = dom ? getInstanceByDom(dom) : undefined

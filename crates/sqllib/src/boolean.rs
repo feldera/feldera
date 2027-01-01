@@ -188,6 +188,7 @@ pub const fn i8_to_bool_(value: i8) -> bool {
 some_function1!(i8_to_bool, i8, bool);
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use std::cell::Cell;

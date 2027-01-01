@@ -1,4 +1,5 @@
-import { expect, type Page, test } from '@playwright/test'
+import { expect, type Page } from '@playwright/test'
+import { patchResponses, test } from './routes'
 
 // Headless Chromium hides scrollbars, and a hidden scrollbar has no width. The test shows them,
 // because the vertical scrollbar of the event list takes width from its content. That lost width
@@ -7,6 +8,8 @@ test.use({ launchOptions: { ignoreDefaultArgs: ['--hide-scrollbars'] } })
 
 const latestVersion = '99.0.0-health-e2e'
 const minuteMs = 60 * 1000
+// The end of an hour, so that the events fill the latest hour
+const now = new Date('2026-12-08T13:59:00Z')
 
 /**
  * Cluster events every 2 minutes for 70 hours, newest first, as the API returns them. Every 10
@@ -14,9 +17,8 @@ const minuteMs = 60 * 1000
  * holds 30 events, which is taller than the window.
  */
 const mockClusterEvents = () => {
-  const now = Date.now()
   return Array.from({ length: 70 * 30 }, (_, i) => {
-    const recordedAt = new Date(now - i * 2 * minuteMs)
+    const recordedAt = new Date(now.getTime() - i * 2 * minuteMs)
     const isIncident = i % 300 === 150
     return {
       id: `00000000-0000-7000-8000-${String(i).padStart(12, '0')}`,
@@ -30,6 +32,7 @@ const mockClusterEvents = () => {
 }
 
 const mockHealthPage = async (page: Page) => {
+  await page.clock.setFixedTime(now)
   const events = mockClusterEvents()
   await page.route(/\/v0\/cluster\/events(\?|$)/, (route) => route.fulfill({ json: events }))
   await page.route(/\/v0\/cluster\/events\/[^/?]+/, (route) => {
@@ -39,20 +42,15 @@ const mockHealthPage = async (page: Page) => {
     })
   })
   // An available update shows the version banner above the page.
-  await page.route(/\/v0\/config(\?|$)/, async (route) => {
-    const response = await route.fetch()
-    const config = await response.json()
-    config.update_info = {
+  await patchResponses(page, /\/v0\/config(\?|$)/, (config: Record<string, unknown>) => ({
+    ...config,
+    update_info: {
       is_latest_version: false,
       latest_version: latestVersion,
       instructions_url: 'https://docs.feldera.com',
       remind_schedule: 'Always'
     }
-    const headers = { ...response.headers() }
-    delete headers['content-encoding']
-    delete headers['content-length']
-    await route.fulfill({ status: response.status(), headers, json: config })
-  })
+  }))
 }
 
 const eventListOverflowPx = (page: Page) =>
@@ -63,6 +61,11 @@ const pageOverflowPx = (page: Page) =>
     x: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     y: document.documentElement.scrollHeight - document.documentElement.clientHeight
   }))
+
+const expectNoOverflow = async (page: Page) => {
+  await expect.poll(() => eventListOverflowPx(page)).toBe(0)
+  await expect.poll(() => pageOverflowPx(page)).toEqual({ x: 0, y: 0 })
+}
 
 test.describe('Health page', () => {
   for (const width of [1280, 1920]) {
@@ -75,13 +78,11 @@ test.describe('Health page', () => {
       await expect(page.getByText(`New version ${latestVersion} available`)).toBeVisible()
       await expect(page.getByText('There was an issue with the API server.').first()).toBeVisible()
 
-      expect(await eventListOverflowPx(page)).toBe(0)
-      expect(await pageOverflowPx(page)).toEqual({ x: 0, y: 0 })
+      await expectNoOverflow(page)
 
       await page.locator('g[role=button].cursor-pointer').last().click()
       await expect(page.getByText('Runner status history')).toBeVisible()
-      expect(await eventListOverflowPx(page)).toBe(0)
-      expect(await pageOverflowPx(page)).toEqual({ x: 0, y: 0 })
+      await expectNoOverflow(page)
     })
   }
 })

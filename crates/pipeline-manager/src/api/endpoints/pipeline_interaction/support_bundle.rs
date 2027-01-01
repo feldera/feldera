@@ -586,6 +586,7 @@ fn support_bundle_response(
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::db::types::pipeline::PipelineId;
@@ -593,6 +594,7 @@ mod tests {
     use crate::db::types::resources_status::{ResourcesDesiredStatus, ResourcesStatus};
     use crate::db::types::storage::StorageStatus;
     use crate::db::types::version::Version;
+    use feldera_test::paused_now;
     use jiff::SignedDuration;
     use std::collections::BTreeSet;
     use std::io::Read;
@@ -993,7 +995,7 @@ mod tests {
     async fn duplicate_collection_timestamps_get_suffixed_directories() {
         let descr = fake_pipeline("p1");
         let params = SupportBundleParameters::default();
-        let shared_time = Timestamp::now();
+        let shared_time = Timestamp::UNIX_EPOCH;
         let mut a = SupportBundleData::test_data();
         let mut b = SupportBundleData::test_data();
         a.time = shared_time;
@@ -1077,7 +1079,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn no_user_data_reports_each_collection_in_the_zip() {
         let mut stored = SupportBundleData::test_data();
         stored.stats = Ok(
@@ -1216,7 +1218,7 @@ mod tests {
     }
 
     /// `limit` counts the new collection, which comes first.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn limit_counts_the_new_collection() {
         let mut new = SupportBundleData::test_data();
         new.time += SignedDuration::from_hours(24);
@@ -1234,7 +1236,7 @@ mod tests {
     }
 
     /// Without a new collection, the bundle has no collection log.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn bundle_without_collection_has_no_collection_log() {
         let results = stream_results(
             vec![SupportBundleData::test_data()],
@@ -1249,7 +1251,7 @@ mod tests {
 
     /// A collection that fails after the response started ends the stream
     /// with the error, which cuts the response short.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn failed_collection_ends_the_stream_with_an_error() {
         let results = stream_results(
             vec![SupportBundleData::test_data()],
@@ -1275,10 +1277,11 @@ mod tests {
         let interval = Duration::from_secs(10);
         let collection_time = Duration::from_secs(35);
         let collection = async move {
+            #[expect(clippy::disallowed_methods, reason = "the clock is paused")]
             tokio::time::sleep(collection_time).await;
             Ok(SupportBundleData::test_data())
         };
-        let started = Instant::now();
+        let started = paused_now();
         let mut stream = pin!(support_bundle_stream(
             fake_pipeline("p"),
             vec![SupportBundleData::test_data()],
@@ -1290,7 +1293,7 @@ mod tests {
         let mut early_chunks = 0;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.unwrap();
-            if started.elapsed() < collection_time {
+            if paused_now() - started < collection_time {
                 assert!(!chunk.is_empty());
                 early_chunks += 1;
             }

@@ -39,6 +39,7 @@ use crate::{
 };
 
 #[cfg(any(test, feature = "testing"))]
+#[deny(clippy::disallowed_methods)]
 pub mod tests;
 
 /// The column that carries the weight of each row of a stream.

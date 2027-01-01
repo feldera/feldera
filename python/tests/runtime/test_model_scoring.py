@@ -37,10 +37,8 @@ The SQL is read from the use-case directory.
 
 import math
 import threading
-import time
 import unittest
 from collections import Counter
-from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Mapping, Optional
 
@@ -49,6 +47,7 @@ from feldera.pipeline import Pipeline
 from feldera.runtime_config import RuntimeConfig
 from feldera.testutils import TEST_CLIENT, log
 from tests.platform.helper import PipelineTestCase
+from tests.wait import WAIT_LIMIT_S, wait_for_condition
 
 PIPELINE_SQL = "../docs.feldera.com/docs/use_cases/model_scoring/model_scoring.sql"
 
@@ -60,6 +59,7 @@ DAY_2 = "2024-01-02 00:00:00"
 DAY_3 = "2024-01-03 00:00:00"
 
 # The demo controls NOW()
+NOW = "2024-01-04 00:00:00"
 CLOCK_ANCHOR = "2024-01-04T00:00:00Z"
 
 # ---------------------------------------------------------------------------
@@ -75,11 +75,6 @@ BIAS, PER_PCT = -1.2, 0.02
 def predict(pct_of_limit: float) -> float:
     """Return the fraud probability the model assigns to one feature vector."""
     return 1.0 / (1.0 + math.exp(-(BIAS + PER_PCT * pct_of_limit)))
-
-
-def sql_timestamp(moment: datetime) -> str:
-    """Format an instant the way Feldera parses a TIMESTAMP, in UTC."""
-    return moment.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
 class ModelServer(threading.Thread):
@@ -135,12 +130,12 @@ class ModelServer(threading.Thread):
             self.failure = e
             self._ready.set()
 
-    def wait_until_connected(self, timeout_s: float = 60.0):
-        assert self._ready.wait(timeout_s), "model server never received a chunk"
+    def wait_until_connected(self):
+        assert self._ready.wait(WAIT_LIMIT_S), "model server never received a chunk"
         if self.failure is not None:
             raise self.failure
 
-    def shutdown(self, timeout_s: float = 30.0):
+    def shutdown(self):
         """Start server shutdown.
 
         Refuse new answers, then wait for the write in flight to finish.
@@ -150,8 +145,8 @@ class ModelServer(threading.Thread):
         """
         # The lock waits for writes in flight
         self._shutting_down = True
-        if not self._answering.acquire(timeout=timeout_s):
-            raise TimeoutError(f"model server still writing after {timeout_s}s")
+        if not self._answering.acquire(timeout=WAIT_LIMIT_S):
+            raise TimeoutError("the model server is still writing")
         self._answering.release()
         if self.failure is not None:
             raise self.failure
@@ -184,7 +179,7 @@ class ModelServer(threading.Thread):
             "trans_id": request["trans_id"],
             # Decimals encoded as strings
             "fraud_probability": f"{probability:.4f}",
-            "predicted_at": sql_timestamp(datetime.now(timezone.utc)),
+            "predicted_at": NOW,
         }
 
 
@@ -213,7 +208,7 @@ class TestModelScoring(PipelineTestCase):
         ).create_or_replace()
         self.pipeline.start()
 
-    def join_server(self, timeout_s: float = 60.0):
+    def join_server(self):
         """Complete the shutdown `ModelServer.shutdown` started.
 
         Stopping the pipeline ends the stream, which frees the server thread
@@ -222,7 +217,7 @@ class TestModelScoring(PipelineTestCase):
         """
         if self.server is None:
             return
-        self.server.join(timeout_s)
+        self.server.join(WAIT_LIMIT_S)
         assert not self.server.is_alive(), "model server outlived the pipeline"
 
     # -- testing code ------------------------------------------------------
@@ -284,22 +279,21 @@ class TestModelScoring(PipelineTestCase):
             f"the model was asked for {asked}, not {expected}"
         )
 
-    def wait_for_scalar_query(
-        self, query: str, expected: Any, timeout_s: float = 120.0
-    ):
+    def wait_for_scalar_query(self, query: str, expected: Any):
         """Wait until a scalar query reaches `expected`."""
-        deadline = time.monotonic() + timeout_s
-        seen = None
-        while time.monotonic() < deadline:
+
+        def reaches_expected() -> bool:
             # A dead model server leaves every prediction barrier unreachable.
             # Report why rather than timing out on the symptom.
             if self.server is not None and self.server.failure is not None:
                 raise self.server.failure
-            seen = self.scalar(query)
-            if seen == expected:
-                return
-            time.sleep(0.25)
-        raise TimeoutError(f"`{query}` stalled at {seen}, expected {expected}")
+            return self.scalar(query) == expected
+
+        wait_for_condition(
+            f"`{query}` is {expected}",
+            reaches_expected,
+            progress=lambda: self.scalar(query),
+        )
 
     # -- the lifecycle ----------------------------------------------------
 

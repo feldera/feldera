@@ -524,6 +524,7 @@ impl ClientCertVerifier for PipelinePeerVerifier {
 }
 
 #[cfg(test)]
+#[deny(clippy::disallowed_methods)]
 mod tests {
     use super::crypto_provider;
     use super::{
@@ -539,6 +540,7 @@ mod tests {
     };
     use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection};
     use std::sync::Arc;
+    use std::time::Duration;
     use uuid::Uuid;
 
     const PIPELINE_A: Uuid = Uuid::from_u128(0xa);
@@ -679,7 +681,7 @@ mod tests {
         let pipeline_chain = [own_leaf, private_ca_cert.clone(), root_cert.clone()];
         let ca_chain = [private_ca_cert, root_cert];
         let control_plane = [CONTROL_PLANE_CERTIFICATE_URI.to_string()];
-        let now = UnixTime::now();
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000));
         for verifier in [
             client_certificate_verifier(&ca_chain).unwrap(),
             PipelineClientAuth::from_chain(&pipeline_chain, &[])

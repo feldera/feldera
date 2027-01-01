@@ -7,6 +7,7 @@ from feldera.testutils import (
 )
 from tests import TEST_CLIENT
 from tests.platform.helper import PipelineTestCase
+from tests.utils import settled_status
 from feldera.enums import PipelineStatus
 from feldera.runtime_config import RuntimeConfig
 
@@ -35,7 +36,7 @@ class TestIssue4895(PipelineTestCase):
         ).create_or_replace()
 
         pipeline.start()
-        assert pipeline.status() == PipelineStatus.RUNNING
+        assert settled_status(pipeline) == PipelineStatus.RUNNING
         pipeline.input_json("t", {"x": 1})
         pipeline.input_json("t", {"x": 2})
         pipeline.input_json("t", {"x": 3})
