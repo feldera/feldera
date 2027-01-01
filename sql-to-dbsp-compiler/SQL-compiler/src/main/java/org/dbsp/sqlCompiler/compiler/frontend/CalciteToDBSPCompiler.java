@@ -1274,27 +1274,54 @@ public class CalciteToDBSPCompiler extends RelVisitor
         }
     }
 
+    private static DBSPExpression makeOr(@Nullable DBSPExpression left, DBSPExpression right) {
+        if (left == null)
+            return right;
+        return new DBSPBinaryExpression(
+                CalciteObject.EMPTY, DBSPTypeBool.create(false), DBSPOpcode.OR, left, right);
+    }
+
+    /** An expression that is true if {@code value}, or a field of a ROW in {@code value}, is NULL
+     * and its type in {@code outputType} is NOT NULL.  Returns null if the types exclude this. */
+    @Nullable
+    private static DBSPExpression hasInvalidNull(DBSPExpression value, DBSPType outputType) {
+        if (outputType.mayBeNull)
+            // If the inputs differ, the fields of a nullable ROW are nullable in the output type too
+            return null;
+        DBSPType type = value.getType();
+        DBSPExpression result = type.mayBeNull ? value.is_null() : null;
+        if (type.is(DBSPTypeTuple.class)) {
+            DBSPTypeTuple outputRow = outputType.to(DBSPTypeTuple.class);
+            for (int i = 0; i < outputRow.size(); i++) {
+                DBSPExpression field = hasInvalidNull(value.field(i), outputRow.getFieldType(i));
+                if (field != null)
+                    result = makeOr(result, field);
+            }
+        }
+        return result;
+    }
+
     /** Keep only the rows of {@code input} that have no NULL in the fields that are
      * NOT NULL in {@code outputType}, and convert these rows to {@code outputType}.
      * A field of type NULL removes all rows, so the result is an empty constant. */
     private DBSPSimpleOperator filterNonNullFields(
             IntermediateRel node, DBSPSimpleOperator input, DBSPTypeTuple outputType) {
         DBSPTypeTuple inputRowType = input.getOutputZSetElementType().to(DBSPTypeTuple.class);
-        List<Integer> filterIndexes = new ArrayList<>();
         for (int i = 0; i < outputType.size(); i++) {
-            DBSPType fieldType = inputRowType.getFieldType(i);
-            if (!fieldType.mayBeNull || outputType.getFieldType(i).mayBeNull)
-                continue;
-            if (fieldType.is(DBSPTypeNull.class)) {
+            if (inputRowType.getFieldType(i).is(DBSPTypeNull.class) && !outputType.getFieldType(i).mayBeNull) {
                 DBSPConstantOperator empty = new DBSPConstantOperator(
                         node, DBSPZSetExpression.emptyWithElementType(outputType));
                 this.addOperator(empty);
                 return empty;
             }
-            filterIndexes.add(i);
         }
-        DBSPSimpleOperator filter =
-                this.filterNonNullFields(node, CalciteObject.EMPTY, filterIndexes, input, false);
+        DBSPVariablePath var = inputRowType.ref().var();
+        DBSPExpression invalid = hasInvalidNull(var.deref(), outputType);
+        DBSPSimpleOperator filter = input;
+        if (invalid != null) {
+            filter = new DBSPFilterOperator(node, invalid.not().closure(var), input.outputPort());
+            this.addOperator(filter);
+        }
         return this.castOutput(node, filter, outputType);
     }
 

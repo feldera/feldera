@@ -1926,6 +1926,25 @@ public class Regression3Tests extends SqlIoTest {
     }
 
     @Test
+    public void issue8644() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE stock (item INT NOT NULL, size INT NOT NULL);
+                CREATE TABLE sold (item INT, size INT);
+                CREATE VIEW e AS SELECT ROW(item, size) AS r FROM stock EXCEPT SELECT ROW(item, size) FROM sold;
+                CREATE VIEW i AS SELECT ROW(item, size) AS r FROM stock INTERSECT SELECT ROW(item, size) FROM sold;""");
+        ccs.stepMultiView("""
+                INSERT INTO stock VALUES (1, 2), (3, 4);
+                INSERT INTO sold VALUES (1, 2), (5, NULL);""", Map.of("e", """
+                 r        | weight
+                -------------------
+                 { 3, 4 } | 1""", "i", """
+                 r        | weight
+                -------------------
+                 { 1, 2 } | 1"""));
+    }
+
+    @Test
     public void issue8452() {
         // Validated on Postgres, with explicit casts of s
         var ccs = this.getCCS("""
