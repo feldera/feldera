@@ -1,13 +1,18 @@
 package org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler;
 
+import org.apache.calcite.rel.RelHomogeneousShuttle;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelShuttleImpl;
 import org.apache.calcite.rel.hint.Hintable;
 import org.apache.calcite.rel.hint.RelHint;
 import org.apache.calcite.rel.logical.LogicalJoin;
 import org.apache.calcite.rel.logical.LogicalProject;
+import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexShuttle;
+import org.apache.calcite.rex.RexSubQuery;
 import org.dbsp.sqlCompiler.compiler.IErrorReporter;
 import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRange;
+import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
@@ -36,6 +41,8 @@ import java.util.Set;
  *
  * <p>Note that all annotations inserted here will have an inheritPath: [] (empty).
  * This will be useful later: all annotations with a non-empty path were inserted by the optimizer.
+ *
+ * <p>After this rewrite the ALIAS annotations are not needed, and {@link RemoveAliases} removes them.
  */
 public class RewriteJoinAnnotations extends RelShuttleImpl {
     private final IErrorReporter reporter;
@@ -82,6 +89,29 @@ public class RewriteJoinAnnotations extends RelShuttleImpl {
         if (changes)
             return project.withHints(newHints);
         return project;
+    }
+
+    /** Removes the ALIAS annotations.  They make the copies of a common table expression look different,
+     * and then the optimizer cannot merge these copies. */
+    static class RemoveAliases extends RelHomogeneousShuttle {
+        @Override
+        public RelNode visit(RelNode other) {
+            // Visit the inputs, then the plans of the subqueries
+            RelNode node = super.visit(other).accept(new RexShuttle() {
+                @Override
+                public RexNode visitSubQuery(RexSubQuery subQuery) {
+                    RexSubQuery result = (RexSubQuery) super.visitSubQuery(subQuery);
+                    return result.clone(result.rel.accept(RemoveAliases.this));
+                }
+            });
+            if (!(node instanceof Hintable hintable))
+                return node;
+            List<RelHint> hints = Linq.where(
+                    hintable.getHints(), h -> !h.hintName.equals(SqlToRelCompiler.HINT_ALIAS));
+            if (hints.size() == hintable.getHints().size())
+                return node;
+            return hintable.withHints(hints);
+        }
     }
 
     /** Called after the visit of a Rel tree is completed.

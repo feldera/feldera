@@ -34,6 +34,7 @@ import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.SqlToRelCompiler;
 import org.dbsp.util.IWritesLogs;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Logger;
+import org.dbsp.util.Utilities;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -697,5 +698,13 @@ public class CalciteOptimizer implements IWritesLogs {
 
     public void addStep(CalciteOptimizerStep step) {
         this.steps.add(step);
+    }
+
+    /** Insert {@code step} after the first step with the name {@code anchor}, which must be present.
+     * Testing hook: production code adds its steps in order and must not use it. */
+    public void insertAfter(String anchor, CalciteOptimizerStep step) {
+        int index = Linq.map(this.steps, CalciteOptimizerStep::getName).indexOf(anchor);
+        Utilities.enforce(index >= 0, () -> "No optimizer step " + Utilities.singleQuote(anchor));
+        this.steps.add(index + 1, step);
     }
 }
