@@ -32,6 +32,7 @@ class OutputHandler:
         # The number of pipeline steps whose changes this handle has received.
         self.processed_steps: int = 0
         self.exception: Optional[BaseException] = None
+        self._startup_exception: Optional[BaseException] = None
         # True once the stream ended without an exception.
         self.ended: bool = False
         self.event = Event()
@@ -49,6 +50,8 @@ class OutputHandler:
 
         def exception_callback(exception: BaseException):
             with self.changed:
+                if not self.event.is_set():
+                    self._startup_exception = exception
                 self.exception = exception
                 self.changed.notify_all()
 
@@ -76,8 +79,9 @@ class OutputHandler:
 
         self.handler.start()
         _ = self.event.wait()
-        if self.exception is not None:
-            raise self.exception
+        with self.changed:
+            if self._startup_exception is not None:
+                raise self._startup_exception
 
     def to_pandas(self, clear_buffer: bool = True):
         """

@@ -164,6 +164,24 @@ class _FailingListenClient(FakeClient):
         return _gen
 
 
+class _EmptyListenClient(_FailingListenClient):
+    def listen_to_pipeline(self, *args, **kwargs):
+        def _gen():
+            return
+            yield  # pragma: no cover
+
+        return _gen
+
+
+class _FailAfterFirstChunkClient(_FailingListenClient):
+    def listen_to_pipeline(self, *args, **kwargs):
+        def _gen():
+            yield _data_chunk(1, x=42)
+            raise RuntimeError("stream failed after startup")
+
+        return _gen
+
+
 class TestStartupErrorUnblocks(unittest.TestCase):
     def test_output_handler_start_unblocks_and_raises_on_listen_error(self):
         handler = OutputHandler(_FailingListenClient(), "p", "v")
@@ -201,6 +219,39 @@ class TestStartupErrorUnblocks(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIsInstance(errors[0], RuntimeError)
         self.assertIn("stream failed to start", str(errors[0]))
+
+    def test_output_handler_start_handles_empty_stream(self):
+        handler = OutputHandler(_EmptyListenClient(), "p", "v")
+        handler.start()
+        handler.handler.join(2.0)
+        self.assertFalse(handler.handler.is_alive())
+        self.assertIsNone(handler.exception)
+        self.assertTrue(handler.ended)
+        self.assertEqual(handler.to_dict(), [])
+
+    def test_foreach_chunk_handles_empty_stream(self):
+        pipeline = Pipeline(_EmptyListenClient())
+        pipeline._inner = SimpleNamespace(name="p")
+        calls = []
+        pipeline.foreach_chunk("v", lambda df, seq: calls.append((df, seq)))
+        self.assertEqual(calls, [])
+
+    def test_output_handler_start_ignores_post_startup_error_for_wait_for_token(self):
+        handler = OutputHandler(_FailAfterFirstChunkClient(), "p", "v")
+        real_wait = handler.event.wait
+
+        def wait_until_stream_fails(timeout=None):
+            result = real_wait(timeout)
+            handler.handler.join(2.0)
+            return result
+
+        handler.event.wait = wait_until_stream_fails
+        handler.start()
+        self.assertFalse(handler.handler.is_alive())
+        self.assertIsInstance(handler.exception, RuntimeError)
+        self.assertIn("stream failed after startup", str(handler.exception))
+        with self.assertRaisesRegex(RuntimeError, "stream failed after startup"):
+            handler.wait_for_token("tok", timeout_s=1.0)
 
 
 if __name__ == "__main__":
