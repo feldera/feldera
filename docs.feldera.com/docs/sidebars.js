@@ -475,6 +475,11 @@ const connectors = {
                 },
                 {
                     type: 'doc',
+                    id: 'connectors/sinks/clickhouse',
+                    label: 'ClickHouse (experimental)'
+                },
+                {
+                    type: 'doc',
                     id: 'connectors/sinks/dynamodb',
                     label: 'DynamoDB'
                 },

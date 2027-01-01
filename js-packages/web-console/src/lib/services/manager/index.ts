@@ -122,6 +122,7 @@ export type {
   Chunk,
   CircuitInputWatermark,
   ClickHouseReaderConfig,
+  ClickHouseWriterConfig,
   ClientMetadata,
   ClientOptions,
   ClockAdvanceData,

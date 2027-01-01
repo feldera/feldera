@@ -939,6 +939,7 @@ pub fn generate_program_info(
                 | TransportConfig::IcebergOutput(_)
                 | TransportConfig::DynamoDBOutput(_)
                 | TransportConfig::NatsOutput(_)
+                | TransportConfig::ClickHouseOutput(_)
                 | TransportConfig::RedisOutput(_)
                 | TransportConfig::S2Output(_)
                 | TransportConfig::NullOutput => {}
