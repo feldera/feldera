@@ -754,6 +754,41 @@ public class JoinGCIncrementalTests extends StreamingTestBase {
                  50 | 2""");
     }
 
+    /** The join for the IN subquery has an output column that is a constant.  The subquery is empty, so IN is
+     * false for each row. */
+    @Test
+    public void issue8745() {
+        this.getCC("""
+                CREATE TABLE t(k BIGINT, ts TIMESTAMP LATENESS INTERVAL '1' HOUR);
+                CREATE VIEW v AS SELECT AVG(k) AS m FROM t
+                WHERE COALESCE(k IN (SELECT k FROM t
+                                     WHERE TIMESTAMP_TRUNC(TIMESTAMP '2003-11-12 00:00:00', DAY) = TIMESTAMP_TRUNC(NOW(), DAY)
+                                     AND CAST(NULL AS BOOLEAN)), k = 86)
+                GROUP BY ts;""");
+
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t(k INT, ts INT LATENESS 1);
+                CREATE VIEW v AS SELECT k FROM t
+                WHERE COALESCE(k IN (SELECT k FROM t WHERE CAST(NULL AS BOOLEAN)), k = 86);
+                CREATE VIEW w AS SELECT k FROM t
+                WHERE COALESCE(NOT (k IN (SELECT k FROM t WHERE CAST(NULL AS BOOLEAN))), k = 86);""");
+        ccs.stepMultiView("INSERT INTO t VALUES (86, 1), (5, 1), (NULL, 1);", Map.of("v", """
+                 k | weight
+                ------------""", "w", """
+                 k  | weight
+                -------------
+                 86 | 1
+                 5  | 1
+                    | 1"""));
+        ccs.stepMultiView("INSERT INTO t VALUES (86, 50);", Map.of("v", """
+                 k | weight
+                ------------""", "w", """
+                 k  | weight
+                -------------
+                 86 | 1"""));
+    }
+
     /** The star views compute the results of Postgres over the left rows of the first step of the
      * join differential test.  Expected outputs computed by Postgres. */
     @Test
