@@ -126,4 +126,36 @@ public class PivotTests extends SqlIoTest {
                 2023 |     1 |     2  |
                 (3 rows)""");
     }
+
+    /** The column list of the WITH query exchanges two names */
+    @Test
+    public void issue8740() {
+        // Validated on DuckDB
+        this.qst("""
+                WITH p (name, address, age, class) AS (SELECT address, name, age, class FROM person)
+                SELECT * FROM p PIVOT (SUM(age) FOR class IN (1 AS c1, 3 AS c3));
+                 name     | address | c1 | c3
+                ------------------------------
+                 Street 1 | John    | 30 |
+                 Street 2 | Mary    |    |
+                 Street 3 | Mike    |    | 80
+                 Street 4 | Dan     |    |
+                (4 rows)""");
+    }
+
+    /** The column list of the WITH query has new names */
+    @Test
+    public void issue8740NewNames() {
+        // Validated on DuckDB
+        this.qst("""
+                WITH p (street, person, years, level) AS (SELECT address, name, age, class FROM person)
+                SELECT * FROM p PIVOT (SUM(years) FOR level IN (1 AS c1, 3 AS c3));
+                 street   | person | c1 | c3
+                -----------------------------
+                 Street 1 | John   | 30 |
+                 Street 2 | Mary   |    |
+                 Street 3 | Mike   |    | 80
+                 Street 4 | Dan    |    |
+                (4 rows)""");
+    }
 }
