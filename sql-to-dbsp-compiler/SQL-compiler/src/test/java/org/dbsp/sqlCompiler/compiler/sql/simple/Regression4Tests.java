@@ -1649,6 +1649,55 @@ public class Regression4Tests extends SqlIoTest {
                  102 | 101 | 99.25 | 0.0000004 | 2e38 | 1""");
     }
 
+    /** HAVING can repeat a comparison of the GROUP BY that needs an implicit cast */
+    @Test
+    public void issue8712() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE parcel (pieces BIGINT, weight DECIMAL(5, 2));
+                CREATE VIEW large AS SELECT pieces > 9 AS b, COUNT(*) AS parcels
+                FROM parcel GROUP BY pieces > 9 HAVING pieces > 9;
+                CREATE VIEW small AS SELECT pieces > 9 AS b, COUNT(*) AS parcels
+                FROM parcel GROUP BY pieces > 9 HAVING NOT (pieces > 9);
+                CREATE VIEW listed AS SELECT pieces IN (5, 10) AS b, COUNT(*) AS parcels
+                FROM parcel GROUP BY pieces IN (5, 10) HAVING pieces IN (5, 10);
+                CREATE VIEW heavy AS SELECT weight > 1.5 AS b, COUNT(*) AS parcels
+                FROM parcel GROUP BY weight > 1.5 HAVING weight > 1.5;""");
+        ccs.stepMultiView("INSERT INTO parcel VALUES (10, 1.5), (20, 2.5), (5, NULL);", Map.of("large", """
+                 b    | parcels | weight
+                -------------------------
+                 true | 2       | 1""", "small", """
+                 b     | parcels | weight
+                --------------------------
+                 false | 1       | 1""", "listed", """
+                 b    | parcels | weight
+                -------------------------
+                 true | 2       | 1""", "heavy", """
+                 b    | parcels | weight
+                -------------------------
+                 true | 1       | 1"""));
+    }
+
+    /** The compiler does not evaluate a comparison of -0.0 and 0.0 to "less" */
+    @Test
+    public void issue8720() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE scale (id INT, grams DOUBLE);
+                CREATE VIEW v AS SELECT
+                CAST('-0.0' AS DOUBLE) = 0e0 AS eq, CAST('-0.0' AS DOUBLE) < 0e0 AS lt,
+                CAST('-0.0' AS DOUBLE) >= 0e0 AS ge, CAST('-0' AS DOUBLE) = 0e0 AS e0,
+                CAST('-0.0' AS DOUBLE) IN (0e0, 1e0) AS i,
+                CAST('-0.0' AS REAL) = CAST(0 AS REAL) AS req, CAST('-0.0' AS REAL) < CAST(0 AS REAL) AS rlt;
+                CREATE VIEW w AS SELECT id FROM scale WHERE CAST('-0.0' AS DOUBLE) < 0e0;""");
+        ccs.stepMultiView("INSERT INTO scale VALUES (1, 0), (2, 5);", Map.of("v", """
+                 eq   | lt    | ge   | e0   | i    | req  | rlt   | weight
+                -----------------------------------------------------------
+                 true | false | true | true | true | true | false | 1""", "w", """
+                 id | weight
+                -------------"""));
+    }
+
     @Test
     public void issue8728() {
         String program = """

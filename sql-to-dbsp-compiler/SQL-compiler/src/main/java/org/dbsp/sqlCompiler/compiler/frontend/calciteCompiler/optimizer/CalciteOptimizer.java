@@ -597,8 +597,6 @@ public class CalciteOptimizer implements IWritesLogs {
             }
         });
 
-        this.addStep(new SimpleOptimizerStep("Separate lambdas from windows", 0,
-                new LambdaOverWindowRule()));
         this.addStep(new SimpleOptimizerStep("Expand windows", 0,
                 CoreRules.PROJECT_OVER_SUM_TO_SUM0_RULE,
                 // I suspect that in the absence of the above rule

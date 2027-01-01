@@ -2866,7 +2866,7 @@ public class SqlToRelCompiler implements IWritesLogs {
 
         RelNode optimized = this.optimize(relRoot.rel, node.visible(), this.getRelBuilder());
         relRoot = relRoot.withRel(optimized);
-        // The decorrelator can leave uses of a correlation variable that no node declares (CALCITE-8073)
+        // The decorrelator can leave uses of a correlation variable that no node declares (CALCITE-8088)
         boolean invalidVariables = !CorrelateInvariantChecker.violations(optimized).isEmpty();
         // Invalid correlation variables, or a correlate that survives the optimizer, mean the
         // decorrelator has failed; converting the CTEs to local views often unblocks it.

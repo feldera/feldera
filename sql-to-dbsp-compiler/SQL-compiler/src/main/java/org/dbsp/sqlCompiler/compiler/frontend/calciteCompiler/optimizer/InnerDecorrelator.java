@@ -29,7 +29,7 @@ public class InnerDecorrelator
 
         RelNode rel = CalciteOptimizer.decorrelate(stripped, call.builder());
         if (!CalciteOptimizer.containsCorrelate(rel)
-                // This is necessary due to https://issues.apache.org/jira/browse/CALCITE-8073
+                // This is necessary due to https://issues.apache.org/jira/browse/CALCITE-8088
                 && CorrelateInvariantChecker.violations(rel).isEmpty()
                 // This is necessary due to https://issues.apache.org/jira/browse/CALCITE-7024
                 && cor.getRowType().equals(rel.getRowType())) {
