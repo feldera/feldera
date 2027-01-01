@@ -5622,6 +5622,7 @@ dependencies = [
  "itertools 0.14.0",
  "jiff",
  "json_to_table",
+ "libc",
  "log",
  "ordered-float 4.6.0",
  "progenitor-client",
