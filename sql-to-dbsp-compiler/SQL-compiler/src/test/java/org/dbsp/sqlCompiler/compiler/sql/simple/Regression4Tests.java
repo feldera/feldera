@@ -1574,6 +1574,27 @@ public class Regression4Tests extends SqlIoTest {
                  0.6 | 0.25 | 1"""));
     }
 
+    /** Inside the outer CASE the inner CASE is a constant, so each operation becomes a cast of d */
+    @Test
+    public void issue8744() {
+        // Validated on Postgres
+        this.getCCS("""
+                CREATE TABLE t(id INT, b BOOLEAN, d DECIMAL(10, 2));
+                CREATE VIEW v AS SELECT id,
+                CASE WHEN (CASE WHEN b THEN 0.00 END + 1) IS NOT NULL THEN CASE WHEN b THEN 0.00 END + d END AS p,
+                CASE WHEN (CASE WHEN b THEN 0.00 END + 1) IS NOT NULL THEN d - CASE WHEN b THEN 0.00 END END AS m,
+                CASE WHEN (CASE WHEN b THEN 1.0 END + 1) IS NOT NULL THEN CASE WHEN b THEN 1.0 END * d END AS t,
+                CASE WHEN (CASE WHEN b THEN 1.0 END + 1) IS NOT NULL THEN d / CASE WHEN b THEN 1.0 END END AS q
+                FROM t;""").step("""
+                INSERT INTO t VALUES (1, true, 1.25), (2, false, 2.5), (3, NULL, 3.5), (4, true, NULL);""", """
+                 id | p    | m    | t    | q    | weight
+                -----------------------------------------
+                 1  | 1.25 | 1.25 | 1.25 | 1.25 | 1
+                 2  |      |      |      |      | 1
+                 3  |      |      |      |      | 1
+                 4  |      |      |      |      | 1""");
+    }
+
     /** The columns that UNNEST creates can be read without quotes */
     @Test
     public void issue8742() {

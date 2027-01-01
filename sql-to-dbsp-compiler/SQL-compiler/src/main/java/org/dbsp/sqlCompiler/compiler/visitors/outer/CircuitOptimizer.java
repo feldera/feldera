@@ -243,6 +243,8 @@ public class CircuitOptimizer extends Passes {
         this.add(new ExpandCasts(compiler));
         this.add(new CircuitRewriter(compiler, new SimplifyConditionals(compiler), false));
         this.add(new Simplify(compiler).getCircuitRewriter(true));
+        // Again: Simplify improves the expanded casts, but it can create new casts, e.g., from 0.00 + x
+        this.add(new ExpandCasts(compiler));
         this.add(new ImplementJoins(compiler));
         this.add(new RemoveViewOperators(compiler, true));
         this.add(new OptimizeWithGraph(compiler, g -> new PushDifferentialsUp(compiler, g)));
