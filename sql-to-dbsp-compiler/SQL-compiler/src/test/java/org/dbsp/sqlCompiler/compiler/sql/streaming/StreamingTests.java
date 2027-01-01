@@ -47,6 +47,7 @@ import javax.annotation.Nullable;
 import java.io.PrintStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /** Tests that exercise streaming features. */
 public class StreamingTests extends StreamingTestBase {
@@ -4561,5 +4562,40 @@ public class StreamingTests extends StreamingTestBase {
                 CREATE TABLE t (a INT);
                 CREATE VIEW v AS SELECT g() AS c FROM t;""",
                 "Non-deterministic user-defined functions are not supported: 'g'");
+    }
+
+    /** BIT_AND, BIT_OR, and BIT_XOR of unsigned integers */
+    @Test
+    public void issue8637() {
+        // Validated on DuckDB
+        var ccs = this.getCCS("""
+                CREATE TABLE flags (g INT, a TINYINT UNSIGNED, b SMALLINT UNSIGNED,
+                                    c INTEGER UNSIGNED, d BIGINT UNSIGNED NOT NULL);
+                CREATE VIEW v AS SELECT g, BIT_AND(a) AS a, BIT_OR(b) AS b, BIT_XOR(c) AS c, BIT_AND(d) AS d,
+                                        BIT_XOR(d) FILTER (WHERE a > 200) AS e
+                FROM flags GROUP BY g;
+                CREATE VIEW w AS SELECT d, BIT_OR(a) OVER (PARTITION BY g) AS o FROM flags;""");
+        ccs.stepMultiView("""
+                INSERT INTO flags VALUES
+                    (1, 200, 32768, 4294967295, 18446744073709551615),
+                    (1, 201, 1, 1, 9223372036854775809),
+                    (2, NULL, NULL, NULL, 7);""", Map.of("v", """
+                 g | a   | b     | c          | d                   | e                   | weight
+                ----------------------------------------------------------------------------------
+                 1 | 200 | 32769 | 4294967294 | 9223372036854775809 | 9223372036854775809 | 1
+                 2 |     |       |            | 7                   |                     | 1""", "w", """
+                 d                    | o   | weight
+                -------------------------------------
+                 18446744073709551615 | 201 | 1
+                 9223372036854775809  | 201 | 1
+                 7                    |     | 1"""));
+        ccs.stepMultiView("REMOVE FROM flags VALUES (1, 200, 32768, 4294967295, 18446744073709551615);", Map.of("v", """
+                 g | a   | b     | c          | d                   | e                   | weight
+                ----------------------------------------------------------------------------------
+                 1 | 200 | 32769 | 4294967294 | 9223372036854775809 | 9223372036854775809 | -1
+                 1 | 201 | 1     | 1          | 9223372036854775809 | 9223372036854775809 | 1""", "w", """
+                 d                    | o   | weight
+                -------------------------------------
+                 18446744073709551615 | 201 | -1"""));
     }
 }

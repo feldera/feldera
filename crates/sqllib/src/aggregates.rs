@@ -1037,6 +1037,15 @@ macro_rules! for_all_int_aggregate {
     };
 }
 
+macro_rules! for_all_unsigned_int_aggregate {
+    ($base_name: ident, $func_name: ident) => {
+        some_aggregate!($base_name, $func_name, u8, u8);
+        some_aggregate!($base_name, $func_name, u16, u16);
+        some_aggregate!($base_name, $func_name, u32, u32);
+        some_aggregate!($base_name, $func_name, u64, u64);
+    };
+}
+
 macro_rules! for_all_int_aggregate_non_null {
     ($base_name: ident, $func_name: ident) => {
         some_aggregate_non_null!($base_name, $func_name, i8, i8);
@@ -1354,6 +1363,7 @@ where
 }
 
 for_all_int_aggregate!(agg_and, agg_and);
+for_all_unsigned_int_aggregate!(agg_and, agg_and);
 
 #[doc(hidden)]
 #[inline(always)]
@@ -1365,6 +1375,7 @@ where
 }
 
 for_all_int_aggregate!(agg_or, agg_or);
+for_all_unsigned_int_aggregate!(agg_or, agg_or);
 
 #[doc(hidden)]
 #[inline(always)]
@@ -1376,6 +1387,7 @@ where
 }
 
 for_all_int_aggregate!(agg_xor, agg_xor);
+for_all_unsigned_int_aggregate!(agg_xor, agg_xor);
 
 // Helper function for XOR
 #[doc(hidden)]
