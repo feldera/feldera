@@ -4,13 +4,16 @@ import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.prepare.Prepare;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.core.RelFactories;
 import org.apache.calcite.rel.hint.Hintable;
 import org.apache.calcite.rel.hint.RelHint;
 import org.apache.calcite.rel.logical.LogicalIntersect;
 import org.apache.calcite.rel.logical.LogicalUnion;
 import org.apache.calcite.sql.SqlCall;
+import org.apache.calcite.sql.SqlIdentifier;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlWithItem;
 import org.apache.calcite.sql.validate.SqlValidator;
 import org.apache.calcite.sql2rel.SqlRexConvertletTable;
 import org.apache.calcite.sql2rel.SqlToRelConverter;
@@ -47,6 +50,15 @@ public class FelderaSqlToRelConverter extends SqlToRelConverter {
     @Override
     protected void convertFrom(Blackboard bb, @Nullable SqlNode from, @Nullable List<String> fieldNames) {
         super.convertFrom(bb, from, fieldNames);
+        if (from instanceof SqlWithItem item && item.columnList != null) {
+            // Give the columns of the WITH query the names from its column list.
+            // TODO: remove this code when https://issues.apache.org/jira/browse/CALCITE-8139 is fixed
+            RelNode renamed = RelFactories.LOGICAL_BUILDER.create(this.cluster, null)
+                    .push(bb.root())
+                    .rename(SqlIdentifier.simpleNames(item.columnList))
+                    .build();
+            bb.setRoot(renamed, true);
+        }
         if (from != null && from.getKind() == SqlKind.AS) {
             SqlCall call = (SqlCall) from;
             RelNode root = bb.root;
