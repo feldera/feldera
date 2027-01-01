@@ -1648,4 +1648,31 @@ public class Regression4Tests extends SqlIoTest {
                  100 | 101 | 99.25 | 0.0000004 | 2e38 | 1
                  102 | 101 | 99.25 | 0.0000004 | 2e38 | 1""");
     }
+
+    @Test
+    public void issue8728() {
+        String program = """
+                CREATE TABLE t(id INT NOT NULL, n INT);
+                CREATE VIEW v AS
+                SELECT id, SUM(n) OVER (ORDER BY id ROWS BETWEEN %s) AS s FROM t;""";
+        // Postgres rejects the first four
+        for (String bounds : List.of(
+                "TRUE PRECEDING AND CURRENT ROW",
+                "'a' PRECEDING AND CURRENT ROW",
+                "INTERVAL '1' DAY PRECEDING AND CURRENT ROW",
+                "CURRENT ROW AND DATE '2024-01-01' FOLLOWING",
+                "1 + 0.5 PRECEDING AND CURRENT ROW",
+                "CAST(2 AS DOUBLE) PRECEDING AND CURRENT ROW"))
+            this.statementsFailingInCompilation(program.formatted(bounds),
+                    "ROWS value must be a non-negative integral constant");
+        this.statementsFailingInCompilation("""
+                CREATE TABLE t(id INT NOT NULL, n INT);
+                CREATE VIEW v AS SELECT id, SUM(n) OVER w AS s FROM t
+                WINDOW w AS (ORDER BY id ROWS TRUE PRECEDING);""",
+                "ROWS value must be a non-negative integral constant");
+        for (String bounds : List.of(
+                "1 + 1 PRECEDING AND CURRENT ROW",
+                "2.0 PRECEDING AND CAST(1 AS BIGINT) FOLLOWING"))
+            this.getCC(program.formatted(bounds));
+    }
 }
