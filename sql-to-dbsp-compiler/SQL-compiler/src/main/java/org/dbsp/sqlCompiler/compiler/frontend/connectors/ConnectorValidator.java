@@ -220,6 +220,10 @@ public final class ConnectorValidator {
         String transportName = transportNameNode.asText();
         if (isTable) {
             switch (transportName) {
+                case "clickhouse_input":
+                    validateConfig(transportConfig, outerJson, configPointer,
+                            outerStart, ClickHouseReaderConfig.class, reporter);
+                    break;
                 case "delta_table_input":
                     validateConfig(transportConfig, outerJson, configPointer,
                             outerStart, DeltaTableReaderConfig.class, reporter);

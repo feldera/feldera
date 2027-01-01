@@ -1,4 +1,5 @@
 pub mod adhoc;
+pub mod clickhouse;
 pub mod clock;
 pub mod datagen;
 pub mod delta_table;

@@ -42,8 +42,8 @@ use crate::test::pipeline::{
     CatalogSetup, PipelineTestEngine, TestCircuit, count_columns, skewed_key,
 };
 use crate::test::suites::{
-    arrow_ipc, controller, csv_parser, datagen, file_input, json_encoder, json_parser, parquet,
-    raw_parser, s3_input, soft_delete, url_input,
+    arrow_ipc, clickhouse, controller, csv_parser, datagen, file_input, json_encoder, json_parser,
+    parquet, raw_parser, s3_input, soft_delete, url_input,
 };
 use crate::test::{KeyStruct, MockDeZSet, MockUpdate, TestStruct, TestStruct2};
 use crate::test::{published_schema, relations};
@@ -118,6 +118,7 @@ impl StaticTestEngine {
             controller::relation(),
             |row| records::BasicKey { id: row.id },
         );
+        engine.serve::<records::Basic>(clickhouse::input_relation(), BTreeMap::new());
         engine.serve::<records::CsvInput>(csv_parser::relation(), BTreeMap::new());
         engine.serve::<records::Basic>(csv_parser::basic_relation(), BTreeMap::new());
         engine.serve::<TestStruct2>(datagen::assorted_relation(), BTreeMap::new());
