@@ -720,6 +720,40 @@ public class JoinGCIncrementalTests extends StreamingTestBase {
         Assert.assertEquals(EXPECTED_STAR_GC, actual.toString());
     }
 
+    /** A star join where the query reads the columns of only one input.  Old rows stay, since each
+     * change is joined with all the rows of the other inputs. */
+    @Test
+    public void issue8743() {
+        this.getCC("""
+                CREATE TABLE t(k INT, ts TIMESTAMP LATENESS INTERVAL '1' HOUR);
+                CREATE TABLE u(k INT);
+                CREATE VIEW v AS SELECT NOW() AS y FROM t, u;""");
+
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t(ts INT LATENESS 1);
+                CREATE TABLE w(ts INT LATENESS 1);
+                CREATE TABLE z(ts INT LATENESS 1);
+                CREATE VIEW v AS SELECT w.ts FROM t, w, z;""");
+        ccs.step("INSERT INTO t VALUES (1); INSERT INTO w VALUES (1); INSERT INTO z VALUES (1);", """
+                 ts | weight
+                -------------
+                 1  | 1""");
+        ccs.step("INSERT INTO t VALUES (50);", """
+                 ts | weight
+                -------------
+                 1  | 1""");
+        ccs.step("INSERT INTO w VALUES (50);", """
+                 ts | weight
+                -------------
+                 50 | 2""");
+        ccs.step("INSERT INTO z VALUES (50);", """
+                 ts | weight
+                -------------
+                 1  | 2
+                 50 | 2""");
+    }
+
     /** The star views compute the results of Postgres over the left rows of the first step of the
      * join differential test.  Expected outputs computed by Postgres. */
     @Test
