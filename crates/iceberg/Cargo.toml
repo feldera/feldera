@@ -11,8 +11,8 @@ readme = { workspace = true }
 publish = false
 
 [features]
-# Memory-catalog test warehouse for the output connector suites.
-testing = ["dep:tempfile"]
+# Test fixtures: the memory catalog of the output suites, and injected panics.
+testing = ["dep:tempfile", "feldera-adapterlib/testing"]
 
 [dependencies]
 tempfile = { workspace = true, optional = true }
