@@ -1675,4 +1675,14 @@ public class Regression4Tests extends SqlIoTest {
                 "2.0 PRECEDING AND CAST(1 AS BIGINT) FOLLOWING"))
             this.getCC(program.formatted(bounds));
     }
+
+    /** The code for NULLIF has two copies of the first argument, so the innermost comparison has 2^14 copies.
+     * Without the stored results of ValueNumbering the compilation takes more than 90 seconds. */
+    @Test(timeout = 90_000)
+    public void issue8729() {
+        StringBuilder expression = new StringBuilder("x");
+        for (int i = 0; i < 15; i++)
+            expression.insert(0, "NULLIF(").append(", ").append(i).append(")");
+        this.getCC("CREATE TABLE t(x INT); CREATE VIEW v AS SELECT " + expression + " AS y FROM t;");
+    }
 }
