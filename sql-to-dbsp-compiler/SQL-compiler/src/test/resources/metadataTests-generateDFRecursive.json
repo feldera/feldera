@@ -158,15 +158,6 @@
         },
         {
           "id": 5,
-          "relOp": "LogicalTableScan",
-          "table": [
-            "schema",
-            "fibonacci-decl"
-          ],
-          "inputs": []
-        },
-        {
-          "id": 6,
           "relOp": "LogicalFilter",
           "condition": {
             "pos": {
@@ -195,11 +186,11 @@
             ]
           },
           "inputs": [
-            5
+            2
           ]
         },
         {
-          "id": 7,
+          "id": 6,
           "relOp": "LogicalJoin",
           "condition": {
             "pos": {
@@ -227,11 +218,11 @@
           "joinType": "inner",
           "inputs": [
             4,
-            6
+            5
           ]
         },
         {
-          "id": 8,
+          "id": 7,
           "relOp": "LogicalProject",
           "fields": [
             "n",
@@ -258,11 +249,11 @@
             }
           ],
           "inputs": [
-            7
+            6
           ]
         },
         {
-          "id": 9,
+          "id": 8,
           "relOp": "LogicalProject",
           "fields": [
             "n",
@@ -320,16 +311,16 @@
             }
           ],
           "inputs": [
-            8
+            7
           ]
         },
         {
-          "id": 10,
+          "id": 9,
           "relOp": "LogicalUnion",
           "all": true,
           "inputs": [
             1,
-            9
+            8
           ]
         }
       ]
@@ -355,12 +346,7 @@
         "table": "fibonacci-decl",
         "backedges": [{ "node": "s7", "output": 0 }],
         "calcite": {
-          "and": [
-            {
-              "final": 2
-            },{
-              "final": 5
-            }]
+          "final": 2
         },
         "positions": [],
         "persistent_id": "6b95c12fbcf6f48ffe20f21c61362a684fd2b10b5704e9f634f2638891fe6f8f"
@@ -375,7 +361,7 @@
             {
               "final": 4
             },{
-              "partial": 7
+              "partial": 6
             },{
               "final": 3
             }]
@@ -394,9 +380,9 @@
         "calcite": {
           "seq": [
             {
-              "final": 6
+              "final": 5
             },{
-              "partial": 7
+              "partial": 6
             }]
         },
         "positions": [
@@ -411,7 +397,7 @@
           { "node": "s0", "output": 0 }
         ],
         "calcite": {
-          "final": 10
+          "final": 9
         },
         "positions": [],
         "persistent_id": "ad8f63de98a3e73dc010b678a760e2d9e52fbc6a24e6e20ab70019da974e2107"
@@ -423,7 +409,7 @@
           { "node": "s4", "output": 0 }
         ],
         "calcite": {
-          "partial": 7
+          "partial": 6
         },
         "positions": [
           {"start_line_number":15,"start_column":9,"end_line_number":15,"end_column":18},
@@ -439,7 +425,7 @@
           { "node": "s6", "output": 0 }
         ],
         "calcite": {
-          "final": 10
+          "final": 9
         },
         "positions": [],
         "persistent_id": "da600913eb17a7f9f183a7c17ed36485ba812f281fdf0041f561232c7a272ce5"
@@ -451,7 +437,7 @@
       ],
       "view": "fibonacci",
       "calcite": {
-        "final": 10
+        "final": 9
       },
       "positions": [
         {"start_line_number":4,"start_column":1,"end_line_number":21,"end_column":1}

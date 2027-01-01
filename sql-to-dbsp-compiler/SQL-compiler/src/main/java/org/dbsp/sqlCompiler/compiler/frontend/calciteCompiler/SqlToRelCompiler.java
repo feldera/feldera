@@ -262,6 +262,10 @@ public class SqlToRelCompiler implements IWritesLogs {
     private final ExtraValidation extraValidator;
     private final CalciteConnectionConfig connectionConfig;
     private final IErrorReporter errorReporter;
+    /** Receives the optimizer of each view before it runs and may insert steps into it.
+     * Testing hook, for observing intermediate plans: production code must leave it null. */
+    @Nullable
+    public Consumer<CalciteOptimizer> optimizerHook = null;
     private final SchemaPlus rootSchema;
     private final CustomFunctions customFunctions;
     /** User-defined types */
@@ -319,7 +323,8 @@ public class SqlToRelCompiler implements IWritesLogs {
     public static final String HINT_BROADCAST = "broadcast";
     public static final String HINT_BALANCE = "balance";
     public static final String HINT_SHARD = "shard";
-    // Hint holding the name of an aliased sub-relation; inserted by SqlToRelConverter.
+    // Hint holding the name of an aliased sub-relation; inserted by FelderaSqlToRelConverter,
+    // and removed before the optimizer runs.
     public static final String HINT_ALIAS = "alias";
 
     static final Set<String> JOIN_HINTS = new HashSet<>() {{
@@ -1243,6 +1248,8 @@ public class SqlToRelCompiler implements IWritesLogs {
 
         CalciteOptimizer optimizer = new CalciteOptimizer(
                 this.options.languageOptions.optimizationLevel, relBuilder, this.errorReporter);
+        if (this.optimizerHook != null)
+            this.optimizerHook.accept(optimizer);
         RelNode input = rel;
         rel = DBSPCompiler.timed("Calcite.optimize", () -> optimizer.apply(input, this.options));
         RelNode finalRel1 = rel;
@@ -2812,9 +2819,16 @@ public class SqlToRelCompiler implements IWritesLogs {
         }
 
         // System.out.println(getPlan(relRoot.rel));
+        // A join hint names an input by its alias, e.g., broadcast(x).  The hints are processed in 3 steps:
+        // 1. FelderaSqlToRelConverter adds an ALIAS hint to each relation that has an alias.
+        // 2. RewriteJoinAnnotations uses the ALIAS hints to replace broadcast(x) with broadcast(0, x),
+        //    where 0 is the input number.
+        // 3. RemoveAliases removes the ALIAS hints.  No later step needs them, and they prevent
+        //    the optimizer from merging identical plans.
         RewriteJoinAnnotations joinConverter = new RewriteJoinAnnotations(this.errorReporter);
         RelNode converted = joinConverter.visit(relRoot.rel);
         joinConverter.done();
+        converted = converted.accept(new RewriteJoinAnnotations.RemoveAliases());
         relRoot = relRoot.withRel(converted);
 
         // Convert plan to use checked arithmetic

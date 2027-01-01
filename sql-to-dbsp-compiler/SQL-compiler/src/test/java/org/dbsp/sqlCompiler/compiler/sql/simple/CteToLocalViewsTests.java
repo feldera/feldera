@@ -1,16 +1,22 @@
 package org.dbsp.sqlCompiler.compiler.sql.simple;
 
+import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.sql.parser.SqlParseException;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ParsedStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.SqlToRelCompiler;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer.CalciteOptimizer.CalciteOptimizerStep;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.sql.tools.CompilerCircuitStream;
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 
 /** Tests for the conversion of common table expressions into local views. */
 public class CteToLocalViewsTests extends SqlIoTest {
@@ -152,6 +158,53 @@ public class CteToLocalViewsTests extends SqlIoTest {
                  1  | 10 | 2
                  1  | 30 | 2
                  2  | 30 | 1""");
+    }
+
+    /** Returns the number of different joins in the Calcite plans after the step that orders the joins */
+    int countJoins(String sql) {
+        DBSPCompiler compiler = this.testCompiler();
+        Set<RelNode> joins = Collections.newSetFromMap(new IdentityHashMap<>());
+        CalciteOptimizerStep counter = new CalciteOptimizerStep() {
+            @Override
+            public String getName() {
+                return "Count joins";
+            }
+
+            @Override
+            public RelNode optimize(RelNode rel, int level) {
+                if (rel instanceof Join)
+                    joins.add(rel);
+                for (RelNode input : rel.getInputs())
+                    this.optimize(input, level);
+                return rel;
+            }
+        };
+        compiler.sqlToRelCompiler.optimizerHook = optimizer -> optimizer.insertAfter("Join order", counter);
+        compiler.submitStatementsForCompilation(sql);
+        getCircuit(compiler);
+        return joins.size();
+    }
+
+    /** Each common table expression reads the previous one twice.
+     * The optimizer must merge the copies; otherwise the compilation time is exponential. */
+    @Test
+    public void issue8746() {
+        int count = 5;
+        StringBuilder chain = new StringBuilder("WITH ");
+        for (int i = 1; i <= count; i++) {
+            if (i > 1)
+                chain.append(",\n");
+            chain.append("""
+                    s%d AS (SELECT x.id, x.day, x.price + y.price AS price
+                    FROM s%d AS x JOIN s%d AS y ON y.id = x.id AND y.day = x.day - %d)"""
+                    .formatted(i, i - 1, i - 1, i));
+        }
+        chain.append("\nSELECT id FROM s").append(count);
+        String table = "CREATE TABLE s0(id INT, day INT, price INT);\n";
+        Assert.assertEquals(count, this.countJoins(table + "CREATE VIEW v AS " + chain + ";"));
+        // One more join for IN
+        Assert.assertEquals(count + 1, this.countJoins(
+                table + "CREATE VIEW v AS SELECT * FROM s0 WHERE id IN (" + chain + ");"));
     }
 
     @Test
