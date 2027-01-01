@@ -62,6 +62,10 @@ Source edition can be found on github.
   - If the array holds `ROW` values that have a field `ordinality`, give new
     names to all columns, e.g., `UNNEST(a) WITH ORDINALITY AS t(x, y, pos)`.
 
+- Incompatible change (SQL): the offset of a `ROWS` window frame must be an
+  integer ([#8728](https://github.com/feldera/feldera/issues/8728)).  Other
+  offsets, such as `INTERVAL '1' DAY`, `TRUE`, or `1 + 0.5`, are now errors.
+
 - Behavior change (SQL): `SIGN` of a `DECIMAL` value has type `DECIMAL(1, 0)`
   instead of the type of its argument, which cannot always hold 1 or -1.
 

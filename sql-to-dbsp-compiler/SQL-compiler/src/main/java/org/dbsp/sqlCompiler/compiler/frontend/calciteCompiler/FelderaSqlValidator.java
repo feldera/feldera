@@ -13,6 +13,7 @@ import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlLiteral;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlNodeList;
+import org.apache.calcite.sql.SqlNumericLiteral;
 import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.SqlOperatorTable;
 import org.apache.calcite.sql.SqlSelect;
@@ -24,6 +25,7 @@ import org.apache.calcite.sql.fun.SqlInOperator;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.sql.util.SqlBasicVisitor;
 import org.apache.calcite.sql.validate.SelectScope;
 import org.apache.calcite.sql.validate.SqlNameMatcher;
@@ -56,6 +58,8 @@ import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.UnaryOperator;
 
+import static org.apache.calcite.util.Static.RESOURCE;
+
 /** Extension of Calcite's validator. 
  * Rejects these comparisons with a ROW value:
  * <ul>
@@ -68,8 +72,8 @@ import java.util.function.UnaryOperator;
  *
  * <p>Also rejects {@code SIMILAR TO}, {@code MODE(DISTINCT ...)}, {@code WITHIN DISTINCT},
  * window functions with {@code DISTINCT}, {@code ORDER BY}, or {@code FILTER} where a window does
- * not support them, data types with a charset other than UTF-8, and
- * operations that need the date of a TIME value. */
+ * not support them, ROWS window frames with an offset that is not an integer, data types with a
+ * charset other than UTF-8, and operations that need the date of a TIME value. */
 public class FelderaSqlValidator extends SqlValidatorImpl {
     public static final Documentation.Link CAST_FORMAT_DOCUMENTATION =
             new Documentation.Link("sql/unsupported-operations", "cast-with-format");
@@ -365,6 +369,31 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
             result.setOperand(WINDOW_EXCLUDE_OPERAND, current.getExclude());
         }
         return result;
+    }
+
+    /** Throw if the offset of a ROWS frame bound does not have an integer type.  Calcite checks only the
+     * offsets that are numeric literals. */
+    private void checkRowsBound(@Nullable SqlNode bound, SqlValidatorScope scope) {
+        if (bound == null || (bound.getKind() != SqlKind.PRECEDING && bound.getKind() != SqlKind.FOLLOWING))
+            return;
+        SqlNode offset = ((SqlCall) bound).operand(0);
+        if (offset instanceof SqlNumericLiteral)
+            return;
+        RelDataType type = this.deriveType(scope, offset);
+        boolean isInteger = SqlTypeUtil.isExactNumeric(type) && type.getScale() == 0;
+        if (!isInteger && !SqlTypeUtil.isNull(type))
+            throw this.newValidationError(offset, RESOURCE.rowMustBeNonNegativeIntegral());
+    }
+
+    @Override
+    public void validateWindow(SqlNode windowOrName, SqlValidatorScope scope,
+                               @Nullable SqlCall call, @Nullable SqlNodeList groupOrderList) {
+        super.validateWindow(windowOrName, scope, call, groupOrderList);
+        SqlWindow window = this.resolveWindow(windowOrName, scope);
+        if (window.isRows()) {
+            this.checkRowsBound(window.getLowerBound(), scope);
+            this.checkRowsBound(window.getUpperBound(), scope);
+        }
     }
 
     /** Throw if the function of the OVER call has DISTINCT, ORDER BY, or FILTER where a window does not
