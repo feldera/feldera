@@ -1926,6 +1926,46 @@ public class Regression3Tests extends SqlIoTest {
     }
 
     @Test
+    public void issue8644() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE stock (item INT NOT NULL, size INT NOT NULL);
+                CREATE TABLE sold (item INT, size INT);
+                CREATE VIEW e AS SELECT ROW(item, size) AS r FROM stock EXCEPT SELECT ROW(item, size) FROM sold;
+                CREATE VIEW i AS SELECT ROW(item, size) AS r FROM stock INTERSECT SELECT ROW(item, size) FROM sold;""");
+        ccs.stepMultiView("""
+                INSERT INTO stock VALUES (1, 2), (3, 4);
+                INSERT INTO sold VALUES (1, 2), (5, NULL);""", Map.of("e", """
+                 r        | weight
+                -------------------
+                 { 3, 4 } | 1""", "i", """
+                 r        | weight
+                -------------------
+                 { 1, 2 } | 1"""));
+    }
+
+    @Test
+    public void issue8644nested() {
+        // A ROW in a ROW, and a nullable ROW.  Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE a (x INT NOT NULL, y INT NOT NULL);
+                CREATE TABLE b (x INT, y INT);
+                CREATE VIEW n AS SELECT q.r[1] AS p, q.r[2][1] AS s FROM (
+                  SELECT ROW(x, ROW(y, x)) AS r FROM a EXCEPT SELECT ROW(x, ROW(y, x)) FROM b) q;
+                CREATE VIEW o AS SELECT ROW(x, y) AS r FROM a
+                  EXCEPT ALL SELECT CASE WHEN x IS NULL THEN NULL ELSE ROW(x, y) END FROM b;""");
+        ccs.stepMultiView("""
+                INSERT INTO a VALUES (1, 2), (3, 4);
+                INSERT INTO b VALUES (1, 2), (3, NULL), (NULL, NULL);""", Map.of("n", """
+                 p | s | weight
+                ----------------
+                 3 | 4 | 1""", "o", """
+                 r        | weight
+                -------------------
+                 { 3, 4 } | 1"""));
+    }
+
+    @Test
     public void issue8452() {
         // Validated on Postgres, with explicit casts of s
         var ccs = this.getCCS("""
