@@ -1911,6 +1911,21 @@ public class Regression3Tests extends SqlIoTest {
     }
 
     @Test
+    public void issue8633() {
+        // Validated on Postgres
+        this.getCCS("""
+                CREATE TABLE sales (region INT NOT NULL);
+                CREATE VIEW v AS SELECT region, SUM(region) OVER (PARTITION BY region) IS NULL AS is_total
+                FROM sales GROUP BY ROLLUP (region);""")
+                .stepWeightOne("INSERT INTO sales VALUES (1), (2);", """
+                 region | is_total
+                -------------------
+                 1      | false
+                 2      | false
+                        | true""");
+    }
+
+    @Test
     public void issue8452() {
         // Validated on Postgres, with explicit casts of s
         var ccs = this.getCCS("""

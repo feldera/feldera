@@ -81,6 +81,11 @@ class ArrayLambdaOperandTypeChecker implements SqlOperandTypeChecker {
     }
 
     @Override
+    public boolean allowsLambda(int i) {
+        return i == 1;
+    }
+
+    @Override
     public SqlOperandCountRange getOperandCountRange() {
         return SqlOperandCountRanges.of(2);
     }
