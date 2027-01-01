@@ -46,15 +46,20 @@ public class ValueNumbering extends InnerVisitor {
         final boolean expensive;
         /** List of declarations whose values are used by this expression */
         final Set<IDBSPDeclaration> dependsOn;
+        /** Maps a closure to true if this expression has multiple uses in that closure.
+         * Filled by {@link #manyUsers}. */
+        final Map<DBSPClosureExpression, Boolean> hasManyUsers;
 
         CanonicalExpression(DBSPExpression expression, Set<IDBSPDeclaration> dependsOn, boolean expensive) {
             this.expression = expression;
             this.users = new HashSet<>();
             this.expensive = expensive;
             this.dependsOn = dependsOn;
+            this.hasManyUsers = new HashMap<>();
         }
 
         void use(DBSPExpression user, int operand, @Nullable DBSPClosureExpression closure) {
+            Utilities.enforce(this.hasManyUsers.isEmpty(), () -> "New user after manyUsers was called");
             this.users.add(new ExpressionUser(user, operand, closure));
         }
 
@@ -96,7 +101,8 @@ public class ValueNumbering extends InnerVisitor {
             return result;
         }
 
-        /** Check if an expression has multiple uses in one closure.
+        /** Check if an expression has multiple uses in one closure.  Each copy of the expression needs this
+         * result, so it is stored; this method must be called only after all the users are known.
          *
          * @param translation A map from expression to canonical expression.
          * @param closure     Only the users that are in this closure, and not in a closure nested in it, count.
@@ -104,7 +110,7 @@ public class ValueNumbering extends InnerVisitor {
         boolean manyUsers(Map<DBSPExpression, CanonicalExpression> translation, DBSPClosureExpression closure) {
             if (this.users.size() < 2)
                 return false;
-            return this.uses(translation, closure).size() > 1;
+            return this.hasManyUsers.computeIfAbsent(closure, c -> this.uses(translation, c).size() > 1);
         }
     }
 
