@@ -2177,7 +2177,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
             int currentIndex = 0;
             for (int i = 0; i < dest.size(); i++) {
                 IMaybeHasWaterline destField = dest.getFieldType(i);
-                if (destField.mayHaveWaterline() && !src.getFieldType(i).mayHaveWaterline() && isEmptyTuple(destField)) {
+                if (destField.mayHaveWaterline() && isEmptyTuple(destField)) {
                     // The bound of an empty tuple is the empty tuple
                     fields.add(destField.getType().to(DBSPTypeTupleBase.class).makeTuple());
                 } else if (destField.mayHaveWaterline()) {
