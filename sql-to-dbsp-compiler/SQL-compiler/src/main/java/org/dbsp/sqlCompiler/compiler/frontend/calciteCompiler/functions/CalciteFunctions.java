@@ -185,11 +185,11 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
                     runtime_aggtest/aggregate_tests3/test_{binary_arg_min,empty_set,un_int_arg_min,varbinary_arg_min}.py|
                     runtime_aggtest/aggregate_tests4/test_{array_arg_min,map_arg_min,uuid,varchar_argmin,varcharn_argmin}.py|
                     runtime_aggtest/aggregate_tests6/test_interval_mths_argmin.py""", true),
-            new Func(SqlStdOperatorTable.BIT_AND, "BIT_AND", SqlLibrary.STANDARD, "aggregates#bit_and",
+            new Func(SqlBitAggregateFunction.BIT_AND, "BIT_AND", SqlLibrary.STANDARD, "aggregates#bit_and",
                     "runtime_aggtest/aggregate_tests/test_bit_and.py", true),
-            new Func(SqlStdOperatorTable.BIT_OR, "BIT_OR", SqlLibrary.STANDARD, "aggregates#bit_or",
+            new Func(SqlBitAggregateFunction.BIT_OR, "BIT_OR", SqlLibrary.STANDARD, "aggregates#bit_or",
                     "runtime_aggtest/aggregate_tests/test_bit_or.py", true),
-            new Func(SqlStdOperatorTable.BIT_XOR, "BIT_XOR", SqlLibrary.STANDARD, "aggregates#bit_xor",
+            new Func(SqlBitAggregateFunction.BIT_XOR, "BIT_XOR", SqlLibrary.STANDARD, "aggregates#bit_xor",
                     "runtime_aggtest/aggregate_tests/test_bit_xor.py", true),
             new Func(SqlStdOperatorTable.COUNT, "COUNT", SqlLibrary.STANDARD,
                     "aggregates#count,aggregates#countstar,aggregates#window-count,aggregates#window-countstar", """
@@ -737,6 +737,9 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
     public SqlOperatorTable getFunctions() {
         List<SqlOperator> operators = new ArrayList<>();
         operators.add(CustomFunctions.PercentRemainderOperator.INSTANCE);
+        operators.add(SqlBitAggregateFunction.BIT_AND);
+        operators.add(SqlBitAggregateFunction.BIT_OR);
+        operators.add(SqlBitAggregateFunction.BIT_XOR);
         operators.add(WindowTableFunctions.TUMBLE);
         operators.add(WindowTableFunctions.HOP);
         operators.add(WindowTableFunctions.SESSION);
@@ -747,11 +750,15 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
         return SqlOperatorTables.chain(
                 // Every standard library function that Feldera defines again must be hidden here.
                 // The lookup finds this table first, so otherwise the Calcite function is used.
-                // These are the JSON_* functions, ABS, MOD, ROUND, SIGN, TIMESTAMPADD, TUMBLE, HOP, SESSION, and %.
+                // These are the JSON_* functions, ABS, BIT_AND, BIT_OR, BIT_XOR, MOD, ROUND, SIGN, TIMESTAMPADD,
+                // TUMBLE, HOP, SESSION, and %.
                 new HidingOperatorTable(
                         SqlLibraryOperatorTableFactory.INSTANCE.getOperatorTable(SqlLibrary.STANDARD),
                         operator -> operator.getName().startsWith("JSON_") ||
                                 operator == SqlStdOperatorTable.ABS ||
+                                operator == SqlStdOperatorTable.BIT_AND ||
+                                operator == SqlStdOperatorTable.BIT_OR ||
+                                operator == SqlStdOperatorTable.BIT_XOR ||
                                 operator == SqlStdOperatorTable.MOD ||
                                 operator == SqlStdOperatorTable.ROUND ||
                                 operator == SqlStdOperatorTable.SIGN ||
