@@ -1705,4 +1705,32 @@ public class Regression4Tests extends SqlIoTest {
                  f | fernfern | xxfern | 2024-03-01 10:00:00 | e | 1
                 NULL|NULL     |NULL    |                     |NULL| 1""");
     }
+
+    /** The comparison of a signed and an unsigned integer works for all values */
+    @Test
+    public void issue8569() {
+        // Validated on DuckDB
+        var ccs = this.getCCS("""
+                CREATE TABLE t(ut TINYINT UNSIGNED, us SMALLINT UNSIGNED, ui INT UNSIGNED, ub BIGINT UNSIGNED,
+                               t TINYINT, s SMALLINT, i INT, b BIGINT);
+                CREATE VIEW cmp AS SELECT t < ut AS t, us > s AS s, i < ui AS i, ub > b AS b,
+                    ui > 2 AS c, ui BETWEEN i AND 5 AS bt, ui IN (1, 3) AS n, i IN (SELECT ui FROM t) AS q FROM t;
+                CREATE VIEW nf AS SELECT NULLIF(ut, t) AS t, NULLIF(s, us) AS s, NULLIF(i, ui) AS i, NULLIF(ub, b) AS b
+                FROM t;
+                CREATE VIEW j AS SELECT l.i, r.ui FROM t AS l JOIN t AS r ON l.i = r.ui;""");
+        ccs.stepMultiView("""
+                INSERT INTO t VALUES (255, 65535, 4294967295, 18446744073709551615, -1, -1, -1, -1);
+                INSERT INTO t VALUES (3, 3, 3, 3, 3, 3, 3, 3);""", Map.of("cmp", """
+                 t     | s     | i     | b     | c    | bt    | n     | q     | weight
+                -----------------------------------------------------------------------
+                 true  | true  | true  | true  | true | false | false | false | 1
+                 false | false | false | false | true | true  | true  | true  | 1""", "nf", """
+                 t   | s  | i  | b                    | weight
+                -----------------------------------------------
+                 255 | -1 | -1 | 18446744073709551615 | 1
+                     |    |    |                      | 1""", "j", """
+                 i | ui | weight
+                -----------------
+                 3 | 3  | 1"""));
+    }
 }

@@ -119,6 +119,15 @@ public class TypeCompiler implements ICompilerComponent {
         return new DBSPTypeDecimal(decimal.getNode(), precision, decimal.scale, mayBeNull);
     }
 
+    /** The smallest type that holds all the values of a signed and of an unsigned integer type */
+    static DBSPType commonSignedType(DBSPTypeInteger signed, DBSPTypeInteger unsigned) {
+        if (signed.getWidth() > unsigned.getWidth())
+            return signed;
+        if (unsigned.getWidth() == 64)
+            return new DBSPTypeDecimal(unsigned.getNode(), unsigned.getPrecision(), 0, unsigned.mayBeNull);
+        return new DBSPTypeInteger(unsigned.getNode(), 2 * unsigned.getWidth(), true, unsigned.mayBeNull);
+    }
+
     /**
      * Given operands for an operation that requires identical types on left and right,
      * compute the type that both operands must be cast to.

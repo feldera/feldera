@@ -619,11 +619,28 @@ public class SqlToRelCompiler implements IWritesLogs {
             return super.implicitCast(in, expected);
         }
 
+        /** If 'type' is an unsigned integer and 'other' is a signed integer, returns the smallest signed type
+         * that holds all the values of 'type'; otherwise returns 'type'. */
+        @Nullable
+        private RelDataType toSigned(@Nullable RelDataType type, @Nullable RelDataType other) {
+            if (type == null || other == null || !SqlTypeName.INT_TYPES.contains(other.getSqlTypeName()))
+                return type;
+            RelDataType result = switch (type.getSqlTypeName()) {
+                case UTINYINT -> this.factory.createSqlType(SqlTypeName.SMALLINT);
+                case USMALLINT -> this.factory.createSqlType(SqlTypeName.INTEGER);
+                case UINTEGER -> this.factory.createSqlType(SqlTypeName.BIGINT);
+                case UBIGINT -> this.factory.createSqlType(SqlTypeName.DECIMAL, CustomTypeFactory.UBIGINT_DIGITS, 0);
+                default -> type;
+            };
+            return this.factory.createTypeWithNullability(result, type.isNullable());
+        }
+
         /** The type in which the comparison of two values is computed */
         @Override
         @Nullable
         public RelDataType commonTypeForBinaryComparison(@Nullable RelDataType left, @Nullable RelDataType right) {
-            RelDataType result = super.commonTypeForBinaryComparison(left, right);
+            RelDataType result = super.commonTypeForBinaryComparison(
+                    this.toSigned(left, right), this.toSigned(right, left));
             return result == null ? null : this.keepScale(result, left, right);
         }
 

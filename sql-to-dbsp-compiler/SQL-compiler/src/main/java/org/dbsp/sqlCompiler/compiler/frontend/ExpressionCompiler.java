@@ -2796,7 +2796,18 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                 // The return type is the type of arg0, but the comparison may introduce casts
                 validateArgCount(node, operationName, ops.size(), 2);
                 boolean anyNull = Linq.any(ops, o -> o.getType().mayBeNull);
-                var cmp = makeBinaryExpression(node, DBSPTypeBool.create(anyNull), DBSPOpcode.EQ, ops.get(0), ops.get(1));
+                DBSPExpression left = ops.get(0);
+                DBSPExpression right = ops.get(1);
+                DBSPTypeInteger li = left.getType().as(DBSPTypeInteger.class);
+                DBSPTypeInteger ri = right.getType().as(DBSPTypeInteger.class);
+                if (li != null && ri != null && li.signed != ri.signed) {
+                    // Calcite inserts the same casts for the other comparisons
+                    DBSPType common = li.signed ?
+                            TypeCompiler.commonSignedType(li, ri) : TypeCompiler.commonSignedType(ri, li);
+                    left = left.cast(node, common.withMayBeNull(li.mayBeNull), DBSPCastExpression.CastType.SqlUnsafe);
+                    right = right.cast(node, common.withMayBeNull(ri.mayBeNull), DBSPCastExpression.CastType.SqlUnsafe);
+                }
+                var cmp = makeBinaryExpression(node, DBSPTypeBool.create(anyNull), DBSPOpcode.EQ, left, right);
                 return new DBSPIfExpression(node, cmp.wrapBoolIfNeeded(), type.none(), ops.get(0)
                         .cast(node, type, DBSPCastExpression.CastType.SqlUnsafe));
             }
