@@ -609,6 +609,16 @@ public class SqlToRelCompiler implements IWritesLogs {
             super(typeFactory, validator);
         }
 
+        /** The type to which an argument is converted if a function expects a type of the family 'expected' */
+        @Override
+        @Nullable
+        public RelDataType implicitCast(RelDataType in, SqlTypeFamily expected) {
+            // Calcite's INTEGER family has only the signed types
+            if (expected == SqlTypeFamily.INTEGER && SqlTypeName.UNSIGNED_TYPES.contains(in.getSqlTypeName()))
+                return this.factory.createSqlType(SqlTypeName.BIGINT);
+            return super.implicitCast(in, expected);
+        }
+
         /** The type in which the comparison of two values is computed */
         @Override
         @Nullable

@@ -1685,4 +1685,24 @@ public class Regression4Tests extends SqlIoTest {
             expression.insert(0, "NULLIF(").append(", ").append(i).append(")");
         this.getCC("CREATE TABLE t(x INT); CREATE VIEW v AS SELECT " + expression + " AS y FROM t;");
     }
+
+    /** Functions that expect an integer accept unsigned integers */
+    @Test
+    public void issue8716() {
+        // Validated on Postgres, which has no unsigned types, with INTEGER columns
+        this.getCCS("""
+                CREATE TABLE plants (name VARCHAR, a TINYINT UNSIGNED, b SMALLINT UNSIGNED,
+                                     c INTEGER UNSIGNED, d BIGINT UNSIGNED, t TIMESTAMP);
+                CREATE VIEW v AS SELECT LEFT(name, a) AS l, REPEAT(name, b) AS r, LPAD(name, c, 'x') AS p,
+                                        TIMESTAMPADD(DAY, d, t) AS t, SUBSTRING(name FROM b FOR a) AS s
+                FROM plants;""").withStringTrim()
+                .step("""
+                INSERT INTO plants VALUES
+                    ('fern', 1, 2, 6, 3, '2024-02-27 10:00:00'),
+                    ('moss', NULL, NULL, NULL, NULL, '2024-02-27 10:00:00');""", """
+                 l | r        | p      | t                   | s | weight
+                ---------------------------------------------------------
+                 f | fernfern | xxfern | 2024-03-01 10:00:00 | e | 1
+                NULL|NULL     |NULL    |                     |NULL| 1""");
+    }
 }
