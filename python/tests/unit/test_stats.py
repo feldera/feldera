@@ -2,6 +2,8 @@
 (Pipeline.wait_for_completion, testutils.wait_end_of_input) report whether a
 long wait is stalled or just slow."""
 
+from datetime import datetime
+
 from feldera.stats import CommitProgressSummary, GlobalPipelineMetrics
 
 BASE_METRICS_DICT = {
@@ -72,3 +74,14 @@ def test_progress_summary_prefers_commit_progress_during_transaction():
     summary = metrics.progress_summary()
     assert "0/169 changes processed" in summary
     assert "records processed" not in summary
+
+
+def test_initial_start_time_parsed_from_initial_start_time_field():
+    d = {
+        **BASE_METRICS_DICT,
+        "start_time": 2_000,
+        "initial_start_time": 1_000,
+    }
+    metrics = GlobalPipelineMetrics.from_dict(d)
+    assert metrics.start_time == datetime.fromtimestamp(2_000)
+    assert metrics.initial_start_time == datetime.fromtimestamp(1_000)
