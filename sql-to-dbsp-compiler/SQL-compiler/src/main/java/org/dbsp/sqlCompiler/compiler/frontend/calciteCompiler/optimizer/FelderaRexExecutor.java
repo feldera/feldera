@@ -116,6 +116,10 @@ public class FelderaRexExecutor extends RexExecutorImpl {
         // e.g., the digit '٣' matches '\d' only in Rust
         if (operator == SqlLibraryOperators.RLIKE)
             return true;
+        // Calcite checks for an empty source string before an empty delimiter, and Feldera
+        // the other way around: e.g., Calcite evaluates SPLIT('', '') to [], and Feldera to ['']
+        if (operator == SqlLibraryOperators.SPLIT)
+            return true;
         for (RexNode operand : call.getOperands()) {
             SqlTypeName operandType = operand.getType().getSqlTypeName();
             if (notEvaluated(operandType) || CONTAINERS.contains(operandType))
