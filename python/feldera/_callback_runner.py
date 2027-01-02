@@ -93,18 +93,20 @@ class CallbackRunner(Thread):
             iterator = gen_obj()
 
             # Trigger the HTTP call
-            chunk = next(iterator)
+            chunk = next(iterator, None)
 
             # Unblock the main thread
             self.event.set()
 
-            self.to_callback(chunk)
-
-            for chunk in iterator:
+            if chunk is not None:
                 self.to_callback(chunk)
+
+                for chunk in iterator:
+                    self.to_callback(chunk)
 
             if self.end_callback is not None:
                 self.end_callback()
 
         except BaseException as e:
             self.exception_callback(e)
+            self.event.set()

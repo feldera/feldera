@@ -516,11 +516,20 @@ class Pipeline:
             raise RuntimeError("Pipeline must be running or paused to listen to output")
 
         event = Event()
+        startup_error: Optional[BaseException] = None
+
+        def exception_callback(exception: BaseException):
+            nonlocal startup_error
+            if not event.is_set():
+                startup_error = exception
+
         handler = CallbackRunner(
-            self.client, self.name, view_name, callback, lambda exception: None, event
+            self.client, self.name, view_name, callback, exception_callback, event
         )
         handler.start()
         event.wait()
+        if startup_error is not None:
+            raise startup_error
 
     # Statuses in which `wait_for_completion` waits for the pipeline.
     _WAIT_FOR_COMPLETION_STATUSES = (
