@@ -90,6 +90,22 @@ public class StringTests extends SqlIoTest {
                 CREATE VIEW V AS SELECT r['🐍'] FROM T;""");
     }
 
+    /** SPLIT gives the same results for columns and for constants */
+    @Test
+    public void testSplitEmpty() {
+        // Validated on Postgres with string_to_array
+        this.getCCS("""
+                CREATE TABLE t(s VARCHAR, d VARCHAR);
+                CREATE VIEW v AS SELECT SPLIT(s, d) AS a, SPLIT('', '') AS c FROM t;""")
+                .stepWeightOne("INSERT INTO t VALUES ('', ''), ('', '-'), ('a-b', ''), ('a-b', '-');", """
+                 a        | c
+                ---------------
+                 {}       | {}
+                 {}       | {}
+                 { a-b}   | {}
+                 { a, b}  | {}""");
+    }
+
     /** LPAD and RPAD count characters, also above U+FFFF.  Validated on Postgres. */
     @Test
     public void testPad() {

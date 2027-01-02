@@ -704,12 +704,12 @@ pub fn rpad___(value: SqlString, length: i32, fill: SqlString) -> SqlString {
 some_function3!(rpad, SqlString, i32, SqlString, SqlString);
 
 #[doc(hidden)]
-pub fn split2__(source: SqlString, separators: SqlString) -> Array<SqlString> {
-    if separators.str().is_empty() {
-        return Arc::new(vec![source]);
-    }
+pub fn split_by__(source: SqlString, separators: SqlString) -> Array<SqlString> {
     if source.str().is_empty() {
         return Arc::new(vec![]);
+    }
+    if separators.str().is_empty() {
+        return Arc::new(vec![source]);
     }
     source
         .str()
@@ -719,11 +719,11 @@ pub fn split2__(source: SqlString, separators: SqlString) -> Array<SqlString> {
         .into()
 }
 
-some_function2!(split2, SqlString, SqlString, Array<SqlString>);
+some_function2!(split_by, SqlString, SqlString, Array<SqlString>);
 
 #[doc(hidden)]
 pub fn split1_(source: SqlString) -> Array<SqlString> {
-    split2__(source, SqlString(arcstr::literal!(",")))
+    split_by__(source, SqlString(arcstr::literal!(",")))
 }
 
 some_function1!(split1, SqlString, Array<SqlString>);
@@ -738,7 +738,7 @@ some_function1!(reverse, SqlString, SqlString);
 
 #[doc(hidden)]
 pub fn split_part___(s: SqlString, delimiter: SqlString, n: i32) -> SqlString {
-    let parts: Array<SqlString> = split2__(s, delimiter);
+    let parts: Array<SqlString> = split_by__(s, delimiter);
     let part_count = parts.len() as i32;
 
     // Handle negative indices

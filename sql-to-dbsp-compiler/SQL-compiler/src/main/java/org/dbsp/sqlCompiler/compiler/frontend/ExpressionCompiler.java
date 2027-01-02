@@ -1824,6 +1824,8 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                         // Calcite should be doing this, but it doesn't.
                         for (int i = 0; i < ops.size(); i++)
                             this.ensureString(ops, i);
+                        if (ops.size() == 2)
+                            return compileFunction("split_by", node, type, ops, 2);
                         return compileFunction(call, node, type, ops, 1, 2);
                     }
                     case "split_part": {
