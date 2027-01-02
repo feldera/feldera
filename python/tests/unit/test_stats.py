@@ -2,7 +2,12 @@
 (Pipeline.wait_for_completion, testutils.wait_end_of_input) report whether a
 long wait is stalled or just slow."""
 
-from feldera.stats import CommitProgressSummary, GlobalPipelineMetrics
+from feldera.stats import (
+    CommitProgressSummary,
+    ConnectorTransactionPhase,
+    GlobalPipelineMetrics,
+    TransactionInitiators,
+)
 
 BASE_METRICS_DICT = {
     "state": "running",
@@ -72,3 +77,57 @@ def test_progress_summary_prefers_commit_progress_during_transaction():
     summary = metrics.progress_summary()
     assert "0/169 changes processed" in summary
     assert "records processed" not in summary
+
+
+def test_transaction_initiators_parses_connector_map():
+    initiators = TransactionInitiators.from_dict(
+        {
+            "transaction_id": 7,
+            "initiated_by_api": "Started",
+            "initiated_by_connectors": {
+                "kafka_in": {"phase": "Started", "label": "batch-1"},
+                "delta_in": {"phase": "Committed", "label": None},
+            },
+        }
+    )
+    assert initiators.transaction_id == 7
+    assert initiators.initiated_by_api == "Started"
+    assert isinstance(initiators.initiated_by_connectors, dict)
+    assert set(initiators.initiated_by_connectors.keys()) == {"kafka_in", "delta_in"}
+    kafka = initiators.initiated_by_connectors["kafka_in"]
+    assert isinstance(kafka, ConnectorTransactionPhase)
+    assert kafka.phase == "Started"
+    assert kafka.label == "batch-1"
+    delta = initiators.initiated_by_connectors["delta_in"]
+    assert isinstance(delta, ConnectorTransactionPhase)
+    assert delta.phase == "Committed"
+    assert delta.label is None
+
+
+def test_transaction_initiators_handles_missing_or_none_connectors():
+    assert TransactionInitiators.from_dict({}).initiated_by_connectors is None
+    assert (
+        TransactionInitiators.from_dict(
+            {"initiated_by_connectors": None}
+        ).initiated_by_connectors
+        is None
+    )
+
+
+def test_global_metrics_parses_transaction_initiators():
+    d = {
+        **BASE_METRICS_DICT,
+        "transaction_initiators": {
+            "transaction_id": 3,
+            "initiated_by_api": None,
+            "initiated_by_connectors": {
+                "src": {"phase": "Started", "label": "v1"},
+            },
+        },
+    }
+    metrics = GlobalPipelineMetrics.from_dict(d)
+    assert isinstance(metrics.transaction_initiators, TransactionInitiators)
+    assert metrics.transaction_initiators.transaction_id == 3
+    src = metrics.transaction_initiators.initiated_by_connectors["src"]
+    assert isinstance(src, ConnectorTransactionPhase)
+    assert src.phase == "Started"

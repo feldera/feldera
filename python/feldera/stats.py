@@ -94,6 +94,12 @@ class GlobalPipelineMetrics:
             if commit_progress is not None
             else None
         )
+        transaction_initiators = d.get("transaction_initiators")
+        metrics.transaction_initiators = (
+            TransactionInitiators.from_dict(transaction_initiators)
+            if transaction_initiators is not None
+            else None
+        )
         return metrics
 
     def progress_summary(self) -> str:
@@ -424,8 +430,14 @@ class TransactionInitiators:
     def from_dict(cls, d: Mapping[str, Any]):
         status = cls()
         status.__dict__.update(d)
-        status.initiated_by_connectors = ConnectorTransactionPhase.from_dict(
-            d["initiated_by_connectors"]
+        connectors = d.get("initiated_by_connectors")
+        status.initiated_by_connectors = (
+            {
+                name: ConnectorTransactionPhase.from_dict(phase)
+                for name, phase in connectors.items()
+            }
+            if connectors is not None
+            else None
         )
         return status
 
