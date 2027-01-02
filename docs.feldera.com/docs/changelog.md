@@ -10,6 +10,10 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Incompatible change (SQL): `SPLIT` of an empty string with an empty
+  delimiter now returns an empty array.  Before, it returned an array with
+  one empty string.  The other results of `SPLIT` do not change.
+
 - Incompatible change (SQL): a cast of a string, or of a `VARIANT` that
   holds a string, to `DECIMAL` now rounds correctly when the string has more
   than 38 significant digits

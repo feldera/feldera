@@ -74,7 +74,7 @@ public class PostgresArrayTests extends SqlIoTest {
                 select split('', '');
                  split
                 -----------------
-                 { }
+                 {}
                 (1 row)""");
         // Deleted some three-operand cases
     }

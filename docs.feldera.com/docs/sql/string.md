@@ -266,10 +266,13 @@ These literals are different in PostgreSQL:
   <tr>
     <td><a id="split"></a><code>SPLIT(string [, delimiter])</code></td>
     <td>Produce an array of strings, by splitting <code>string</code> at each occurrence of <code>delimiter</code>.
-        If <code>delimiter</code> is empty, return an array containing just <code>string</code>.  If
-        <code>string</code> is empty, return an empty array.  If either argument is NULL, return NULL.
+        If <code>string</code> is empty, return an empty array, even if <code>delimiter</code> is empty too.
+        Otherwise, if <code>delimiter</code> is empty, return an array containing just <code>string</code>.
+        If either argument is NULL, return NULL.
         If <code>delimiter</code> is absent, a single comma is used <code>','</code>.</td>
-    <td><code>SPLIT('a|b|c|', '|')</code> => <code>['a', 'b', 'c', '']</code></td>
+    <td><code>SPLIT('a|b|c|', '|')</code> => <code>['a', 'b', 'c', '']</code><br></br>
+        <code>SPLIT('ab', '')</code> => <code>['ab']</code><br></br>
+        <code>SPLIT('', '')</code> => <code>[]</code></td>
   </tr>
   <tr>
     <td><a id="split_part"></a><code>SPLIT_PART(string, delimiter, n)</code></td>
